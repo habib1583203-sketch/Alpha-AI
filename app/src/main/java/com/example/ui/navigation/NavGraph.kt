@@ -36,6 +36,7 @@ fun AlphaNavHost(
     val conversations by chatViewModel.conversations.collectAsStateWithLifecycle()
     val currentConversationId by chatViewModel.currentConversationId.collectAsStateWithLifecycle()
     val messages by chatViewModel.messages.collectAsStateWithLifecycle()
+    val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
     val userProfile by authViewModel.userProfile.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
@@ -98,8 +99,10 @@ fun AlphaNavHost(
                     messages = messages,
                     currentConversationId = currentConversationId,
                     settings = settings,
+                    chatUiState = chatUiState,
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
                     onSendMessage = { text -> chatViewModel.sendMessage(text) },
+                    onRegenerateResponse = { chatViewModel.regenerateLastResponse() },
                     onOpenSettings = { navController.navigate(Screen.Settings.route) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onNewChat = {

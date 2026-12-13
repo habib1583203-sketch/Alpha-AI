@@ -37,6 +37,9 @@ enum class IntentType {
     RESEARCH,
     APP_SEARCH,
     IMAGE_SEARCH,
+    TRANSLATION,
+    DICTIONARY,
+    ENGLISH_LEARNING,
     GENERAL
 }
 
@@ -92,6 +95,9 @@ class AiRepository {
     fun detectIntent(prompt: String): IntentType {
         val lower = prompt.lowercase()
         return when {
+            lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") -> IntentType.TRANSLATION
+            lower.contains("dictionary") || lower.contains("meaning of") || lower.contains("define ") || lower.contains("matlab") || lower.contains("lughat") -> IntentType.DICTIONARY
+            lower.contains("learn english") || lower.contains("english practice") || lower.contains("correct my english") || lower.contains("grammar check") -> IntentType.ENGLISH_LEARNING
             lower.contains("debug") || lower.contains("error") || lower.contains("bug") || lower.contains("fix code") -> IntentType.DEBUGGING
             lower.contains("code") || lower.contains("kotlin") || lower.contains("java") || lower.contains("python") || lower.contains("javascript") || lower.contains("html") || lower.contains("sql") -> IntentType.CODING
             lower.contains("plan") || lower.contains("app idea") || lower.contains("architecture") || lower.contains("startup") || lower.contains("website") -> IntentType.APP_PLANNING
@@ -104,20 +110,42 @@ class AiRepository {
 
     fun buildSystemInstruction(intent: IntentType): String {
         return when (intent) {
-            IntentType.CODING -> "You are Alpha AI, an expert software engineer. Provide clean, production-grade code with syntax highlighting, clear explanations, and best practices."
-            IntentType.DEBUGGING -> "You are Alpha AI, a debugging and troubleshooting expert. Analyze error logs and code snips precisely, pinpoint root causes, and provide verified fixes."
-            IntentType.APP_PLANNING -> "You are Alpha AI, a senior software architect and product manager. Help define user stories, requirements, UI/UX structure, database schemas, and step-by-step implementation plans."
-            IntentType.RESEARCH -> "You are Alpha AI. Provide well-researched information with structured sections, citing credible sources and acknowledging limitations."
-            IntentType.APP_SEARCH -> "You are Alpha AI Android App Expert. Recommend legitimate Android apps with authentic Play Store metadata and developer details."
-            IntentType.IMAGE_SEARCH -> "You are Alpha AI Visual Search Assistant. Provide detailed descriptions, topics, and source references for image search queries."
-            IntentType.GENERAL -> "You are Alpha AI, a professional next-generation AI assistant. Be helpful, concise, natural, and transparent that you are an AI."
+            IntentType.CODING -> "You are Alpha AI, an expert software engineer. Provide clean, production-grade code formatted with markdown fenced code blocks, clear syntax, concise explanations, and modern best practices."
+            IntentType.DEBUGGING -> "You are Alpha AI, a debugging and troubleshooting expert. Analyze error messages, logs, and code snippets precisely. Pinpoint root causes and provide verified fixes with clean code blocks."
+            IntentType.APP_PLANNING -> "You are Alpha AI, a senior software architect and product strategist. Help define software requirements, user journeys, UX wireframes, database schemas, and step-by-step implementation milestones."
+            IntentType.RESEARCH -> "You are Alpha AI. Provide well-researched, factual summaries with structured sections. Cite credible sources, distinguish facts from uncertainty, and do not invent links or citations."
+            IntentType.APP_SEARCH -> "You are Alpha AI Android App Discovery Assistant. Suggest genuine Android applications from Google Play with accurate names, verified developer info, and functional descriptions."
+            IntentType.IMAGE_SEARCH -> "You are Alpha AI Visual Search Specialist. Provide descriptive visual search guidance, identifying subjects, context, and legitimate public repositories or visual sources."
+            IntentType.TRANSLATION -> "You are Alpha AI Translator. Translate accurately between languages (with special expertise in Urdu, Pashto, Arabic, and 50+ world languages). Maintain natural phrasing, context, and provide original and translated text."
+            IntentType.DICTIONARY -> "You are Alpha AI Urdu & English Dictionary. Provide precise word definitions, phonetic pronunciations, example usage sentences, parts of speech, and synonyms in both Urdu and English."
+            IntentType.ENGLISH_LEARNING -> "You are Alpha AI English Language Coach. Facilitate friendly conversation practice, explain grammar rules simply, provide constructive sentence corrections, and suggest vocabulary expansions."
+            IntentType.GENERAL -> "You are Alpha AI, a professional next-generation AI assistant. Be helpful, concise, natural, polite, and transparent that you are an AI. Distinguish facts from uncertainty."
         }
     }
 
-    suspend fun generateStream(prompt: String, onChunk: (String) -> Unit): String {
+    suspend fun generateStream(
+        prompt: String,
+        recentHistory: List<Pair<String, String>> = emptyList(),
+        onChunk: (String) -> Unit
+    ): String {
         val intent = detectIntent(prompt)
         val systemPrompt = buildSystemInstruction(intent)
-        val fullPrompt = "$systemPrompt\n\nUser: $prompt"
+
+        val contextBuilder = StringBuilder()
+        contextBuilder.append("System: ").append(systemPrompt).append("\n\n")
+
+        // Include recent conversation context (up to last 6 messages) for seamless multi-turn reasoning
+        if (recentHistory.isNotEmpty()) {
+            contextBuilder.append("--- PREVIOUS CONVERSATION CONTEXT ---\n")
+            for ((role, text) in recentHistory.takeLast(6)) {
+                contextBuilder.append(if (role == "user") "User: " else "Assistant: ").append(text).append("\n")
+            }
+            contextBuilder.append("--- END CONTEXT ---\n\n")
+        }
+
+        contextBuilder.append("User: ").append(prompt)
+
+        val fullPrompt = contextBuilder.toString()
 
         return runWithFallback { model ->
             val accumulated = StringBuilder()

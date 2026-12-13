@@ -86,6 +86,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sendMessage(content: String) {
         if (content.isBlank()) return
+        // Prevent duplicate sends while an existing request is processing
+        if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
+
         viewModelScope.launch {
             var convId = _currentConversationId.value
             if (convId == null) {
@@ -98,13 +101,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Save user message
+            // Prepare isolated recent context history from current conversation only
+            val historyContext = _messages.value.map { it.role to it.content }
+
+            // Save user message locally
             chatRepository.addMessage(convId, "user", content)
             _chatUiState.value = ChatUiState.Loading
 
             try {
                 var assistantReply = ""
-                aiRepository.generateStream(content) { partial ->
+                aiRepository.generateStream(
+                    prompt = content,
+                    recentHistory = historyContext
+                ) { partial ->
                     assistantReply = partial
                     _chatUiState.value = ChatUiState.Streaming(partial)
                 }
@@ -117,6 +126,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: Exception) {
                 _chatUiState.value = ChatUiState.Error(e.localizedMessage ?: "Failed to generate AI response.")
+            }
+        }
+    }
+
+    fun regenerateLastResponse() {
+        val lastUserMessage = _messages.value.findLast { it.role == "user" } ?: return
+        if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
+
+        viewModelScope.launch {
+            val convId = _currentConversationId.value ?: return@launch
+            val historyContext = _messages.value.dropLast(1).map { it.role to it.content }
+
+            _chatUiState.value = ChatUiState.Loading
+
+            try {
+                var assistantReply = ""
+                aiRepository.generateStream(
+                    prompt = lastUserMessage.content,
+                    recentHistory = historyContext
+                ) { partial ->
+                    assistantReply = partial
+                    _chatUiState.value = ChatUiState.Streaming(partial)
+                }
+
+                if (assistantReply.isNotBlank()) {
+                    chatRepository.addMessage(convId, "assistant", assistantReply)
+                    _chatUiState.value = ChatUiState.Idle
+                } else {
+                    _chatUiState.value = ChatUiState.Error("Model returned an empty response.")
+                }
+            } catch (e: Exception) {
+                _chatUiState.value = ChatUiState.Error(e.localizedMessage ?: "Failed to regenerate AI response.")
             }
         }
     }
