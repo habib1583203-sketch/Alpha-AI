@@ -12,7 +12,7 @@ import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.SettingsViewModel
 
-class MainActivity : ComponentActivity() {
+open class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     
