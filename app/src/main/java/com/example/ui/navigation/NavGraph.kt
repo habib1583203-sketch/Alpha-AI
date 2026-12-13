@@ -1,0 +1,157 @@
+package com.example.ui.navigation
+
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import com.example.ui.components.AppDrawer
+import com.example.ui.screens.auth.AuthScreen
+import com.example.ui.screens.chat.ChatScreen
+import com.example.ui.screens.history.ChatHistoryScreen
+import com.example.ui.screens.history.SearchScreen
+import com.example.ui.screens.profile.ProfileScreen
+import com.example.ui.screens.settings.SettingsScreen
+import com.example.ui.screens.voice.LiveVoiceScreen
+import com.example.viewmodel.AuthViewModel
+import com.example.viewmodel.ChatViewModel
+import com.example.viewmodel.SettingsViewModel
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AlphaNavHost(
+    chatViewModel: ChatViewModel,
+    authViewModel: AuthViewModel,
+    settingsViewModel: SettingsViewModel,
+    navController: NavHostController = rememberNavController()
+) {
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val coroutineScope = rememberCoroutineScope()
+
+    val conversations by chatViewModel.conversations.collectAsStateWithLifecycle()
+    val currentConversationId by chatViewModel.currentConversationId.collectAsStateWithLifecycle()
+    val messages by chatViewModel.messages.collectAsStateWithLifecycle()
+    val userProfile by authViewModel.userProfile.collectAsStateWithLifecycle()
+    val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
+    val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
+    val searchResults by chatViewModel.searchResults.collectAsStateWithLifecycle()
+
+    val startDestination = Screen.Chat.route
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            AppDrawer(
+                userProfile = userProfile,
+                conversations = conversations,
+                currentConversationId = currentConversationId,
+                onSelectConversation = { convId ->
+                    chatViewModel.selectConversation(convId)
+                    navController.navigate(Screen.Chat.route) {
+                        popUpTo(Screen.Chat.route) { inclusive = true }
+                    }
+                },
+                onNewChat = {
+                    coroutineScope.launch {
+                        chatViewModel.startNewConversation()
+                        navController.navigate(Screen.Chat.route) {
+                            popUpTo(Screen.Chat.route) { inclusive = true }
+                        }
+                    }
+                },
+                onOpenHistory = { navController.navigate(Screen.History.route) },
+                onOpenSearch = { navController.navigate(Screen.History.route) },
+                onOpenSettings = { navController.navigate(Screen.Settings.route) },
+                onOpenProfile = { navController.navigate(Screen.Profile.route) },
+                onLogout = { authViewModel.logout() },
+                onCloseDrawer = { coroutineScope.launch { drawerState.close() } }
+            )
+        }
+    ) {
+        NavHost(
+            navController = navController,
+            startDestination = startDestination,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            composable(Screen.Auth.route) {
+                AuthScreen(
+                    onSignInSuccess = {
+                        authViewModel.signInWithGoogleDev()
+                        navController.navigate(Screen.Chat.route) {
+                            popUpTo(Screen.Auth.route) { inclusive = true }
+                        }
+                    },
+                    onContinueAsGuest = {
+                        navController.navigate(Screen.Chat.route) {
+                            popUpTo(Screen.Auth.route) { inclusive = true }
+                        }
+                    }
+                )
+            }
+            composable(Screen.Chat.route) {
+                ChatScreen(
+                    messages = messages,
+                    currentConversationId = currentConversationId,
+                    settings = settings,
+                    onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
+                    onSendMessage = { text -> chatViewModel.sendMessage(text) },
+                    onOpenSettings = { navController.navigate(Screen.Settings.route) },
+                    onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
+                    onNewChat = {
+                        coroutineScope.launch {
+                            chatViewModel.startNewConversation()
+                        }
+                    }
+                )
+            }
+            composable(Screen.History.route) {
+                ChatHistoryScreen(
+                    conversations = conversations,
+                    onSelectConversation = { convId ->
+                        chatViewModel.selectConversation(convId)
+                    },
+                    onDeleteConversation = { convId ->
+                        chatViewModel.deleteConversation(convId)
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.Settings.route) {
+                SettingsScreen(
+                    settings = settings,
+                    onUpdateLanguage = { lang, code -> settingsViewModel.updateLanguage(lang, code) },
+                    onToggleAlwaysShowTranslation = { settingsViewModel.toggleAlwaysShowTranslation(it) },
+                    onToggleDataSaving = { settingsViewModel.toggleDataSaving(it) },
+                    onToggleNotifications = { settingsViewModel.toggleNotifications(it) },
+                    onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
+                    onOpenProfile = { navController.navigate(Screen.Profile.route) },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.Profile.route) {
+                ProfileScreen(
+                    userProfile = userProfile,
+                    onSignIn = {
+                        authViewModel.signInWithGoogleDev()
+                    },
+                    onLogout = {
+                        authViewModel.logout()
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.Voice.route) {
+                LiveVoiceScreen(
+                    chatViewModel = chatViewModel,
+                    languageCode = settings.speechLanguageCode,
+                    onEndCall = { navController.popBackStack() }
+                )
+            }
+        }
+    }
+}

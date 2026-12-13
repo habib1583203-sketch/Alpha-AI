@@ -1,0 +1,41 @@
+{
+  "entities": {
+    "User": {
+      "path": "/users/{userId}",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    },
+    "Conversation": {
+      "path": "/users/{userId}/conversations/{conversationId}",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      }
+    },
+    "Message": {
+      "path": "/users/{userId}/conversations/{conversationId}/messages/{messageId}",
+      "properties": {
+        "id": { "type": "string" },
+        "conversationId": { "type": "string" },
+        "role": { "type": "string" },
+        "content": { "type": "string" },
+        "timestamp": { "type": "timestamp" }
+      }
+    },
+    "MemoryRecord": {
+      "path": "/users/{userId}/memory/{memoryId}",
+      "properties": {
+        "id": { "type": "string" },
+        "category": { "type": "string" },
+        "content": { "type": "string" },
+        "createdAt": { "type": "timestamp" }
+      }
+    }
+  }
+}
