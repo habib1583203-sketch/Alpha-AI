@@ -198,6 +198,11 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsCategoryHeader(title = "Developer & Debug Tools")
+                ShowDebugTokenCard()
+            }
+
+            item {
                 SettingsCategoryHeader(title = "About Alpha AI")
                 SettingsItem(
                     icon = Icons.Default.Info,
