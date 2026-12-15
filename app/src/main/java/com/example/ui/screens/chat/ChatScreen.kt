@@ -64,7 +64,9 @@ fun ChatScreen(
     val context = LocalContext.current
     val voiceHelper = remember { VoiceHelper(context) }
     val ttsHelper = remember { TtsHelper(context) }
-    var autoSpeakEnabled by remember { mutableStateOf(true) }
+    var autoSpeakEnabled by remember { mutableStateOf(false) }
+    var wasProcessingReply by remember { mutableStateOf(false) }
+    var lastAutoSpokenMessageId by remember { mutableStateOf<String?>(null) }
     val currentSpeakingId by ttsHelper.currentSpeakingId.collectAsState()
 
     val networkMonitor = remember { NetworkMonitor(context) }
@@ -94,12 +96,27 @@ fun ChatScreen(
         }
     }
 
+    LaunchedEffect(chatUiState) {
+        if (chatUiState is ChatUiState.Loading || chatUiState is ChatUiState.Streaming) {
+            wasProcessingReply = true
+        }
+    }
+
     LaunchedEffect(messages.size, chatUiState) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
             val lastMsg = messages.last()
-            if (lastMsg.role == "assistant" && autoSpeakEnabled && chatUiState !is ChatUiState.Streaming) {
+            if (autoSpeakEnabled &&
+                wasProcessingReply &&
+                chatUiState is ChatUiState.Idle &&
+                lastMsg.role == "assistant" &&
+                lastMsg.id != lastAutoSpokenMessageId
+            ) {
+                lastAutoSpokenMessageId = lastMsg.id
+                wasProcessingReply = false
                 ttsHelper.speak(lastMsg.content, id = lastMsg.id, languageCode = settings.speechLanguageCode)
+            } else if (chatUiState is ChatUiState.Idle) {
+                wasProcessingReply = false
             }
         }
     }
@@ -392,24 +409,40 @@ fun ChatScreen(
                         maxLines = 4
                     )
 
+                    val isBusy = chatUiState is ChatUiState.Loading || chatUiState is ChatUiState.Streaming
+                    val hasText = textInput.isNotBlank()
                     IconButton(
                         onClick = {
-                            if (textInput.isNotBlank()) {
+                            if (hasText) {
+                                ttsHelper.stop()
                                 onSendMessage(textInput.trim())
                                 textInput = ""
+                            } else {
+                                ttsHelper.stop()
+                                onOpenLiveVoice()
                             }
                         },
-                        enabled = textInput.isNotBlank() && chatUiState !is ChatUiState.Loading && chatUiState !is ChatUiState.Streaming,
+                        enabled = !isBusy,
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(if (textInput.isNotBlank() && chatUiState !is ChatUiState.Loading) AlphaElectricBlue else AlphaSurfaceVariant)
-                            .testTag("send_button")
+                            .background(
+                                when {
+                                    isBusy -> AlphaSurfaceVariant
+                                    hasText -> AlphaElectricBlue
+                                    else -> AlphaElectricBlue.copy(alpha = 0.2f)
+                                }
+                            )
+                            .testTag(if (hasText) "send_button" else "composer_live_voice_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Send,
-                            contentDescription = "Send Message",
-                            tint = if (textInput.isNotBlank() && chatUiState !is ChatUiState.Loading) Color.White else AlphaTextSecondary,
+                            imageVector = if (hasText) Icons.Default.Send else Icons.Default.GraphicEq,
+                            contentDescription = if (hasText) "Send Message" else "Live Voice Mode",
+                            tint = when {
+                                isBusy -> AlphaTextSecondary
+                                hasText -> Color.White
+                                else -> AlphaElectricBlueLight
+                            },
                             modifier = Modifier.size(20.dp)
                         )
                     }
