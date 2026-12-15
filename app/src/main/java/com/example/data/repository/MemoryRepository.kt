@@ -1,72 +1,97 @@
 package com.example.data.repository
 
-import android.util.Log
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Query
-import kotlinx.coroutines.channels.awaitClose
+import com.example.data.local.AlphaDao
+import com.example.data.local.MemoryEntity
+import com.example.model.MemoryRecord
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.flow.map
 import java.util.UUID
 
-data class MemoryItem(
-    val id: String = UUID.randomUUID().toString(),
-    val category: String = "preferences",
-    val content: String = "",
-    val createdAt: Long = System.currentTimeMillis()
-)
+class MemoryRepository(private val dao: AlphaDao) {
 
-class MemoryRepository(
-    private val firestore: FirebaseFirestore,
-    private val userId: String
-) {
-    private val memoryCollection = firestore.collection("users").document(userId).collection("memory")
-
-    fun observeMemory(): Flow<List<MemoryItem>> = callbackFlow {
-        if (userId.isBlank()) {
-            trySend(emptyList())
-            awaitClose {}
-            return@callbackFlow
+    fun getAllMemories(userId: String = "local_user_1"): Flow<List<MemoryRecord>> {
+        return dao.getAllMemories(userId).map { entities ->
+            entities.map { it.toRecord() }
         }
-
-        val listener = memoryCollection.orderBy("createdAt", Query.Direction.DESCENDING)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    Log.e("MemoryRepo", "Listen failed", error)
-                    return@addSnapshotListener
-                }
-                val items = snapshot?.documents?.mapNotNull { doc ->
-                    try {
-                        MemoryItem(
-                            id = doc.getString("id") ?: doc.id,
-                            category = doc.getString("category") ?: "preferences",
-                            content = doc.getString("content") ?: "",
-                            createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis()
-                        )
-                    } catch (e: Exception) {
-                        null
-                    }
-                } ?: emptyList()
-                trySend(items)
-            }
-
-        awaitClose { listener.remove() }
     }
 
-    suspend fun addMemory(category: String, content: String): Result<Unit> = runCatching {
-        if (userId.isBlank()) throw IllegalStateException("User not authenticated")
-        val id = UUID.randomUUID().toString()
-        val data = mapOf(
-            "id" to id,
-            "category" to category,
-            "content" to content,
-            "createdAt" to System.currentTimeMillis()
+    fun getTrashMemories(userId: String = "local_user_1"): Flow<List<MemoryRecord>> {
+        return dao.getTrashMemories(userId).map { entities ->
+            entities.map { it.toRecord() }
+        }
+    }
+
+    suspend fun getMemoryByKey(key: String, userId: String = "local_user_1"): MemoryRecord? {
+        return dao.getMemoryByKey(key, userId)?.toRecord()
+    }
+
+    suspend fun saveMemory(
+        key: String,
+        category: String,
+        content: String,
+        userId: String = "local_user_1"
+    ) {
+        val existing = dao.getMemoryByKey(key, userId)
+        val entity = if (existing != null) {
+            existing.copy(
+                content = content,
+                category = category,
+                isDeleted = false,
+                deletedAt = null,
+                updatedAt = System.currentTimeMillis()
+            )
+        } else {
+            MemoryEntity(
+                id = UUID.randomUUID().toString(),
+                userId = userId,
+                key = key,
+                category = category,
+                content = content,
+                createdAt = System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+        dao.insertMemory(entity)
+    }
+
+    suspend fun savePreferredName(userId: String = "local_user_1", name: String) {
+        saveMemory(
+            key = "preferred_name",
+            category = "preferred_name",
+            content = name.trim(),
+            userId = userId
         )
-        memoryCollection.document(id).set(data).await()
     }
 
-    suspend fun deleteMemory(memoryId: String): Result<Unit> = runCatching {
-        if (userId.isBlank()) throw IllegalStateException("User not authenticated")
-        memoryCollection.document(memoryId).delete().await()
+    suspend fun getPreferredName(userId: String = "local_user_1"): String? {
+        return dao.getMemoryByKey("preferred_name", userId)?.content
     }
+
+    suspend fun softDeleteMemory(memoryId: String) {
+        dao.softDeleteMemory(memoryId, System.currentTimeMillis())
+    }
+
+    suspend fun restoreMemory(memoryId: String) {
+        dao.restoreMemory(memoryId)
+    }
+
+    suspend fun permanentDeleteMemory(memoryId: String) {
+        dao.permanentDeleteMemory(memoryId)
+    }
+
+    suspend fun deleteAllMemories(userId: String = "local_user_1") {
+        dao.deleteAllMemoriesForUser(userId)
+    }
+
+    private fun MemoryEntity.toRecord(): MemoryRecord = MemoryRecord(
+        id = id,
+        userId = userId,
+        key = key,
+        category = category,
+        content = content,
+        isDeleted = isDeleted,
+        deletedAt = deletedAt,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
 }

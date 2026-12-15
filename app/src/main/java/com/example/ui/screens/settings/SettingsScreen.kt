@@ -25,15 +25,21 @@ import com.example.ui.theme.*
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    preferredName: String = "",
     onUpdateLanguage: (String, String) -> Unit,
     onToggleAlwaysShowTranslation: (Boolean) -> Unit,
     onToggleDataSaving: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
     onOpenLiveVoice: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenMemory: () -> Unit = {},
+    onOpenTrash: () -> Unit = {},
+    onOpenCreatorInfo: () -> Unit = {},
+    onDeleteAllUserData: () -> Unit = {},
     onBack: () -> Unit
 ) {
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     val languages = listOf(
         Triple("English (US)", "en-US", "English"),
@@ -74,6 +80,33 @@ fun SettingsScreen(
                     title = "Profile & Account Management",
                     subtitle = "Manage your Google sign-in and sync state",
                     onClick = onOpenProfile
+                )
+            }
+
+            item {
+                SettingsCategoryHeader(title = "Personalization & Memory")
+                SettingsItem(
+                    icon = Icons.Default.Psychology,
+                    title = "Smart Memory & Preferred Name",
+                    subtitle = if (preferredName.isNotBlank()) "Preferred Name: $preferredName • Manage memories" else "Teach Alpha AI your name and preferences",
+                    onClick = onOpenMemory
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                SettingsItem(
+                    icon = Icons.Default.DeleteSweep,
+                    title = "Trash & Recovery",
+                    subtitle = "Restore or permanently erase deleted chats and memories",
+                    onClick = onOpenTrash
+                )
+            }
+
+            item {
+                SettingsCategoryHeader(title = "Creator Information")
+                SettingsItem(
+                    icon = Icons.Default.Verified,
+                    title = "Creator Profile (Habibullah)",
+                    subtitle = "Habibullah • Pakistan • Pashtun (Grade 10 CS)",
+                    onClick = onOpenCreatorInfo
                 )
             }
 
@@ -120,6 +153,13 @@ fun SettingsScreen(
                     checked = settings.notificationsEnabled,
                     onCheckedChange = onToggleNotifications
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                SettingsItem(
+                    icon = Icons.Default.DeleteForever,
+                    title = "Delete My Data",
+                    subtitle = "Permanently wipe all conversations, messages, and memories",
+                    onClick = { showDeleteAllDialog = true }
+                )
             }
 
             item {
@@ -127,8 +167,8 @@ fun SettingsScreen(
                 SettingsItem(
                     icon = Icons.Default.Info,
                     title = "Version & Architecture",
-                    subtitle = "Alpha AI v1.0 • Phase 3 Voice & Multilingual",
-                    onClick = { }
+                    subtitle = "Alpha AI v1.0.0 • Personalization, Memory & Creator Profile",
+                    onClick = onOpenCreatorInfo
                 )
             }
         }
@@ -163,6 +203,35 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showLanguageDialog = false }) {
                     Text("Close", color = AlphaElectricBlue)
+                }
+            },
+            containerColor = AlphaSurface
+        )
+    }
+
+    if (showDeleteAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAllDialog = false },
+            title = { Text("Delete All User Data?", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "This will irreversibly delete all your chat conversations, messages, and smart memories. This action cannot be undone.",
+                    color = AlphaTextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteAllUserData()
+                        showDeleteAllDialog = false
+                    }
+                ) {
+                    Text("Delete Everything", color = AlphaError, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAllDialog = false }) {
+                    Text("Cancel", color = AlphaTextPrimary)
                 }
             },
             containerColor = AlphaSurface

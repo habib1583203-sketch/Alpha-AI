@@ -34,6 +34,8 @@ fun AppDrawer(
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenMemory: () -> Unit = {},
+    onOpenCreator: () -> Unit = {},
     onLogout: () -> Unit,
     onCloseDrawer: () -> Unit
 ) {
@@ -117,6 +119,14 @@ fun AppDrawer(
             }
             DrawerMenuItem(icon = Icons.Default.Search, label = "Search Chats") {
                 onOpenSearch()
+                onCloseDrawer()
+            }
+            DrawerMenuItem(icon = Icons.Default.Psychology, label = "Smart Memory") {
+                onOpenMemory()
+                onCloseDrawer()
+            }
+            DrawerMenuItem(icon = Icons.Default.Verified, label = "Creator Profile") {
+                onOpenCreator()
                 onCloseDrawer()
             }
             DrawerMenuItem(icon = Icons.Default.Settings, label = "Settings") {

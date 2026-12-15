@@ -1,0 +1,81 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="256dp"
+    android:height="256dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+
+    <!-- Deep Midnight Gradient Background Disc -->
+    <path
+        android:pathData="M128,128m-120,0a120,120 0,1 1,240 0a120,120 0,1 1,-240 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="20"
+                android:startY="20"
+                android:endX="236"
+                android:endY="236"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF0F172A" />
+                <item android:offset="0.5" android:color="#FF1E293B" />
+                <item android:offset="1.0" android:color="#FF0284C7" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Outer Electric Glow Ring -->
+    <path
+        android:pathData="M128,128m-116,0a116,116 0,1 1,232 0a116,116 0,1 1,-232 0"
+        android:strokeWidth="3"
+        android:strokeColor="#38BDF8"
+        android:fillColor="#00000000" />
+
+    <!-- Inner Subtle Pattern Accent -->
+    <path
+        android:pathData="M128,128m-104,0a104,104 0,1 1,208 0a104,104 0,1 1,-208 0"
+        android:strokeWidth="1"
+        android:strokeColor="#1E3A8A"
+        android:fillColor="#00000000" />
+
+    <!-- Stylized Developer Silhouette Head & Hair -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M128,52 C104,52 86,70 86,94 C86,110 96,124 110,132 C114,134 118,136 128,136 C138,136 142,134 146,132 C160,124 170,110 170,94 C170,70 152,52 128,52 Z" />
+
+    <!-- Developer Modern Hair Contour -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M88,88 C88,68 104,50 128,50 C146,50 162,62 168,78 C160,72 150,68 136,68 C116,68 98,78 88,88 Z" />
+
+    <!-- Modern Jacket / Shoulders Silhouette -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M64,216 C64,174 92,146 128,146 C164,146 192,174 192,216 C172,228 149,234 128,234 C107,234 84,228 64,216 Z" />
+
+    <!-- Collar / Inner Shirt -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M116,146 L128,172 L140,146 Z" />
+
+    <!-- Verified Creator Floating Shield Badge -->
+    <path
+        android:fillColor="#0284C7"
+        android:pathData="M188,188 L212,178 L212,204 C212,218 188,230 188,230 C188,230 164,218 164,204 L164,178 Z" />
+
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M176,198 L184,206 L200,190" />
+
+    <!-- Sparkle Stars for Tech & AI Creator -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M56,64 L60,76 L72,80 L60,84 L56,96 L52,84 L40,80 L52,76 Z" />
+
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M200,52 L203,61 L212,64 L203,67 L200,76 L197,67 L188,64 L197,61 Z" />
+
+</vector>

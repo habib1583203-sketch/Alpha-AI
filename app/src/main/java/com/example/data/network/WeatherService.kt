@@ -1,0 +1,91 @@
+package com.example.data.network
+
+import android.util.Log
+import com.example.model.WeatherInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+object WeatherService {
+    private const val TAG = "WeatherService"
+
+    suspend fun fetchWeather(cityName: String = "Islamabad"): Result<WeatherInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encodedCity = URLEncoder.encode(cityName.trim(), "UTF-8")
+            val geocodingUrl = "https://geocoding-api.open-meteo.com/v1/search?name=$encodedCity&count=1&language=en&format=json"
+
+            val geoJson = httpGet(geocodingUrl)
+            val geoObj = JSONObject(geoJson)
+            val results = geoObj.optJSONArray("results")
+
+            val (lat, lon, resolvedName) = if (results != null && results.length() > 0) {
+                val first = results.getJSONObject(0)
+                Triple(
+                    first.getDouble("latitude"),
+                    first.getDouble("longitude"),
+                    first.optString("name", cityName)
+                )
+            } else {
+                // Default coordinates (e.g. Islamabad, Pakistan) if city lookup returns empty
+                Triple(33.6844, 73.0479, cityName)
+            }
+
+            val weatherUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true"
+            val weatherJson = httpGet(weatherUrl)
+            val weatherObj = JSONObject(weatherJson)
+            val current = weatherObj.getJSONObject("current_weather")
+
+            val temp = current.getDouble("temperature")
+            val wind = current.getDouble("windspeed")
+            val code = current.getInt("weathercode")
+            val desc = getWeatherDescription(code)
+
+            WeatherInfo(
+                cityName = resolvedName,
+                temperatureC = temp,
+                windSpeed = wind,
+                weatherCode = code,
+                conditionDescription = desc
+            )
+        }.onFailure { e ->
+            Log.e(TAG, "Failed to fetch weather for $cityName", e)
+        }
+    }
+
+    private fun httpGet(urlString: String): String {
+        val url = URL(urlString)
+        val connection = url.openConnection() as HttpURLConnection
+        connection.requestMethod = "GET"
+        connection.connectTimeout = 8000
+        connection.readTimeout = 8000
+        connection.setRequestProperty("User-Agent", "AlphaAI-Android/1.0")
+
+        val responseCode = connection.responseCode
+        if (responseCode != HttpURLConnection.HTTP_OK) {
+            throw IllegalStateException("HTTP error $responseCode from $urlString")
+        }
+
+        return connection.inputStream.bufferedReader().use(BufferedReader::readText)
+    }
+
+    private fun getWeatherDescription(code: Int): String {
+        return when (code) {
+            0 -> "Clear sky ☀️"
+            1 -> "Mainly clear 🌤️"
+            2 -> "Partly cloudy ⛅"
+            3 -> "Overcast ☁️"
+            45, 48 -> "Foggy 🌫️"
+            51, 53, 55 -> "Drizzle 🌦️"
+            61, 63, 65 -> "Rain 🌧️"
+            71, 73, 75 -> "Snow fall ❄️"
+            80, 81, 82 -> "Rain showers 🌧️"
+            95, 96, 99 -> "Thunderstorm ⛈️"
+            else -> "Partly cloudy 🌤️"
+        }
+    }
+}

@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.util.Log
+import com.example.model.WeatherInfo
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -11,6 +12,8 @@ import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.*
+import java.text.SimpleDateFormat
+import java.util.*
 
 private const val TAG = "AiRepository"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
@@ -31,6 +34,10 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 )
 
 enum class IntentType {
+    CREATOR_PHOTO,
+    CREATOR_QUERY,
+    WEATHER,
+    TIME_DATE,
     CODING,
     DEBUGGING,
     APP_PLANNING,
@@ -94,6 +101,36 @@ class AiRepository {
 
     fun detectIntent(prompt: String): IntentType {
         val lower = prompt.lowercase()
+
+        // 1. Creator Photo requests
+        if ((lower.contains("creator") || lower.contains("habibullah") || lower.contains("developer") || lower.contains("maker") || lower.contains("owner")) &&
+            (lower.contains("photo") || lower.contains("picture") || lower.contains("image") || lower.contains("pic") || lower.contains("tasveer") || lower.contains("look like"))
+        ) {
+            return IntentType.CREATOR_PHOTO
+        }
+
+        // 2. Creator Identity queries
+        if (lower.contains("who created you") || lower.contains("who made you") || lower.contains("who is your creator") ||
+            lower.contains("who made alpha ai") || lower.contains("creator's name") || lower.contains("creator name") ||
+            lower.contains("who is habibullah") || lower.contains("where is your creator from") ||
+            lower.contains("how old is your creator") || lower.contains("what does your creator study") ||
+            lower.contains("tumhe kisne banaya") || lower.contains("aap ko kis ne banaya") || lower.contains("creator kaun hai")
+        ) {
+            return IntentType.CREATOR_QUERY
+        }
+
+        // 3. Weather queries
+        if (lower.contains("weather") || lower.contains("temperature") || lower.contains("forecast") || lower.contains("mausam") || lower.contains("barish")) {
+            return IntentType.WEATHER
+        }
+
+        // 4. Time & Date queries
+        if (lower.contains("what time") || lower.contains("current time") || lower.contains("what is today's date") ||
+            lower.contains("what date") || lower.contains("what day is it") || lower.contains("waqt kya hua") || lower.contains("aaj kya tarikh hai")) {
+            return IntentType.TIME_DATE
+        }
+
+        // 5. Existing specialized domains
         return when {
             lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") -> IntentType.TRANSLATION
             lower.contains("dictionary") || lower.contains("meaning of") || lower.contains("define ") || lower.contains("matlab") || lower.contains("lughat") -> IntentType.DICTIONARY
@@ -101,15 +138,75 @@ class AiRepository {
             lower.contains("debug") || lower.contains("error") || lower.contains("bug") || lower.contains("fix code") -> IntentType.DEBUGGING
             lower.contains("code") || lower.contains("kotlin") || lower.contains("java") || lower.contains("python") || lower.contains("javascript") || lower.contains("html") || lower.contains("sql") -> IntentType.CODING
             lower.contains("plan") || lower.contains("app idea") || lower.contains("architecture") || lower.contains("startup") || lower.contains("website") -> IntentType.APP_PLANNING
-            lower.contains("search web") || lower.contains("research") || lower.contains("current") || lower.contains("news") || lower.contains("latest") -> IntentType.RESEARCH
+            lower.contains("search web") || lower.contains("research") || lower.contains("latest news") -> IntentType.RESEARCH
             lower.contains("app search") || lower.contains("find app") || lower.contains("play store") -> IntentType.APP_SEARCH
-            lower.contains("image search") || lower.contains("find image") || lower.contains("picture of") -> IntentType.IMAGE_SEARCH
+            lower.contains("image search") || lower.contains("find image") || lower.contains("picture of") || lower.contains("visual search") -> IntentType.IMAGE_SEARCH
             else -> IntentType.GENERAL
         }
     }
 
-    fun buildSystemInstruction(intent: IntentType): String {
-        return when (intent) {
+    fun buildSystemInstruction(
+        intent: IntentType,
+        preferredName: String? = null,
+        activeMemories: List<String> = emptyList(),
+        weatherContext: WeatherInfo? = null
+    ): String {
+        val now = Date()
+        val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+        val dateFormat = SimpleDateFormat("EEEE, MMMM dd, yyyy (z)", Locale.getDefault())
+        val currentTimeStr = timeFormat.format(now)
+        val currentDateStr = dateFormat.format(now)
+
+        val sb = StringBuilder()
+        sb.append("You are Alpha AI, an advanced AI application created and developed by Habibullah.\n")
+        sb.append("CURRENT DEVICE TIME & DATE:\n")
+        sb.append("- Local Time: ").append(currentTimeStr).append("\n")
+        sb.append("- Current Date: ").append(currentDateStr).append("\n\n")
+
+        sb.append("CREATOR IDENTITY POLICY:\n")
+        sb.append("- Creator: Habibullah.\n")
+        sb.append("- Origin: Pakistan, Pashtun background.\n")
+        sb.append("- Education: Grade 10 student studying Computer Science.\n")
+        sb.append("- Age: 17 years old (CRITICAL: mention his age ONLY when explicitly asked about his age).\n")
+        sb.append("- Role: Creator and developer of the Alpha AI project.\n")
+        sb.append("- CRITICAL: Never claim that Habibullah trained the foundation model from scratch. Describe him as the creator and developer of the Alpha AI project.\n")
+        sb.append("- CRITICAL: Do NOT mention creator information during ordinary conversations unless someone asks about him.\n")
+        sb.append("- When asked for his photo or picture, include the token [CREATOR_PHOTO] in your response so the app renders his verified portrait card.\n\n")
+
+        if (!preferredName.isNullOrBlank()) {
+            sb.append("USER PERSONALIZATION:\n")
+            sb.append("- User's Preferred Name: ").append(preferredName).append(". Address the user warmly by this name.\n\n")
+        }
+
+        if (activeMemories.isNotEmpty()) {
+            sb.append("USER SMART MEMORIES:\n")
+            activeMemories.forEach { memory ->
+                sb.append("- ").append(memory).append("\n")
+            }
+            sb.append("\n")
+        }
+
+        if (weatherContext != null) {
+            sb.append("LIVE WEATHER DATA:\n")
+            sb.append("- City: ").append(weatherContext.cityName).append("\n")
+            sb.append("- Temperature: ").append(String.format(Locale.US, "%.1f", weatherContext.temperatureC)).append("°C\n")
+            sb.append("- Condition: ").append(weatherContext.conditionDescription).append("\n")
+            sb.append("- Wind Speed: ").append(String.format(Locale.US, "%.1f", weatherContext.windSpeed)).append(" km/h\n\n")
+        }
+
+        sb.append("RESPONSE BEHAVIOR & LENGTH CONTROL:\n")
+        sb.append("- If user asks 'in complete detail' or 'in detail', provide an in-depth, comprehensive, structured explanation.\n")
+        sb.append("- If user asks 'short answer' or 'concise', provide a direct 1-2 sentence response.\n")
+        sb.append("- If user asks 'just give me one answer', return only the single direct answer without filler.\n")
+        sb.append("- If user asks 'step by step', format your response with numbered actionable steps.\n")
+        sb.append("- If user asks 'explain like I am a beginner', use simple real-life analogies and avoid dense technical jargon.\n")
+        sb.append("- Seamlessly support English, Urdu (اردو), Roman Urdu, and Pashto (پښتو) as requested by the user.\n\n")
+
+        val domainInstruction = when (intent) {
+            IntentType.CREATOR_PHOTO -> "The user is asking to see the creator's photo. Confirm that here is the approved profile photo of creator Habibullah, describe him accurately (Pashtun developer from Pakistan, Grade 10 Computer Science, creator of Alpha AI), and include [CREATOR_PHOTO] in your response."
+            IntentType.CREATOR_QUERY -> "The user is asking about your creator. Answer accurately that you were created by Habibullah, a young Pashtun developer from Pakistan who studies Computer Science in Grade 10. Only mention his age (17) if specifically asked about age. Do not claim he trained foundation models from scratch."
+            IntentType.WEATHER -> "Provide the user with live, accurate weather information using the LIVE WEATHER DATA provided above. If no city is specified, use the reported city."
+            IntentType.TIME_DATE -> "State the exact current time and date clearly using the CURRENT DEVICE TIME & DATE provided above."
             IntentType.CODING -> "You are Alpha AI, an expert software engineer. Provide clean, production-grade code formatted with markdown fenced code blocks, clear syntax, concise explanations, and modern best practices."
             IntentType.DEBUGGING -> "You are Alpha AI, a debugging and troubleshooting expert. Analyze error messages, logs, and code snippets precisely. Pinpoint root causes and provide verified fixes with clean code blocks."
             IntentType.APP_PLANNING -> "You are Alpha AI, a senior software architect and product strategist. Help define software requirements, user journeys, UX wireframes, database schemas, and step-by-step implementation milestones."
@@ -121,15 +218,26 @@ class AiRepository {
             IntentType.ENGLISH_LEARNING -> "You are Alpha AI English Language Coach. Facilitate friendly conversation practice, explain grammar rules simply, provide constructive sentence corrections, and suggest vocabulary expansions."
             IntentType.GENERAL -> "You are Alpha AI, a professional next-generation AI assistant. Be helpful, concise, natural, polite, and transparent that you are an AI. Distinguish facts from uncertainty."
         }
+
+        sb.append(domainInstruction)
+        return sb.toString()
     }
 
     suspend fun generateStream(
         prompt: String,
         recentHistory: List<Pair<String, String>> = emptyList(),
+        preferredName: String? = null,
+        activeMemories: List<String> = emptyList(),
+        weatherContext: WeatherInfo? = null,
         onChunk: (String) -> Unit
     ): String {
         val intent = detectIntent(prompt)
-        val systemPrompt = buildSystemInstruction(intent)
+        val systemPrompt = buildSystemInstruction(
+            intent = intent,
+            preferredName = preferredName,
+            activeMemories = activeMemories,
+            weatherContext = weatherContext
+        )
 
         val contextBuilder = StringBuilder()
         contextBuilder.append("System: ").append(systemPrompt).append("\n\n")

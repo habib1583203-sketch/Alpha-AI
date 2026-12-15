@@ -12,10 +12,13 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ui.components.AppDrawer
 import com.example.ui.screens.auth.AuthScreen
 import com.example.ui.screens.chat.ChatScreen
+import com.example.ui.screens.creator.CreatorInfoScreen
 import com.example.ui.screens.history.ChatHistoryScreen
 import com.example.ui.screens.history.SearchScreen
+import com.example.ui.screens.memory.MemoryScreen
 import com.example.ui.screens.profile.ProfileScreen
 import com.example.ui.screens.settings.SettingsScreen
+import com.example.ui.screens.trash.TrashScreen
 import com.example.ui.screens.voice.LiveVoiceScreen
 import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.ChatViewModel
@@ -39,6 +42,7 @@ fun AlphaNavHost(
     val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
     val userProfile by authViewModel.userProfile.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
+    val preferredName by chatViewModel.preferredName.collectAsStateWithLifecycle()
     val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
     val searchResults by chatViewModel.searchResults.collectAsStateWithLifecycle()
 
@@ -69,6 +73,8 @@ fun AlphaNavHost(
                 onOpenSearch = { navController.navigate(Screen.History.route) },
                 onOpenSettings = { navController.navigate(Screen.Settings.route) },
                 onOpenProfile = { navController.navigate(Screen.Profile.route) },
+                onOpenMemory = { navController.navigate(Screen.Memory.route) },
+                onOpenCreator = { navController.navigate(Screen.CreatorInfo.route) },
                 onLogout = { authViewModel.logout() },
                 onCloseDrawer = { coroutineScope.launch { drawerState.close() } }
             )
@@ -118,8 +124,14 @@ fun AlphaNavHost(
                     onSelectConversation = { convId ->
                         chatViewModel.selectConversation(convId)
                     },
+                    onRenameConversation = { convId, newTitle ->
+                        chatViewModel.renameConversation(convId, newTitle)
+                    },
                     onDeleteConversation = { convId ->
                         chatViewModel.deleteConversation(convId)
+                    },
+                    onOpenTrash = {
+                        navController.navigate(Screen.Trash.route)
                     },
                     onBack = { navController.popBackStack() }
                 )
@@ -127,12 +139,17 @@ fun AlphaNavHost(
             composable(Screen.Settings.route) {
                 SettingsScreen(
                     settings = settings,
+                    preferredName = preferredName,
                     onUpdateLanguage = { lang, code -> settingsViewModel.updateLanguage(lang, code) },
                     onToggleAlwaysShowTranslation = { settingsViewModel.toggleAlwaysShowTranslation(it) },
                     onToggleDataSaving = { settingsViewModel.toggleDataSaving(it) },
                     onToggleNotifications = { settingsViewModel.toggleNotifications(it) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onOpenProfile = { navController.navigate(Screen.Profile.route) },
+                    onOpenMemory = { navController.navigate(Screen.Memory.route) },
+                    onOpenTrash = { navController.navigate(Screen.Trash.route) },
+                    onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
+                    onDeleteAllUserData = { chatViewModel.deleteAllUserData() },
                     onBack = { navController.popBackStack() }
                 )
             }
@@ -153,6 +170,24 @@ fun AlphaNavHost(
                     chatViewModel = chatViewModel,
                     languageCode = settings.speechLanguageCode,
                     onEndCall = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.Memory.route) {
+                MemoryScreen(
+                    chatViewModel = chatViewModel,
+                    onOpenTrash = { navController.navigate(Screen.Trash.route) },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.Trash.route) {
+                TrashScreen(
+                    chatViewModel = chatViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.CreatorInfo.route) {
+                CreatorInfoScreen(
+                    onBack = { navController.popBackStack() }
                 )
             }
         }

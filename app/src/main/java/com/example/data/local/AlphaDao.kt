@@ -8,11 +8,12 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface AlphaDao {
-    @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
-    fun getAllConversations(): Flow<List<ConversationEntity>>
+    // --- Active Conversations (User Isolated & Filtered by isDeleted = 0) ---
+    @Query("SELECT * FROM conversations WHERE isDeleted = 0 AND userId = :userId ORDER BY updatedAt DESC")
+    fun getAllConversations(userId: String = "local_user_1"): Flow<List<ConversationEntity>>
 
-    @Query("SELECT * FROM conversations WHERE title LIKE '%' || :query || '%' ORDER BY updatedAt DESC")
-    fun searchConversations(query: String): Flow<List<ConversationEntity>>
+    @Query("SELECT * FROM conversations WHERE isDeleted = 0 AND userId = :userId AND title LIKE '%' || :query || '%' ORDER BY updatedAt DESC")
+    fun searchConversations(query: String, userId: String = "local_user_1"): Flow<List<ConversationEntity>>
 
     @Query("SELECT * FROM conversations WHERE id = :conversationId")
     suspend fun getConversationById(conversationId: String): ConversationEntity?
@@ -20,9 +21,23 @@ interface AlphaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertConversation(conversation: ConversationEntity)
 
-    @Query("DELETE FROM conversations WHERE id = :conversationId")
-    suspend fun deleteConversation(conversationId: String)
+    @Query("UPDATE conversations SET title = :newTitle, updatedAt = :updatedAt WHERE id = :conversationId")
+    suspend fun renameConversation(conversationId: String, newTitle: String, updatedAt: Long = System.currentTimeMillis())
 
+    // --- Soft Delete & Recovery for Conversations ---
+    @Query("UPDATE conversations SET isDeleted = 1, deletedAt = :deletedAt WHERE id = :conversationId")
+    suspend fun softDeleteConversation(conversationId: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE conversations SET isDeleted = 0, deletedAt = NULL WHERE id = :conversationId")
+    suspend fun restoreConversation(conversationId: String)
+
+    @Query("SELECT * FROM conversations WHERE isDeleted = 1 AND userId = :userId ORDER BY deletedAt DESC")
+    fun getTrashConversations(userId: String = "local_user_1"): Flow<List<ConversationEntity>>
+
+    @Query("DELETE FROM conversations WHERE id = :conversationId")
+    suspend fun permanentDeleteConversation(conversationId: String)
+
+    // --- Messages ---
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC")
     fun getMessagesForConversation(conversationId: String): Flow<List<MessageEntity>>
 
@@ -31,4 +46,40 @@ interface AlphaDao {
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesForConversation(conversationId: String)
+
+    // --- Smart Memories (User Isolated & Filtered by isDeleted = 0) ---
+    @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId ORDER BY updatedAt DESC")
+    fun getAllMemories(userId: String = "local_user_1"): Flow<List<MemoryEntity>>
+
+    @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId AND category = :category ORDER BY updatedAt DESC")
+    fun getMemoriesByCategory(category: String, userId: String = "local_user_1"): Flow<List<MemoryEntity>>
+
+    @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId AND `key` = :key LIMIT 1")
+    suspend fun getMemoryByKey(key: String, userId: String = "local_user_1"): MemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMemory(memory: MemoryEntity)
+
+    // --- Soft Delete & Recovery for Memories ---
+    @Query("UPDATE memories SET isDeleted = 1, deletedAt = :deletedAt WHERE id = :memoryId")
+    suspend fun softDeleteMemory(memoryId: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE memories SET isDeleted = 0, deletedAt = NULL WHERE id = :memoryId")
+    suspend fun restoreMemory(memoryId: String)
+
+    @Query("SELECT * FROM memories WHERE isDeleted = 1 AND userId = :userId ORDER BY deletedAt DESC")
+    fun getTrashMemories(userId: String = "local_user_1"): Flow<List<MemoryEntity>>
+
+    @Query("DELETE FROM memories WHERE id = :memoryId")
+    suspend fun permanentDeleteMemory(memoryId: String)
+
+    // --- Delete My Data (Total User Wipe) ---
+    @Query("DELETE FROM conversations WHERE userId = :userId")
+    suspend fun deleteAllConversationsForUser(userId: String)
+
+    @Query("DELETE FROM messages WHERE userId = :userId")
+    suspend fun deleteAllMessagesForUser(userId: String)
+
+    @Query("DELETE FROM memories WHERE userId = :userId")
+    suspend fun deleteAllMemoriesForUser(userId: String)
 }

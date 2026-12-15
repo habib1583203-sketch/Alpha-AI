@@ -1,0 +1,325 @@
+package com.example.ui.screens.memory
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.model.MemoryRecord
+import com.example.ui.theme.*
+import com.example.viewmodel.ChatViewModel
+import java.text.SimpleDateFormat
+import java.util.*
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MemoryScreen(
+    chatViewModel: ChatViewModel,
+    onOpenTrash: () -> Unit,
+    onBack: () -> Unit
+) {
+    val memories by chatViewModel.memories.collectAsState()
+    val preferredName by chatViewModel.preferredName.collectAsState()
+
+    var nameInput by remember(preferredName) { mutableStateOf(preferredName) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    var newMemoryContent by remember { mutableStateOf("") }
+    var newMemoryCategory by remember { mutableStateOf("preference") }
+
+    val dateFormat = remember { SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Smart Memory", fontWeight = FontWeight.Bold, color = AlphaTextPrimary) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Back", tint = AlphaTextPrimary)
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenTrash) {
+                        Icon(imageVector = Icons.Default.DeleteSweep, contentDescription = "Trash & Recovery", tint = AlphaElectricBlueLight)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = AlphaSurface)
+            )
+        },
+        containerColor = AlphaBlack
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Preferred Name Section
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = AlphaSurface
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(imageVector = Icons.Default.Badge, contentDescription = null, tint = AlphaElectricBlue, modifier = Modifier.size(22.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Preferred Name",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = AlphaTextPrimary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Alpha AI remembers what to call you across chats (e.g. \"From now on, call me Jani\").",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaTextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = nameInput,
+                                onValueChange = { nameInput = it },
+                                placeholder = { Text("Enter your preferred name", color = AlphaTextSecondary, fontSize = 14.sp) },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                singleLine = true,
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = AlphaElectricBlue,
+                                    unfocusedBorderColor = AlphaOutline,
+                                    focusedContainerColor = AlphaBlack,
+                                    unfocusedContainerColor = AlphaBlack,
+                                    focusedTextColor = AlphaTextPrimary,
+                                    unfocusedTextColor = AlphaTextPrimary
+                                )
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = { chatViewModel.setPreferredName(nameInput) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = AlphaElectricBlue)
+                            ) {
+                                Text("Save", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Memories List Header & Add Button
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "ACTIVE MEMORIES (${memories.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AlphaElectricBlue,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Facts and preferences Alpha AI retains about you",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaTextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { showAddDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = AlphaSurfaceVariant,
+                            contentColor = AlphaElectricBlueLight
+                        )
+                    ) {
+                        Icon(imageVector = Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add Memory", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            if (memories.isEmpty()) {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = AlphaSurface
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = AlphaTextSecondary, modifier = Modifier.size(44.dp))
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text("No Memories Stored Yet", style = MaterialTheme.typography.bodyLarge, color = AlphaTextPrimary, fontWeight = FontWeight.Medium)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Tell Alpha AI to remember things in chat, like \"Remember I love Kotlin\" or \"Call me Jani\".",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AlphaTextSecondary,
+                                fontSize = 12.sp,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(memories) { memory ->
+                    MemoryItemCard(
+                        memory = memory,
+                        dateFormat = dateFormat,
+                        onDelete = { chatViewModel.softDeleteMemory(memory.id) }
+                    )
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(16.dp))
+                OutlinedButton(
+                    onClick = onOpenTrash,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AlphaElectricBlueLight)
+                ) {
+                    Icon(imageVector = Icons.Default.RestoreFromTrash, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("View Deleted Items in Trash & Recovery")
+                }
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddDialog = false },
+            title = { Text("Add Smart Memory", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Enter a fact, preference, or goal for Alpha AI to remember:", color = AlphaTextSecondary, fontSize = 13.sp)
+                    OutlinedTextField(
+                        value = newMemoryContent,
+                        onValueChange = { newMemoryContent = it },
+                        placeholder = { Text("e.g., Prefers dark mode and concise code snippets", color = AlphaTextSecondary) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        maxLines = 3
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (newMemoryContent.isNotBlank()) {
+                            val key = "mem_" + System.currentTimeMillis()
+                            chatViewModel.saveMemory(key, newMemoryCategory, newMemoryContent.trim())
+                            newMemoryContent = ""
+                            showAddDialog = false
+                        }
+                    }
+                ) {
+                    Text("Save", color = AlphaElectricBlueLight, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddDialog = false }) {
+                    Text("Cancel", color = AlphaTextSecondary)
+                }
+            },
+            containerColor = AlphaSurface
+        )
+    }
+}
+
+@Composable
+fun MemoryItemCard(
+    memory: MemoryRecord,
+    dateFormat: SimpleDateFormat,
+    onDelete: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = AlphaSurface
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AlphaSurfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = when (memory.category) {
+                        "preferred_name" -> Icons.Default.Badge
+                        "fact" -> Icons.Default.Lightbulb
+                        "learning" -> Icons.Default.School
+                        else -> Icons.Default.Bookmark
+                    },
+                    contentDescription = null,
+                    tint = AlphaElectricBlue,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = memory.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AlphaTextPrimary,
+                    fontSize = 13.sp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "${memory.category} • ${dateFormat.format(Date(memory.createdAt))}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AlphaTextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = "Move to Trash",
+                    tint = AlphaError,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}

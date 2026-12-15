@@ -6,33 +6,56 @@ import com.example.data.local.MessageEntity
 import kotlinx.coroutines.flow.Flow
 
 class ChatRepository(private val dao: AlphaDao) {
-    val allConversations: Flow<List<ConversationEntity>> = dao.getAllConversations()
+    val allConversations: Flow<List<ConversationEntity>>
+        get() = dao.getAllConversations("local_user_1")
 
-    fun searchConversations(query: String): Flow<List<ConversationEntity>> {
-        return dao.searchConversations(query)
+    fun getConversations(userId: String = "local_user_1"): Flow<List<ConversationEntity>> {
+        return dao.getAllConversations(userId)
+    }
+
+    fun searchConversations(query: String, userId: String = "local_user_1"): Flow<List<ConversationEntity>> {
+        return dao.searchConversations(query, userId)
+    }
+
+    fun getTrashConversations(userId: String = "local_user_1"): Flow<List<ConversationEntity>> {
+        return dao.getTrashConversations(userId)
     }
 
     fun getMessages(conversationId: String): Flow<List<MessageEntity>> {
         return dao.getMessagesForConversation(conversationId)
     }
 
-    suspend fun createConversation(title: String): String {
-        val conversation = ConversationEntity(title = title)
+    suspend fun createConversation(title: String, userId: String = "local_user_1"): String {
+        val conversation = ConversationEntity(title = title, userId = userId)
         dao.insertConversation(conversation)
         return conversation.id
     }
 
-    suspend fun updateConversationTitle(conversationId: String, title: String) {
-        val existing = dao.getConversationById(conversationId)
-        if (existing != null) {
-            dao.insertConversation(existing.copy(title = title, updatedAt = System.currentTimeMillis()))
-        }
+    suspend fun renameConversation(conversationId: String, newTitle: String) {
+        dao.renameConversation(conversationId, newTitle)
     }
 
-    suspend fun addMessage(conversationId: String, role: String, content: String) {
-        val message = MessageEntity(conversationId = conversationId, role = role, content = content)
+    suspend fun updateConversationTitle(conversationId: String, newTitle: String) {
+        dao.renameConversation(conversationId, newTitle)
+    }
+
+    suspend fun addMessage(
+        conversationId: String,
+        role: String,
+        content: String,
+        userId: String = "local_user_1",
+        hasCreatorPhoto: Boolean = false
+    ) {
+        val message = MessageEntity(
+            conversationId = conversationId,
+            userId = userId,
+            role = role,
+            content = content,
+            hasCreatorPhoto = hasCreatorPhoto,
+            timestamp = System.currentTimeMillis()
+        )
         dao.insertMessage(message)
-        // Update conversation timestamp
+
         val conv = dao.getConversationById(conversationId)
         if (conv != null) {
             dao.insertConversation(conv.copy(updatedAt = System.currentTimeMillis()))
@@ -40,7 +63,25 @@ class ChatRepository(private val dao: AlphaDao) {
     }
 
     suspend fun deleteConversation(conversationId: String) {
+        dao.softDeleteConversation(conversationId, System.currentTimeMillis())
+    }
+
+    suspend fun softDeleteConversation(conversationId: String) {
+        dao.softDeleteConversation(conversationId, System.currentTimeMillis())
+    }
+
+    suspend fun restoreConversation(conversationId: String) {
+        dao.restoreConversation(conversationId)
+    }
+
+    suspend fun permanentDeleteConversation(conversationId: String) {
         dao.deleteMessagesForConversation(conversationId)
-        dao.deleteConversation(conversationId)
+        dao.permanentDeleteConversation(conversationId)
+    }
+
+    suspend fun deleteAllUserData(userId: String = "local_user_1") {
+        dao.deleteAllConversationsForUser(userId)
+        dao.deleteAllMessagesForUser(userId)
+        dao.deleteAllMemoriesForUser(userId)
     }
 }

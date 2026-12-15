@@ -40,6 +40,7 @@ import com.example.ui.theme.*
 import com.example.util.NetworkMonitor
 import com.example.util.VoiceHelper
 import com.example.viewmodel.ChatUiState
+import com.example.ui.components.CreatorPhotoCard
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -517,7 +518,21 @@ fun MessageItem(
                 color = if (isUser) AlphaElectricBlue else AlphaSurfaceVariant
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    RenderFormattedContent(message.content, isUser)
+                    val displayContent = if (!isUser) message.content.replace("[CREATOR_PHOTO]", "").trim() else message.content
+                    if (displayContent.isNotBlank()) {
+                        RenderFormattedContent(displayContent, isUser)
+                    }
+
+                    // Render official Creator Photo Card when requested
+                    if (!isUser && (message.hasCreatorPhoto || message.content.contains("[CREATOR_PHOTO]"))) {
+                        if (displayContent.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
+                        val asksAge = message.content.contains("age", ignoreCase = true) ||
+                                message.content.contains("old", ignoreCase = true) ||
+                                message.content.contains("umr", ignoreCase = true)
+                        CreatorPhotoCard(showAge = asksAge)
+                    }
 
                     // Always Show Translation feature if enabled and assistant response
                     if (!isUser && settings.alwaysShowTranslation) {
@@ -525,7 +540,7 @@ fun MessageItem(
                         Divider(color = AlphaOutline.copy(alpha = 0.5f))
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "[Translation (${settings.language})]: ${message.content.take(80)}...",
+                            text = "[Translation (${settings.language})]: ${displayContent.take(80)}...",
                             style = MaterialTheme.typography.bodySmall,
                             color = AlphaElectricBlueLight,
                             fontSize = 12.sp

@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.local.ConversationEntity
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
@@ -25,10 +26,14 @@ import java.util.*
 fun ChatHistoryScreen(
     conversations: List<ConversationEntity>,
     onSelectConversation: (String) -> Unit,
+    onRenameConversation: (String, String) -> Unit = { _, _ -> },
     onDeleteConversation: (String) -> Unit,
+    onOpenTrash: () -> Unit = {},
     onBack: () -> Unit
 ) {
     var conversationToDelete by remember { mutableStateOf<ConversationEntity?>(null) }
+    var conversationToRename by remember { mutableStateOf<ConversationEntity?>(null) }
+    var renameInput by remember { mutableStateOf("") }
     val dateFormat = remember { SimpleDateFormat("MMM dd, yyyy • HH:mm", Locale.getDefault()) }
 
     Scaffold(
@@ -38,6 +43,11 @@ fun ChatHistoryScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Back", tint = AlphaTextPrimary)
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenTrash) {
+                        Icon(imageVector = Icons.Default.DeleteSweep, contentDescription = "Trash & Recovery", tint = AlphaElectricBlueLight)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = AlphaSurface)
@@ -76,6 +86,15 @@ fun ChatHistoryScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = AlphaTextSecondary
                     )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    OutlinedButton(
+                        onClick = onOpenTrash,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AlphaElectricBlueLight)
+                    ) {
+                        Icon(imageVector = Icons.Default.RestoreFromTrash, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Open Trash & Recovery")
+                    }
                 }
             } else {
                 LazyColumn(
@@ -98,16 +117,16 @@ fun ChatHistoryScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .padding(14.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.ChatBubbleOutline,
                                     contentDescription = null,
                                     tint = AlphaElectricBlue,
-                                    modifier = Modifier.size(24.dp)
+                                    modifier = Modifier.size(22.dp)
                                 )
-                                Spacer(modifier = Modifier.width(16.dp))
+                                Spacer(modifier = Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = conv.title,
@@ -116,18 +135,33 @@ fun ChatHistoryScreen(
                                         color = AlphaTextPrimary,
                                         maxLines = 1
                                     )
-                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = dateFormat.format(Date(conv.updatedAt)),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = AlphaTextSecondary
+                                        color = AlphaTextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        conversationToRename = conv
+                                        renameInput = conv.title
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Rename Conversation",
+                                        tint = AlphaTextSecondary,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                                 IconButton(onClick = { conversationToDelete = conv }) {
                                     Icon(
                                         imageVector = Icons.Default.DeleteOutline,
-                                        contentDescription = "Delete Conversation",
-                                        tint = AlphaError
+                                        contentDescription = "Move to Trash",
+                                        tint = AlphaError,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
@@ -136,12 +170,52 @@ fun ChatHistoryScreen(
                 }
             }
 
-            // Deletion Confirmation Dialog
+            // Rename Dialog
+            if (conversationToRename != null) {
+                AlertDialog(
+                    onDismissRequest = { conversationToRename = null },
+                    title = { Text("Rename Conversation", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+                    text = {
+                        OutlinedTextField(
+                            value = renameInput,
+                            onValueChange = { renameInput = it },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = AlphaElectricBlue,
+                                unfocusedBorderColor = AlphaOutline,
+                                focusedTextColor = AlphaTextPrimary,
+                                unfocusedTextColor = AlphaTextPrimary
+                            )
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                if (renameInput.isNotBlank()) {
+                                    conversationToRename?.let { onRenameConversation(it.id, renameInput.trim()) }
+                                    conversationToRename = null
+                                }
+                            }
+                        ) {
+                            Text("Rename", color = AlphaElectricBlueLight, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { conversationToRename = null }) {
+                            Text("Cancel", color = AlphaTextSecondary)
+                        }
+                    },
+                    containerColor = AlphaSurface
+                )
+            }
+
+            // Move to Trash Confirmation Dialog
             if (conversationToDelete != null) {
                 AlertDialog(
                     onDismissRequest = { conversationToDelete = null },
-                    title = { Text("Delete Conversation", color = AlphaTextPrimary) },
-                    text = { Text("Are you sure you want to delete \"${conversationToDelete?.title}\"? This action cannot be undone.", color = AlphaTextSecondary) },
+                    title = { Text("Move to Trash?", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+                    text = { Text("Move \"${conversationToDelete?.title}\" to Trash? You can restore it later from Trash & Recovery.", color = AlphaTextSecondary) },
                     confirmButton = {
                         TextButton(
                             onClick = {
@@ -149,7 +223,7 @@ fun ChatHistoryScreen(
                                 conversationToDelete = null
                             }
                         ) {
-                            Text("Delete", color = AlphaError, fontWeight = FontWeight.Bold)
+                            Text("Move to Trash", color = AlphaError, fontWeight = FontWeight.Bold)
                         }
                     },
                     dismissButton = {

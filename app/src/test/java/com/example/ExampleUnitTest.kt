@@ -19,7 +19,10 @@ class ExampleUnitTest {
         assertEquals(IntentType.APP_PLANNING, aiRepo.detectIntent("I have an app idea for a food delivery startup"))
         assertEquals(IntentType.RESEARCH, aiRepo.detectIntent("Search web for latest AI news"))
         assertEquals(IntentType.APP_SEARCH, aiRepo.detectIntent("Find play store app for photo editing"))
-        assertEquals(IntentType.IMAGE_SEARCH, aiRepo.detectIntent("Find image of Karakoram mountains"))
+        assertEquals(IntentType.CREATOR_PHOTO, aiRepo.detectIntent("Show me your creator's photo"))
+        assertEquals(IntentType.CREATOR_QUERY, aiRepo.detectIntent("Who created you?"))
+        assertEquals(IntentType.WEATHER, aiRepo.detectIntent("What is the weather in Islamabad today?"))
+        assertEquals(IntentType.TIME_DATE, aiRepo.detectIntent("What time is it right now?"))
         assertEquals(IntentType.GENERAL, aiRepo.detectIntent("Hello, how are you today?"))
     }
 
