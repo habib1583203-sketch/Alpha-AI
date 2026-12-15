@@ -4,9 +4,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
@@ -39,6 +39,7 @@ fun AppDrawer(
     onOpenImagesAndFiles: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProfile: () -> Unit,
+    onOpenStudentMode: () -> Unit = {},
     onLogout: () -> Unit,
     onCloseDrawer: () -> Unit
 ) {
@@ -53,16 +54,16 @@ fun AppDrawer(
                 .background(AlphaCharcoal)
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
             // Drawer Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp),
+                    .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AlphaBrandMark(sizeDp = 36, accentColor = AlphaGold)
+                AlphaBrandMark(sizeDp = 34, accentColor = AlphaGold)
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -91,78 +92,86 @@ fun AppDrawer(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-            // Primary Side Menu Items
-            DrawerMenuItem(
-                icon = Icons.Default.Add,
-                label = "New Chat",
-                tag = "drawer_new_chat",
-                highlightAccent = true
-            ) {
-                onNewChat()
-                onCloseDrawer()
-            }
-            DrawerMenuItem(
-                icon = Icons.Default.Search,
-                label = "Search Chats",
-                tag = "drawer_search_chats"
-            ) {
-                onOpenSearch()
-                onCloseDrawer()
-            }
-            DrawerMenuItem(
-                icon = Icons.Default.History,
-                label = "Chat History",
-                tag = "drawer_chat_history"
-            ) {
-                onOpenHistory()
-                onCloseDrawer()
-            }
-            DrawerMenuItem(
-                icon = Icons.Default.PermMedia,
-                label = "Images & Files",
-                tag = "drawer_images_files"
-            ) {
-                onOpenImagesAndFiles()
-                onCloseDrawer()
-            }
-            DrawerMenuItem(
-                icon = Icons.Default.Settings,
-                label = "Settings",
-                tag = "drawer_settings"
-            ) {
-                onOpenSettings()
-                onCloseDrawer()
-            }
-            DrawerMenuItem(
-                icon = Icons.Default.Person,
-                label = "Profile",
-                tag = "drawer_profile"
-            ) {
-                onOpenProfile()
-                onCloseDrawer()
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            HorizontalDivider(color = AlphaHairline, thickness = 1.dp)
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = "RECENT CHATS",
-                style = MaterialTheme.typography.labelSmall,
-                color = AlphaGray,
-                letterSpacing = 0.8.sp,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-
-            LazyColumn(
+            Column(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                items(conversations.take(15), key = { it.id }) { conv ->
+                DrawerMenuItem(
+                    icon = Icons.Default.Add,
+                    label = "New Chat",
+                    tag = "drawer_new_chat",
+                    highlightAccent = true
+                ) {
+                    onNewChat()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.School,
+                    label = "Student Mode",
+                    tag = "drawer_student_mode",
+                    highlightAccent = true
+                ) {
+                    onOpenStudentMode()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.Search,
+                    label = "Search Chats",
+                    tag = "drawer_search_chats"
+                ) {
+                    onOpenSearch()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.History,
+                    label = "Chat History",
+                    tag = "drawer_chat_history"
+                ) {
+                    onOpenHistory()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.PermMedia,
+                    label = "Images & Files",
+                    tag = "drawer_images_files"
+                ) {
+                    onOpenImagesAndFiles()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.Settings,
+                    label = "Settings",
+                    tag = "drawer_settings"
+                ) {
+                    onOpenSettings()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.Person,
+                    label = "Profile",
+                    tag = "drawer_profile"
+                ) {
+                    onOpenProfile()
+                    onCloseDrawer()
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = AlphaHairline, thickness = 1.dp)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "RECENT CHATS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AlphaGray,
+                    letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+
+                conversations.take(15).forEach { conv ->
                     val isSelected = conv.id == currentConversationId
                     Surface(
                         modifier = Modifier
@@ -199,9 +208,9 @@ fun AppDrawer(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-            HorizontalDivider(color = AlphaHairline, thickness = 1.dp)
             Spacer(modifier = Modifier.height(6.dp))
+            HorizontalDivider(color = AlphaHairline, thickness = 1.dp)
+            Spacer(modifier = Modifier.height(4.dp))
 
             if (userProfile.isAuthenticated) {
                 TextButton(

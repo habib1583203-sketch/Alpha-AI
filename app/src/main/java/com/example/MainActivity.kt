@@ -13,6 +13,7 @@ import com.example.util.configureAppCheck
 import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.SettingsViewModel
+import com.example.viewmodel.StudentViewModel
 
 open class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -30,11 +31,13 @@ open class MainActivity : ComponentActivity() {
         val chatViewModel: ChatViewModel = viewModel()
         val authViewModel: AuthViewModel = viewModel()
         val settingsViewModel: SettingsViewModel = viewModel()
+        val studentViewModel: StudentViewModel = viewModel()
 
         AlphaNavHost(
           chatViewModel = chatViewModel,
           authViewModel = authViewModel,
-          settingsViewModel = settingsViewModel
+          settingsViewModel = settingsViewModel,
+          studentViewModel = studentViewModel
         )
       }
     }

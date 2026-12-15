@@ -151,12 +151,12 @@ class AlphaHomepageUiTest {
             }
         }
 
-        composeRule.onNodeWithText("New Chat").performClick()
-        composeRule.onNodeWithText("Search Chats").performClick()
-        composeRule.onNodeWithText("Chat History").performClick()
-        composeRule.onNodeWithText("Images & Files").performClick()
-        composeRule.onNodeWithText("Settings").performClick()
-        composeRule.onNodeWithText("Profile").performClick()
+        composeRule.onNodeWithText("New Chat").performScrollTo().performClick()
+        composeRule.onNodeWithText("Search Chats").performScrollTo().performClick()
+        composeRule.onNodeWithText("Chat History").performScrollTo().performClick()
+        composeRule.onNodeWithText("Images & Files").performScrollTo().performClick()
+        composeRule.onNodeWithText("Settings").performScrollTo().performClick()
+        composeRule.onNodeWithText("Profile").performScrollTo().performClick()
 
         assertTrue(newChatClicked)
         assertTrue(searchClicked)

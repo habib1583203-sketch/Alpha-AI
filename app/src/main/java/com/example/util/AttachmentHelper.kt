@@ -25,8 +25,8 @@ data class PreparedAttachmentPayload(
 )
 
 object AttachmentHelper {
-    private const val MAX_INLINE_BYTES = 4 * 1024 * 1024 // 4 MB
-    private const val MAX_TEXT_CHARS = 24_000
+    private const val MAX_INLINE_BYTES = 10 * 1024 * 1024 // 10 MB (safely under 20 MB Gemini inline limit)
+    private const val MAX_TEXT_CHARS = 40_000
 
     fun inspectUri(context: Context, uri: Uri): PendingAttachment {
         val resolver = context.contentResolver

@@ -12,13 +12,21 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConversationEntity::class,
         MessageEntity::class,
         MemoryEntity::class,
-        AttachmentEntity::class
+        AttachmentEntity::class,
+        StudentProfileEntity::class,
+        StudyNoteEntity::class,
+        FlashcardEntity::class,
+        StudyPlanItemEntity::class,
+        QuizResultEntity::class,
+        LessonProgressEntity::class,
+        StudentFileEntity::class
     ],
-    version = 4,
+    version = 6,
     exportSchema = false
 )
 abstract class AlphaDatabase : RoomDatabase() {
     abstract fun alphaDao(): AlphaDao
+    abstract fun studentDao(): StudentDao
 
     companion object {
         @Volatile
@@ -56,6 +64,139 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `student_profiles` (
+                        `userId` TEXT NOT NULL,
+                        `educationLevel` TEXT NOT NULL,
+                        `gradeClass` TEXT NOT NULL,
+                        `boardOrInstitution` TEXT NOT NULL,
+                        `subjectsCsv` TEXT NOT NULL,
+                        `preferredLanguage` TEXT NOT NULL,
+                        `learningPreferences` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`userId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `study_notes` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `subject` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `noteType` TEXT NOT NULL,
+                        `language` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `sourceSummary` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `flashcards` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `subject` TEXT NOT NULL,
+                        `frontQuestion` TEXT NOT NULL,
+                        `backAnswer` TEXT NOT NULL,
+                        `nextReviewAt` INTEGER NOT NULL,
+                        `intervalDays` INTEGER NOT NULL,
+                        `repetitions` INTEGER NOT NULL,
+                        `easeFactor` REAL NOT NULL,
+                        `lastReviewedAt` INTEGER,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `study_plan_items` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `subject` TEXT NOT NULL,
+                        `goalTitle` TEXT NOT NULL,
+                        `scheduledDateIso` TEXT NOT NULL,
+                        `scheduledTimeLabel` TEXT NOT NULL,
+                        `durationMinutes` INTEGER NOT NULL,
+                        `examDateIso` TEXT NOT NULL,
+                        `isCompleted` INTEGER NOT NULL,
+                        `reminderEnabled` INTEGER NOT NULL,
+                        `reminderTriggerMillis` INTEGER,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `quiz_results` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `subject` TEXT NOT NULL,
+                        `topic` TEXT NOT NULL,
+                        `difficulty` TEXT NOT NULL,
+                        `questionCount` INTEGER NOT NULL,
+                        `score` INTEGER NOT NULL,
+                        `totalQuestions` INTEGER NOT NULL,
+                        `weakAreas` TEXT NOT NULL,
+                        `summaryFeedback` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `lesson_progress` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `subject` TEXT NOT NULL,
+                        `topic` TEXT NOT NULL,
+                        `completed` INTEGER NOT NULL,
+                        `completedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `student_files` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `mimeType` TEXT NOT NULL,
+                        `localPath` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `isImage` INTEGER NOT NULL,
+                        `cachedSummary` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE student_profiles ADD COLUMN country TEXT NOT NULL DEFAULT 'Pakistan'")
+                db.execSQL("ALTER TABLE student_profiles ADD COLUMN regionOrState TEXT NOT NULL DEFAULT 'Khyber Pakhtunkhwa'")
+                db.execSQL("ALTER TABLE student_profiles ADD COLUMN curriculum TEXT NOT NULL DEFAULT 'Pakistani Matric & Intermediate'")
+                db.execSQL("ALTER TABLE student_profiles ADD COLUMN learningLevel TEXT NOT NULL DEFAULT 'Intermediate / Balanced'")
+                db.execSQL("ALTER TABLE student_files ADD COLUMN fileTypeTag TEXT NOT NULL DEFAULT 'STUDY_FILE'")
+                db.execSQL("ALTER TABLE student_files ADD COLUMN subject TEXT NOT NULL DEFAULT 'General'")
+                db.execSQL("ALTER TABLE student_files ADD COLUMN activeChapterOrPage TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getDatabase(context: Context): AlphaDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -63,7 +204,7 @@ abstract class AlphaDatabase : RoomDatabase() {
                     AlphaDatabase::class.java,
                     "alpha_ai_database"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

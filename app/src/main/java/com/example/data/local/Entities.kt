@@ -57,3 +57,106 @@ data class AttachmentEntity(
     val isImage: Boolean,
     val createdAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "student_profiles")
+data class StudentProfileEntity(
+    @PrimaryKey val userId: String = "local_user_1",
+    val country: String = "Pakistan",
+    val regionOrState: String = "Khyber Pakhtunkhwa",
+    val curriculum: String = "Pakistani Matric & Intermediate",
+    val educationLevel: String = "Matric (Class 9–10)",
+    val gradeClass: String = "Class 10 (Matric II)",
+    val boardOrInstitution: String = "Abbottabad Board (BISE Abbottabad)",
+    val subjectsCsv: String = "Algebra,Physics,Chemistry,Computer Fundamentals,English,Urdu",
+    val preferredLanguage: String = "Auto (Match My Message)",
+    val learningLevel: String = "Intermediate / Balanced",
+    val learningPreferences: String = "Step-by-step simple explanations with real-life examples",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "study_notes")
+data class StudyNoteEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val subject: String,
+    val title: String,
+    val noteType: String, // SUMMARY, DEFINITIONS, KEY_CONCEPTS, REVISION, QA_NOTES
+    val language: String = "English",
+    val content: String,
+    val sourceSummary: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "flashcards")
+data class FlashcardEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val subject: String,
+    val frontQuestion: String,
+    val backAnswer: String,
+    val nextReviewAt: Long = System.currentTimeMillis(),
+    val intervalDays: Int = 0,
+    val repetitions: Int = 0,
+    val easeFactor: Double = 2.5,
+    val lastReviewedAt: Long? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "study_plan_items")
+data class StudyPlanItemEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val subject: String,
+    val goalTitle: String,
+    val scheduledDateIso: String, // YYYY-MM-DD
+    val scheduledTimeLabel: String = "05:00 PM",
+    val durationMinutes: Int = 45,
+    val examDateIso: String = "",
+    val isCompleted: Boolean = false,
+    val reminderEnabled: Boolean = false,
+    val reminderTriggerMillis: Long? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "quiz_results")
+data class QuizResultEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val subject: String,
+    val topic: String,
+    val difficulty: String,
+    val questionCount: Int,
+    val score: Int,
+    val totalQuestions: Int,
+    val weakAreas: String = "",
+    val summaryFeedback: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "lesson_progress")
+data class LessonProgressEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val subject: String,
+    val topic: String,
+    val completed: Boolean = true,
+    val completedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "student_files")
+data class StudentFileEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val fileName: String,
+    val mimeType: String,
+    val localPath: String,
+    val sizeBytes: Long,
+    val isImage: Boolean,
+    val fileTypeTag: String = "STUDY_FILE", // "BOOK", "NOTES", "DOC", "IMAGE"
+    val subject: String = "General",
+    val activeChapterOrPage: String = "",
+    val cachedSummary: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+

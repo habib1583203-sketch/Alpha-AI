@@ -5,6 +5,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -19,11 +20,13 @@ import com.example.ui.screens.history.SearchScreen
 import com.example.ui.screens.memory.MemoryScreen
 import com.example.ui.screens.profile.ProfileScreen
 import com.example.ui.screens.settings.SettingsScreen
+import com.example.ui.screens.student.*
 import com.example.ui.screens.trash.TrashScreen
 import com.example.ui.screens.voice.LiveVoiceScreen
 import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.SettingsViewModel
+import com.example.viewmodel.StudentViewModel
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -32,6 +35,7 @@ fun AlphaNavHost(
     chatViewModel: ChatViewModel,
     authViewModel: AuthViewModel,
     settingsViewModel: SettingsViewModel,
+    studentViewModel: StudentViewModel = viewModel(),
     navController: NavHostController = rememberNavController()
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -51,6 +55,7 @@ fun AlphaNavHost(
 
     LaunchedEffect(userProfile.id) {
         chatViewModel.setUserId(userProfile.id)
+        studentViewModel.setUserId(userProfile.id)
     }
 
     val startDestination = Screen.Chat.route
@@ -81,6 +86,7 @@ fun AlphaNavHost(
                 onOpenImagesAndFiles = { navController.navigate(Screen.ImagesAndFiles.route) },
                 onOpenSettings = { navController.navigate(Screen.Settings.route) },
                 onOpenProfile = { navController.navigate(Screen.Profile.route) },
+                onOpenStudentMode = { navController.navigate(Screen.StudentDashboard.route) },
                 onLogout = { authViewModel.logout() },
                 onCloseDrawer = { coroutineScope.launch { drawerState.close() } }
             )
@@ -228,6 +234,96 @@ fun AlphaNavHost(
             }
             composable(Screen.CreatorInfo.route) {
                 CreatorInfoScreen(
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentDashboard.route) {
+                StudentDashboardScreen(
+                    studentViewModel = studentViewModel,
+                    onOpenTutor = { mode ->
+                        studentViewModel.selectTutorMode(mode)
+                        navController.navigate(Screen.StudentTutor.route)
+                    },
+                    onOpenBookTutor = { navController.navigate(Screen.StudentBookTutor.route) },
+                    onOpenSubjects = { navController.navigate(Screen.StudentSubjects.route) },
+                    onOpenNotes = { navController.navigate(Screen.StudentNotes.route) },
+                    onOpenFlashcards = { navController.navigate(Screen.StudentFlashcards.route) },
+                    onOpenPlanner = { navController.navigate(Screen.StudentPlanner.route) },
+                    onOpenQuiz = { navController.navigate(Screen.StudentQuiz.route) },
+                    onOpenFiles = { navController.navigate(Screen.StudentFiles.route) },
+                    onOpenProfile = { navController.navigate(Screen.StudentProfile.route) },
+                    onOpenTranslationChat = {
+                        navController.navigate(Screen.Chat.route) {
+                            popUpTo(Screen.Chat.route) { inclusive = true }
+                        }
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentBookTutor.route) {
+                BookTutorScreen(
+                    studentViewModel = studentViewModel,
+                    dataSaving = settings.dataSaving,
+                    onOpenQuiz = { navController.navigate(Screen.StudentQuiz.route) },
+                    onOpenFlashcards = { navController.navigate(Screen.StudentFlashcards.route) },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentTutor.route) {
+                StudentTutorScreen(
+                    studentViewModel = studentViewModel,
+                    dataSaving = settings.dataSaving,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentSubjects.route) {
+                StudentSubjectsScreen(
+                    studentViewModel = studentViewModel,
+                    onStudyTopic = { subject, topic, mode ->
+                        studentViewModel.selectTutorMode(
+                            mode = mode,
+                            subject = subject,
+                            starterPrompt = "Teach me \"$topic\" in $subject step by step with simple real-life examples."
+                        )
+                        navController.navigate(Screen.StudentTutor.route)
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentNotes.route) {
+                StudentNotesScreen(
+                    studentViewModel = studentViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentFlashcards.route) {
+                StudentFlashcardsScreen(
+                    studentViewModel = studentViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentQuiz.route) {
+                StudentQuizScreen(
+                    studentViewModel = studentViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentPlanner.route) {
+                StudentPlannerScreen(
+                    studentViewModel = studentViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentFiles.route) {
+                StudentFilesScreen(
+                    studentViewModel = studentViewModel,
+                    onOpenBookTutor = { navController.navigate(Screen.StudentBookTutor.route) },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.StudentProfile.route) {
+                StudentProfileScreen(
+                    studentViewModel = studentViewModel,
                     onBack = { navController.popBackStack() }
                 )
             }
