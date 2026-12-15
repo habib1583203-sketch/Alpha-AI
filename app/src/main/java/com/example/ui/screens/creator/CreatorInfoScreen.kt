@@ -55,25 +55,23 @@ fun CreatorInfoScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             item {
-                // Large Creator Avatar & Verified Badge
+                // Official Creator Portrait Photo
                 Box(
                     modifier = Modifier
-                        .size(110.dp)
-                        .clip(CircleShape)
+                        .size(148.dp)
+                        .clip(RoundedCornerShape(24.dp))
                         .border(
-                            width = 3.dp,
+                            width = 2.5.dp,
                             brush = Brush.sweepGradient(listOf(AlphaElectricBlue, AlphaElectricBlueLight, AlphaElectricBlue)),
-                            shape = CircleShape
+                            shape = RoundedCornerShape(24.dp)
                         )
                         .background(AlphaSurfaceVariant),
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.creator_habibullah),
-                        contentDescription = "Habibullah Profile",
-                        modifier = Modifier
-                            .size(110.dp)
-                            .clip(CircleShape),
+                        contentDescription = "Habibullah Official Creator Photo",
+                        modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
                 }

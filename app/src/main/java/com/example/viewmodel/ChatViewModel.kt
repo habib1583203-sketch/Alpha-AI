@@ -269,7 +269,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _chatUiState.value = ChatUiState.Loading
 
             // Weather live lookup if needed
-            val intent = aiRepository.detectIntent(content)
+            val intent = aiRepository.detectIntent(content, historyContext)
             val weatherContext = if (intent == com.example.data.repository.IntentType.WEATHER) {
                 val city = extractCityForWeather(content)
                 WeatherService.fetchWeather(city).getOrNull()
@@ -321,7 +321,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             _chatUiState.value = ChatUiState.Loading
 
-            val intent = aiRepository.detectIntent(lastUserMessage.content)
+            val intent = aiRepository.detectIntent(lastUserMessage.content, historyContext)
             val weatherContext = if (intent == com.example.data.repository.IntentType.WEATHER) {
                 val city = extractCityForWeather(lastUserMessage.content)
                 WeatherService.fetchWeather(city).getOrNull()

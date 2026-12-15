@@ -101,6 +101,15 @@ class ExampleUnitTest {
         // Explicit creator photo requests must trigger CREATOR_PHOTO
         assertEquals(IntentType.CREATOR_PHOTO, aiRepo.detectIntent("Show me your creator's photo"))
         assertEquals(IntentType.CREATOR_PHOTO, aiRepo.detectIntent("Send Habibullah's picture"))
+        assertEquals(IntentType.CREATOR_PHOTO, aiRepo.detectIntent("Habibullah ka photo send karo"))
+
+        // Roman Urdu creator query and follow-up photo request
+        assertEquals(IntentType.CREATOR_QUERY, aiRepo.detectIntent("Aapko kisne banaya hai?"))
+        val history = listOf(
+            "user" to "Aapko kisne banaya hai?",
+            "assistant" to "Mujhe Habibullah ne banaya hai."
+        )
+        assertEquals(IntentType.CREATOR_PHOTO, aiRepo.detectIntent("Uska photo send karo", history))
 
         val photoInstruction = aiRepo.buildSystemInstruction(IntentType.CREATOR_PHOTO)
         assertTrue(photoInstruction.contains("[CREATOR_PHOTO]"))

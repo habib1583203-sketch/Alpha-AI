@@ -484,7 +484,8 @@ fun StreamingBubble(text: String) {
                 color = AlphaSurfaceVariant
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Text(text = text, style = MaterialTheme.typography.bodyMedium, color = AlphaTextPrimary, fontSize = 14.sp)
+                    val cleanStreamingText = text.replace("[CREATOR_PHOTO]", "").trim()
+                    Text(text = cleanStreamingText, style = MaterialTheme.typography.bodyMedium, color = AlphaTextPrimary, fontSize = 14.sp)
                 }
             }
         }

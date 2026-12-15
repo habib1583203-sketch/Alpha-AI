@@ -101,22 +101,46 @@ class AiRepository {
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
-    fun detectIntent(prompt: String): IntentType {
+    fun detectIntent(
+        prompt: String,
+        recentHistory: List<Pair<String, String>> = emptyList()
+    ): IntentType {
         val lower = prompt.lowercase()
+        val asksPhotoWord = lower.contains("photo") || lower.contains("picture") ||
+            lower.contains("pic") || lower.contains("tasveer") || lower.contains("tasweer") ||
+            (lower.contains("image") && !lower.contains("image search")) || lower.contains("look like")
 
-        // 1. Creator Photo requests
-        if ((lower.contains("creator") || lower.contains("habibullah") || lower.contains("developer") || lower.contains("maker") || lower.contains("owner")) &&
-            (lower.contains("photo") || lower.contains("picture") || lower.contains("image") || lower.contains("pic") || lower.contains("tasveer") || lower.contains("look like"))
-        ) {
+        val mentionsCreatorEntity = lower.contains("creator") || lower.contains("habibullah") ||
+            lower.contains("developer") || lower.contains("maker") || lower.contains("owner") ||
+            lower.contains("banane wale") || lower.contains("banane wala")
+
+        val mentionsFollowUpPronoun = lower.contains("uska") || lower.contains("us ka") ||
+            lower.contains("uski") || lower.contains("us ki") || lower.contains("unka") ||
+            lower.contains("un ka") || lower.contains("unki") || lower.contains("un ki") ||
+            lower.contains("his ") || lower.contains("send karo") || lower.contains("bhejo") || lower.contains("dikhao")
+
+        val historyMentionedCreator = recentHistory.takeLast(4).any { (_, text) ->
+            val h = text.lowercase()
+            h.contains("habibullah") || h.contains("creator") || h.contains("kisne banaya") || h.contains("kis ne banaya")
+        }
+
+        // 1. Creator Photo requests (explicit or follow-up after asking who created Alpha AI)
+        if (asksPhotoWord && (mentionsCreatorEntity || (mentionsFollowUpPronoun && (historyMentionedCreator || lower.contains("uska photo") || lower.contains("us ka photo"))))) {
             return IntentType.CREATOR_PHOTO
         }
 
-        // 2. Creator Identity queries
-        if (lower.contains("who created you") || lower.contains("who made you") || lower.contains("who is your creator") ||
+        // 2. Creator Identity queries (English, Roman Urdu, Urdu, Pashto)
+        if (lower.contains("who created you") || lower.contains("who made you") || lower.contains("who built you") ||
+            lower.contains("who developed you") || lower.contains("who is your creator") ||
             lower.contains("who made alpha ai") || lower.contains("creator's name") || lower.contains("creator name") ||
             lower.contains("who is habibullah") || lower.contains("where is your creator from") ||
             lower.contains("how old is your creator") || lower.contains("what does your creator study") ||
-            lower.contains("tumhe kisne banaya") || lower.contains("aap ko kis ne banaya") || lower.contains("creator kaun hai")
+            lower.contains("whose photo") || lower.contains("whose picture") ||
+            lower.contains("kisne banaya") || lower.contains("kis ne banaya") ||
+            lower.contains("kisne bnaya") || lower.contains("kis ne bnaya") ||
+            lower.contains("creator kaun hai") || lower.contains("kiski photo") || lower.contains("kis ki photo") ||
+            lower.contains("kiski tasveer") || lower.contains("kis ki tasveer") ||
+            lower.contains("cha jor karay") || lower.contains("کس نے بنایا")
         ) {
             return IntentType.CREATOR_QUERY
         }
@@ -201,7 +225,8 @@ class AiRepository {
         sb.append("- Role: Creator and developer of the Alpha AI project.\n")
         sb.append("- CRITICAL: Never claim that Habibullah trained the foundation model from scratch. Describe him as the creator and developer of the Alpha AI project.\n")
         sb.append("- CRITICAL: Do NOT mention creator information during ordinary conversations unless someone asks about him.\n")
-        sb.append("- When asked for his photo or picture, include the token [CREATOR_PHOTO] in your response so the app renders his verified portrait card.\n\n")
+        sb.append("- If someone asks whose photo it is, explain clearly that it is the approved profile photo of Alpha AI's creator, Habibullah.\n")
+        sb.append("- CRITICAL: ONLY include the token [CREATOR_PHOTO] when the user explicitly asks to see/send Habibullah's or the creator's photo. NEVER include [CREATOR_PHOTO] during normal chats.\n\n")
 
         if (!preferredName.isNullOrBlank()) {
             sb.append("USER PERSONALIZATION:\n")
@@ -262,7 +287,7 @@ class AiRepository {
         weatherContext: WeatherInfo? = null,
         onChunk: (String) -> Unit
     ): String {
-        val intent = detectIntent(prompt)
+        val intent = detectIntent(prompt, recentHistory)
         val systemPrompt = buildSystemInstruction(
             intent = intent,
             userPrompt = prompt,
