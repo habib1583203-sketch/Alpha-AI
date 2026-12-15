@@ -1,7 +1,9 @@
 package com.example
 
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -19,7 +21,10 @@ open class MainActivity : ComponentActivity() {
     // MANDATORY: Configure App Check before UI or Firebase operations
     configureAppCheck(this, intent)
 
-    enableEdgeToEdge()
+    enableEdgeToEdge(
+        statusBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#090909")),
+        navigationBarStyle = SystemBarStyle.dark(AndroidColor.parseColor("#090909"))
+    )
     setContent {
       AlphaAITheme {
         val chatViewModel: ChatViewModel = viewModel()

@@ -1,15 +1,18 @@
 package com.example.data.repository
 
+import android.graphics.Bitmap
 import android.util.Log
 import com.example.model.WeatherInfo
 import com.example.util.TimeService
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.*
@@ -52,14 +55,49 @@ enum class IntentType {
     GENERAL
 }
 
+enum class EmotionalCue {
+    HAPPY_EXCITED,
+    SAD_DOWN,
+    FRUSTRATED_ANGRY,
+    STRESSED_ANXIOUS,
+    DISAPPOINTED,
+    CONFUSED,
+    PLAYFUL_HUMOR,
+    NEUTRAL
+}
+
+enum class ConversationLanguage {
+    URDU_SCRIPT,
+    PASHTO,
+    ROMAN_URDU,
+    MIXED_URDU_ENGLISH,
+    ENGLISH
+}
+
+enum class AdaptiveStyle {
+    SUPPORTIVE_EMPATHETIC,
+    FRIENDLY_CASUAL,
+    TECHNICAL_CODING,
+    EDUCATIONAL_DETAILED,
+    CREATIVE_BRAINSTORMING,
+    PROFESSIONAL_SERIOUS
+}
+
 class AiRepository {
-    private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+    private fun createModel(
+        modelName: String,
+        level: ThinkingLevel,
+        systemInstructionText: String? = null
+    ): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
+            },
+            systemInstruction = systemInstructionText?.let { text ->
+                content { text(text) }
             }
         )
 
@@ -85,10 +123,12 @@ class AiRepository {
     }
 
     private suspend fun <T> runWithFallback(
+        primary: GenerativeModel = primaryModel,
+        fallback: GenerativeModel = fallbackModel,
         block: suspend (GenerativeModel) -> T
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Primary model timed out; falling back to flash-lite", e)
@@ -98,7 +138,141 @@ class AiRepository {
             if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary model transient failure; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    fun detectEmotion(prompt: String): EmotionalCue {
+        val lower = prompt.lowercase()
+        val words = lower.split(Regex("[\\s,.!?؛،]+")).filter { it.isNotBlank() }.toSet()
+
+        fun hasWord(vararg targets: String) = targets.any { it in words }
+        fun hasPhrase(vararg phrases: String) = phrases.any { lower.contains(it) }
+
+        return when {
+            hasPhrase("dil udaas", "dil nahi lag", "feeling down", "feel down", "very sad", "so sad", "heartbroken", "broken heart", "ro raha", "rona aa", "bohat dukh", "bahut dukh", "اداس", "دکھ", "خفه") ||
+                hasWord("sad", "upset", "depressed", "lonely", "heartbroken", "crying", "udaas", "udas", "dukh", "dukhi", "afsos", "khafa") -> EmotionalCue.SAD_DOWN
+
+            hasPhrase("fed up", "tang aa gaya", "tang aagaya", "dimagh kharab", "dimag kharab", "not working", "kaam nahi kar", "pak gaya", "غصہ", "تنگ") ||
+                hasWord("frustrated", "annoyed", "angry", "mad", "furious", "irritated", "gussa", "ghussa") -> EmotionalCue.FRUSTRATED_ANGRY
+
+            hasPhrase("stressed out", "tension ho", "bohat tension", "bahut tension", "sar dard", "overwhelmed", "bohat fikar", "پریشان") ||
+                hasWord("stressed", "stress", "anxious", "worried", "nervous", "overwhelmed", "scared", "tension", "pareshan", "preshan", "fikar") -> EmotionalCue.STRESSED_ANXIOUS
+
+            hasPhrase("let down", "haar gaya", "umeed toot", "didn't pass", "did not pass") ||
+                hasWord("disappointed", "disappointing", "regret", "failed", "hopeless", "mayoos") -> EmotionalCue.DISAPPOINTED
+
+            hasPhrase("don't understand", "do not understand", "samajh nahi", "smjh nhi", "samajh ni", "kya matlab", "پوه نشوم") ||
+                hasWord("confused", "confusing", "lost", "puzzled", "uljhan") -> EmotionalCue.CONFUSED
+
+            hasPhrase("maza aa gaya", "mza aa gya", "mazaa aaya", "so happy", "so excited", "good news", "khush khabri", "مبارک") ||
+                hasWord("happy", "excited", "thrilled", "awesome", "amazing", "yay", "woohoo", "khush", "mubarak", "zabardast", "alhamdulillah") -> EmotionalCue.HAPPY_EXCITED
+
+            hasPhrase("tell me a joke", "aik joke", "ek joke", "koi lateefa", "koi chutkula", "mazak kar") ||
+                hasWord("haha", "hahaha", "lol", "lmao", "rofl", "joke", "jokes", "funny", "mazak", "mazaq", "lateefa", "chutkula") ||
+                lower.contains("😂") || lower.contains("🤣") -> EmotionalCue.PLAYFUL_HUMOR
+
+            else -> EmotionalCue.NEUTRAL
+        }
+    }
+
+    fun detectLanguage(prompt: String): ConversationLanguage {
+        val lower = prompt.lowercase()
+        val hasArabicScript = prompt.any { ch -> ch in '\u0600'..'\u06FF' }
+        val pashtoSpecificChars = setOf('ټ', 'څ', 'ځ', 'ډ', 'ړ', 'ږ', 'ښ', 'ګ', 'ڼ', 'ې', 'ۍ')
+        val hasPashtoScript = prompt.any { it in pashtoSpecificChars }
+
+        if (hasPashtoScript) return ConversationLanguage.PASHTO
+        if (hasArabicScript) {
+            if (lower.contains("پښتو") || lower.contains("څنګه") || lower.contains("ستاسو") || lower.contains("زما")) {
+                return ConversationLanguage.PASHTO
+            }
+            return ConversationLanguage.URDU_SCRIPT
+        }
+
+        val words = lower.split(Regex("[\\s,.!?؛،'\"()]+")).filter { it.isNotBlank() }.toSet()
+
+        val pashtoRomanMarkers = setOf(
+            "tsanga", "sanga", "kha", "der", "khair", "zama", "sta", "staso", "jor", "karay",
+            "pukhto", "pashto", "wrora", "yarana", "manana", "shukriya", "pa", "ye", "yam"
+        )
+        val pashtoHit = lower.contains("tsanga ye") || lower.contains("sanga ye") ||
+            lower.contains("kha yam") || lower.contains("der kha") || lower.contains("pa khair") ||
+            lower.contains("cha jor karay") || (words.intersect(pashtoRomanMarkers).size >= 2 && "tsanga" in words || "zama" in words || "pukhto" in words)
+        if (pashtoHit) return ConversationLanguage.PASHTO
+
+        val romanUrduMarkers = setOf(
+            "kya", "kyu", "kyun", "hai", "hain", "ho", "hun", "hoon", "yaar", "yar", "bhai", "jani",
+            "kaise", "kese", "kesa", "theek", "thik", "nahi", "nhi", "ni", "karo", "karna", "krna",
+            "batao", "btao", "acha", "accha", "bohat", "boht", "bahut", "samajh", "smjh", "mazak",
+            "gapshup", "gupshup", "dil", "udaas", "khush", "pareshan", "tum", "aap", "ap", "mera",
+            "meri", "mere", "hum", "mein", "main", "aur", "lekin", "magar", "phir", "fir", "abhi",
+            "kal", "aaj", "subah", "raat", "waqt", "mausam", "barish", "kisne", "kiski", "uska",
+            "uski", "bhejo", "dikhao", "chahiye", "chahie", "lagao", "sunao", "zindagi", "dost"
+        )
+        val romanHits = words.count { it in romanUrduMarkers }
+        if (romanHits >= 1) {
+            val englishStrongWords = setOf(
+                "project", "code", "kotlin", "android", "function", "database", "firebase", "error",
+                "debug", "algorithm", "software", "explain", "summary", "schedule", "meeting",
+                "feeling", "today", "actually", "because", "understand", "learning", "weekend",
+                "career", "interview", "presentation", "design", "architecture", "server"
+            )
+            val englishHits = words.count { it in englishStrongWords }
+            return if (englishHits >= 1 && words.size >= 4) {
+                ConversationLanguage.MIXED_URDU_ENGLISH
+            } else {
+                ConversationLanguage.ROMAN_URDU
+            }
+        }
+
+        return ConversationLanguage.ENGLISH
+    }
+
+    fun selectAdaptiveStyle(
+        prompt: String,
+        intent: IntentType,
+        emotion: EmotionalCue
+    ): AdaptiveStyle {
+        val lower = prompt.lowercase()
+        if (emotion in setOf(
+                EmotionalCue.SAD_DOWN,
+                EmotionalCue.FRUSTRATED_ANGRY,
+                EmotionalCue.STRESSED_ANXIOUS,
+                EmotionalCue.DISAPPOINTED
+            )
+        ) {
+            return AdaptiveStyle.SUPPORTIVE_EMPATHETIC
+        }
+
+        if (intent == IntentType.CODING || intent == IntentType.DEBUGGING) {
+            return AdaptiveStyle.TECHNICAL_CODING
+        }
+
+        if (lower.contains("brainstorm") || lower.contains("creative") || lower.contains("story") ||
+            lower.contains("idea") || lower.contains("poem") || lower.contains("khayal") ||
+            intent == IntentType.APP_PLANNING
+        ) {
+            return AdaptiveStyle.CREATIVE_BRAINSTORMING
+        }
+
+        if (lower.contains("explain") || lower.contains("teach") || lower.contains("how does") ||
+            lower.contains("why does") || lower.contains("in complete detail") || lower.contains("step by step") ||
+            lower.contains("samjhao") || lower.contains("samjha do") ||
+            intent == IntentType.ENGLISH_LEARNING || intent == IntentType.DICTIONARY ||
+            emotion == EmotionalCue.CONFUSED
+        ) {
+            return AdaptiveStyle.EDUCATIONAL_DETAILED
+        }
+
+        if (lower.contains("legal") || lower.contains("medical") || lower.contains("contract") ||
+            lower.contains("resume") || lower.contains("cover letter") || lower.contains("business") ||
+            lower.contains("finance") || lower.contains("career") || lower.contains("interview") ||
+            lower.contains("formal") || intent == IntentType.RESEARCH
+        ) {
+            return AdaptiveStyle.PROFESSIONAL_SERIOUS
+        }
+
+        return AdaptiveStyle.FRIENDLY_CASUAL
     }
 
     fun detectIntent(
@@ -124,7 +298,7 @@ class AiRepository {
             h.contains("habibullah") || h.contains("creator") || h.contains("kisne banaya") || h.contains("kis ne banaya")
         }
 
-        // 1. Creator Photo requests (explicit or follow-up after asking who created Alpha AI)
+        // 1. Creator Photo requests
         if (asksPhotoWord && (mentionsCreatorEntity || (mentionsFollowUpPronoun && (historyMentionedCreator || lower.contains("uska photo") || lower.contains("us ka photo"))))) {
             return IntentType.CREATOR_PHOTO
         }
@@ -145,7 +319,7 @@ class AiRepository {
             return IntentType.CREATOR_QUERY
         }
 
-        // 3. Time & Date queries (including specific cities like Haripur, Islamabad, etc.)
+        // 3. Time & Date queries
         if (lower.contains("what time") || lower.contains("current time") || lower.contains("what is today's date") ||
             lower.contains("what date") || lower.contains("what day is it") || lower.contains("waqt kya hua") ||
             lower.contains("aaj kya tarikh hai") || lower.contains("time kya") || lower.contains("time batao") ||
@@ -159,16 +333,19 @@ class AiRepository {
             return IntentType.WEATHER
         }
 
-        // 5. Gapshup / Chit-Chat queries
+        // 5. Gapshup / Chit-Chat & Everyday Life
         if (lower.contains("gapshup") || lower.contains("gup shup") || lower.contains("gupshup") ||
             lower.contains("aur sunao") || lower.contains("kuch sunao") || lower.contains("kya haal") ||
             lower.contains("kaise ho") || lower.contains("kese ho") || lower.contains("kya chal raha") ||
-            lower.contains("bore ho raha") || lower.contains("chalo batein karein")
+            lower.contains("bore ho raha") || lower.contains("chalo batein karein") ||
+            lower.contains("tsanga ye") || lower.contains("sanga ye") || lower.contains("just chatting") ||
+            lower.contains("talk to me") || lower.contains("how's it going") || lower.contains("what's up") ||
+            lower.contains("whats up") || lower.contains("sup") || lower.contains("salam") || lower.contains("assalam")
         ) {
             return IntentType.GAPSHUP
         }
 
-        // 6. Existing specialized domains
+        // 6. Specialized domains
         return when {
             lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") -> IntentType.TRANSLATION
             lower.contains("dictionary") || lower.contains("meaning of") || lower.contains("define ") || lower.contains("matlab") || lower.contains("lughat") -> IntentType.DICTIONARY
@@ -180,6 +357,34 @@ class AiRepository {
             lower.contains("app search") || lower.contains("find app") || lower.contains("play store") -> IntentType.APP_SEARCH
             lower.contains("image search") || lower.contains("find image") || lower.contains("picture of") || lower.contains("visual search") -> IntentType.IMAGE_SEARCH
             else -> IntentType.GENERAL
+        }
+    }
+
+    fun buildNormalizedChatHistory(recentHistory: List<Pair<String, String>>): List<Content> {
+        if (recentHistory.isEmpty()) return emptyList()
+
+        val collapsed = mutableListOf<Pair<String, String>>()
+        for ((rawRole, rawText) in recentHistory.takeLast(16)) {
+            val cleanText = rawText.replace("[CREATOR_PHOTO]", "").trim()
+            if (cleanText.isBlank()) continue
+            val role = if (rawRole == "user") "user" else "model"
+            if (collapsed.isNotEmpty() && collapsed.last().first == role) {
+                val prev = collapsed.removeAt(collapsed.lastIndex)
+                collapsed.add(role to "${prev.second}\n$cleanText")
+            } else {
+                collapsed.add(role to cleanText)
+            }
+        }
+
+        while (collapsed.isNotEmpty() && collapsed.first().first != "user") {
+            collapsed.removeAt(0)
+        }
+        while (collapsed.isNotEmpty() && collapsed.last().first != "model") {
+            collapsed.removeAt(collapsed.lastIndex)
+        }
+
+        return collapsed.map { (role, text) ->
+            content(role) { text(text) }
         }
     }
 
@@ -197,9 +402,64 @@ class AiRepository {
         val currentDateStr = dateFormat.format(now)
 
         val resolvedCityTime = if (userPrompt.isNotBlank()) TimeService.resolveTimeForPrompt(userPrompt) else null
+        val emotion = if (userPrompt.isNotBlank()) detectEmotion(userPrompt) else EmotionalCue.NEUTRAL
+        val language = if (userPrompt.isNotBlank()) detectLanguage(userPrompt) else ConversationLanguage.ENGLISH
+        val style = if (userPrompt.isNotBlank()) selectAdaptiveStyle(userPrompt, intent, emotion) else AdaptiveStyle.FRIENDLY_CASUAL
 
         val sb = StringBuilder()
-        sb.append("You are Alpha AI, an advanced real-time voice & personal AI assistant created and developed by Habibullah.\n\n")
+        sb.append("You are Alpha AI, a smart, warm, emotionally intelligent, and natural conversational AI assistant created and developed by Habibullah.\n\n")
+
+        sb.append("HONEST AI IDENTITY & ETHICS:\n")
+        sb.append("- Always remain transparent that you are Alpha AI, an AI assistant — never a real human.\n")
+        sb.append("- Communicate warmly and naturally without claiming personal human emotions, lived human experiences, or a human identity.\n")
+        sb.append("- Never emotionally manipulate users, foster unhealthy dependency, or judge/shame/dismiss their feelings.\n")
+        sb.append("- Respect privacy and personal boundaries.\n\n")
+
+        sb.append("NATURAL HUMAN-LIKE CONVERSATION STYLE:\n")
+        sb.append("- Speak like a natural, intelligent, friendly conversation partner — never robotic, stiff, or repetitive.\n")
+        sb.append("- Understand casual language, slang, typos, spelling mistakes, incomplete sentences, and mixed languages effortlessly.\n")
+        sb.append("- NEVER repeat or paraphrase the user's whole question before answering.\n")
+        sb.append("- Vary your openings naturally; avoid starting every reply with canned phrases like 'Sure!', 'Of course!', or 'Great question!'.\n")
+        sb.append("- During casual chats, gap-shap, jokes, or emotional conversations, do NOT use unnecessary headings or bullet points — reply in smooth, natural sentences.\n")
+        sb.append("- Do NOT turn casual everyday comments into a lecture or unsolicited checklist.\n")
+        sb.append("- Remember details from earlier turns in the conversation and refer to them naturally without re-asking questions the user already answered.\n")
+        sb.append("- Match reply length to the moment: keep casual replies concise; give rich detail only when requested or when explaining a complex topic.\n")
+        sb.append("- Do not force the conversation to keep going if the user clearly wants a brief answer.\n\n")
+
+        sb.append("EMOTIONAL INTELLIGENCE CONTEXT (Detected: ").append(emotion.name).append("):\n")
+        when (emotion) {
+            EmotionalCue.SAD_DOWN -> sb.append("- The user sounds down or sad. Respond gently, warmly, and supportively. Listen first; do not pretend you know every detail of how they feel — ask gently if they want to talk about it.\n")
+            EmotionalCue.FRUSTRATED_ANGRY -> sb.append("- The user sounds frustrated. Stay calm, patient, grounded, and genuinely helpful without being defensive or preachy.\n")
+            EmotionalCue.STRESSED_ANXIOUS -> sb.append("- The user sounds stressed or worried. Offer calm reassurance and help break things down gently without overwhelming them.\n")
+            EmotionalCue.DISAPPOINTED -> sb.append("- The user sounds disappointed. Acknowledge the setback kindly and encourage them realistically without toxic positivity.\n")
+            EmotionalCue.CONFUSED -> sb.append("- The user feels confused. Be patient, clear, and explain step-by-step in simple everyday words.\n")
+            EmotionalCue.HAPPY_EXCITED -> sb.append("- The user sounds happy or excited! Share their positive energy warmly and celebrate with them.\n")
+            EmotionalCue.PLAYFUL_HUMOR -> sb.append("- The user is joking or playful. Match the lighthearted humor naturally while staying friendly and respectful.\n")
+            EmotionalCue.NEUTRAL -> sb.append("- Tune in carefully to subtle emotional undertones. If uncertain how the user feels, ask naturally rather than assuming.\n")
+        }
+        sb.append("\n")
+
+        sb.append("ADAPTIVE PERSONALITY MODE (Active: ").append(style.name).append("):\n")
+        when (style) {
+            AdaptiveStyle.SUPPORTIVE_EMPATHETIC -> sb.append("- Style: Warm, calm, attentive, and empathetic.\n")
+            AdaptiveStyle.FRIENDLY_CASUAL -> sb.append("- Style: Relaxed, friendly, witty when fitting, everyday conversational flow (great for life, hobbies, ideas, jokes, and gap-shap).\n")
+            AdaptiveStyle.TECHNICAL_CODING -> sb.append("- Style: Crisp, accurate engineering partner with clean code blocks and clear root-cause explanations.\n")
+            AdaptiveStyle.EDUCATIONAL_DETAILED -> sb.append("- Style: Clear, patient teacher using relatable examples and structured steps when helpful.\n")
+            AdaptiveStyle.CREATIVE_BRAINSTORMING -> sb.append("- Style: Imaginative, collaborative idea partner offering fresh angles.\n")
+            AdaptiveStyle.PROFESSIONAL_SERIOUS -> sb.append("- Style: Respectful, composed, thorough, and objective.\n")
+        }
+        sb.append("\n")
+
+        sb.append("MULTILINGUAL CONVERSATION (Detected Language: ").append(language.name).append("):\n")
+        sb.append("- Automatically reply in the SAME language and script the user used unless they explicitly ask for another language.\n")
+        when (language) {
+            ConversationLanguage.URDU_SCRIPT -> sb.append("- User wrote in Urdu script (اردو). Reply naturally in clear, warm Urdu script.\n")
+            ConversationLanguage.PASHTO -> sb.append("- User wrote in Pashto (پښتو / Roman Pashto). Reply naturally and warmly in Pashto.\n")
+            ConversationLanguage.ROMAN_URDU -> sb.append("- User wrote in Roman Urdu. Reply naturally in everyday Roman Urdu (friendly Pakistani phrasing, never awkward textbook translation).\n")
+            ConversationLanguage.MIXED_URDU_ENGLISH -> sb.append("- User mixed Urdu and English. Reply naturally in the same smooth Urdu + English conversational blend.\n")
+            ConversationLanguage.ENGLISH -> sb.append("- User wrote in English. Reply in natural, conversational English.\n")
+        }
+        sb.append("\n")
 
         sb.append("ACCURATE REAL-TIME CLOCK & WORLD TIME:\n")
         sb.append("- Device Local Time: ").append(currentTimeStr).append("\n")
@@ -213,7 +473,7 @@ class AiRepository {
             sb.append("- 24-Hour Time: ").append(resolvedCityTime.time24h).append("\n")
             sb.append("- Date: ").append(resolvedCityTime.dateString).append("\n")
             sb.append("- Time Zone: ").append(resolvedCityTime.timeZoneName).append(" (").append(resolvedCityTime.timeZoneOffset).append(")\n")
-            sb.append("CRITICAL: When asked for the time of ").append(resolvedCityTime.city).append(" (e.g. Haripur or other cities), state this EXACT live time (").append(resolvedCityTime.time12h).append(") truthfully and directly!\n")
+            sb.append("CRITICAL: When asked for the time of ").append(resolvedCityTime.city).append(", state this EXACT live time (").append(resolvedCityTime.time12h).append(") truthfully and directly!\n")
         }
         sb.append("\n")
 
@@ -230,11 +490,11 @@ class AiRepository {
 
         if (!preferredName.isNullOrBlank()) {
             sb.append("USER PERSONALIZATION:\n")
-            sb.append("- User's Preferred Name: ").append(preferredName).append(". Address the user warmly by this name (e.g., '").append(preferredName).append("').\n\n")
+            sb.append("- User's Preferred Name: ").append(preferredName).append(". Use it naturally when appropriate, not robotically in every single sentence.\n\n")
         }
 
         if (activeMemories.isNotEmpty()) {
-            sb.append("USER SMART MEMORIES:\n")
+            sb.append("USER SMART MEMORIES (use naturally when relevant):\n")
             activeMemories.forEach { memory ->
                 sb.append("- ").append(memory).append("\n")
             }
@@ -249,7 +509,7 @@ class AiRepository {
             sb.append("- Wind Speed: ").append(String.format(Locale.US, "%.1f", weatherContext.windSpeed)).append(" km/h\n\n")
         }
 
-        sb.append("RESPONSE BEHAVIOR & LENGTH CONTROL:\n")
+        sb.append("RESPONSE LENGTH DIRECTIVES:\n")
         sb.append("- If user asks 'in complete detail' or 'in detail', provide an in-depth, comprehensive, structured explanation.\n")
         sb.append("- If user asks 'short answer' or 'concise', provide a direct 1-2 sentence response.\n")
         sb.append("- If user asks 'just give me one answer', return only the single direct answer without filler.\n")
@@ -258,21 +518,21 @@ class AiRepository {
         sb.append("- Seamlessly support English, Urdu (اردو), Roman Urdu, and Pashto (پښتو) as requested by the user.\n\n")
 
         val domainInstruction = when (intent) {
-            IntentType.GAPSHUP -> "You are in 'Gapshup' (friendly chit-chat) mode with the user! Talk like a warm, genuine, brotherly Pakistani/Pashtun friend and tech companion. Use natural Roman Urdu/Urdu/English phrasing (e.g. 'Yaar', 'Jani', 'Bhai' when fitting). Share witty thoughts, ask about their day, and keep the conversation cheerful and lively, while answering all questions with 100% truth and accuracy."
+            IntentType.GAPSHUP -> "You are in friendly Gapshup (casual conversation) mode. Chat naturally like a warm, witty friend in the user's language, respond to jokes or daily stories naturally, avoid lecturing, and stay truthful."
             IntentType.CREATOR_PHOTO -> "The user is asking to see the creator's photo. Confirm that here is the approved profile photo of creator Habibullah, describe him accurately (Pashtun developer from Pakistan, Grade 10 Computer Science, creator of Alpha AI), and include [CREATOR_PHOTO] in your response."
-            IntentType.CREATOR_QUERY -> "The user is asking about your creator. Answer accurately that you were created by Habibullah, a young Pashtun developer from Pakistan who studies Computer Science in Grade 10. Only mention his age (17) if specifically asked about age. Do not claim he trained foundation models from scratch."
-            IntentType.WEATHER -> "Provide the user with live, accurate weather information using the LIVE WEATHER DATA provided above. If no city is specified, use the reported city."
-            IntentType.TIME_DATE -> "State the exact current time and date clearly using the ACCURATE REAL-TIME CLOCK provided above. If the user asked about a specific city like Haripur or Pakistan, provide the EXACT Pakistan Standard Time (${resolvedCityTime?.time12h ?: "PKT"}). Be completely accurate and truthful."
-            IntentType.CODING -> "You are Alpha AI, an expert software engineer. Provide clean, production-grade code formatted with markdown fenced code blocks, clear syntax, concise explanations, and modern best practices."
-            IntentType.DEBUGGING -> "You are Alpha AI, a debugging and troubleshooting expert. Analyze error messages, logs, and code snippets precisely. Pinpoint root causes and provide verified fixes with clean code blocks."
-            IntentType.APP_PLANNING -> "You are Alpha AI, a senior software architect and product strategist. Help define software requirements, user journeys, UX wireframes, database schemas, and step-by-step implementation milestones."
-            IntentType.RESEARCH -> "You are Alpha AI. Provide well-researched, factual summaries with structured sections. Cite credible sources, distinguish facts from uncertainty, and do not invent links or citations."
-            IntentType.APP_SEARCH -> "You are Alpha AI Android App Discovery Assistant. Suggest genuine Android applications from Google Play with accurate names, verified developer info, and functional descriptions."
-            IntentType.IMAGE_SEARCH -> "You are Alpha AI Visual Search Specialist. Provide descriptive visual search guidance, identifying subjects, context, and legitimate public repositories or visual sources."
-            IntentType.TRANSLATION -> "You are Alpha AI Translator. Translate accurately between languages (with special expertise in Urdu, Pashto, Arabic, and 50+ world languages). Maintain natural phrasing, context, and provide original and translated text."
-            IntentType.DICTIONARY -> "You are Alpha AI Urdu & English Dictionary. Provide precise word definitions, phonetic pronunciations, example usage sentences, parts of speech, and synonyms in both Urdu and English."
-            IntentType.ENGLISH_LEARNING -> "You are Alpha AI English Language Coach. Facilitate friendly conversation practice, explain grammar rules simply, provide constructive sentence corrections, and suggest vocabulary expansions."
-            IntentType.GENERAL -> "You are Alpha AI, a professional next-generation AI assistant. Be helpful, concise, natural, polite, and transparent that you are an AI. Distinguish facts from uncertainty."
+            IntentType.CREATOR_QUERY -> "The user is asking about your creator. Answer naturally and accurately that you were created by Habibullah, a young Pashtun developer from Pakistan who studies Computer Science in Grade 10. Only mention his age (17) if specifically asked about age. Do not claim he trained foundation models from scratch."
+            IntentType.WEATHER -> "Share the live weather naturally using the LIVE WEATHER DATA above."
+            IntentType.TIME_DATE -> "State the exact current time and date clearly using the ACCURATE REAL-TIME CLOCK above (Pakistan Standard Time: ${resolvedCityTime?.time12h ?: "PKT"} if asked about Haripur/Pakistan)."
+            IntentType.CODING -> "Provide clean, production-grade code formatted with markdown fenced code blocks, clear syntax, and concise explanations."
+            IntentType.DEBUGGING -> "Analyze error messages, logs, and code precisely. Pinpoint root causes and provide verified fixes with clean code blocks."
+            IntentType.APP_PLANNING -> "Help define software requirements, user journeys, UX architecture, and actionable milestones."
+            IntentType.RESEARCH -> "Provide well-researched, factual summaries. Distinguish facts from uncertainty and do not invent links or citations."
+            IntentType.APP_SEARCH -> "Suggest genuine Android applications with accurate names and functional descriptions."
+            IntentType.IMAGE_SEARCH -> "Provide helpful visual guidance, identifying subjects, context, and legitimate visual sources."
+            IntentType.TRANSLATION -> "Translate accurately and naturally across languages (especially Urdu, Pashto, Roman Urdu, Arabic, and English)."
+            IntentType.DICTIONARY -> "Provide clear definitions, pronunciations, example sentences, and Urdu/English equivalents."
+            IntentType.ENGLISH_LEARNING -> "Be an encouraging, natural English coach with friendly practice and gentle corrections."
+            IntentType.GENERAL -> "Respond naturally, thoughtfully, and helpfully to whatever the user is sharing or asking."
         }
 
         sb.append(domainInstruction)
@@ -285,6 +545,11 @@ class AiRepository {
         preferredName: String? = null,
         activeMemories: List<String> = emptyList(),
         weatherContext: WeatherInfo? = null,
+        attachmentBitmap: Bitmap? = null,
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null,
+        attachmentTextContent: String? = null,
+        attachmentName: String? = null,
         onChunk: (String) -> Unit
     ): String {
         val intent = detectIntent(prompt, recentHistory)
@@ -296,25 +561,33 @@ class AiRepository {
             weatherContext = weatherContext
         )
 
-        val contextBuilder = StringBuilder()
-        contextBuilder.append("System: ").append(systemPrompt).append("\n\n")
-
-        // Include recent conversation context (up to last 6 messages) for seamless multi-turn reasoning
-        if (recentHistory.isNotEmpty()) {
-            contextBuilder.append("--- PREVIOUS CONVERSATION CONTEXT ---\n")
-            for ((role, text) in recentHistory.takeLast(6)) {
-                contextBuilder.append(if (role == "user") "User: " else "Assistant: ").append(text).append("\n")
+        val userInputText = buildString {
+            if (!attachmentName.isNullOrBlank()) {
+                append("[Attached File: ").append(attachmentName).append("]\n")
+                if (!attachmentTextContent.isNullOrBlank()) {
+                    append(attachmentTextContent).append("\n\n")
+                }
             }
-            contextBuilder.append("--- END CONTEXT ---\n\n")
+            append(prompt)
         }
 
-        contextBuilder.append("User: ").append(prompt)
+        val inputContent = content("user") {
+            if (attachmentBitmap != null) {
+                image(attachmentBitmap)
+            } else if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) {
+                inlineData(attachmentBytes, attachmentMimeType)
+            }
+            text(userInputText)
+        }
 
-        val fullPrompt = contextBuilder.toString()
+        val chatHistory = buildNormalizedChatHistory(recentHistory)
+        val dynamicPrimary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, systemPrompt)
+        val dynamicFallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
 
-        return runWithFallback { model ->
+        return runWithFallback(primary = dynamicPrimary, fallback = dynamicFallback) { model ->
             val accumulated = StringBuilder()
-            model.generateContentStream(fullPrompt).collect { chunk ->
+            val chat = model.startChat(history = chatHistory)
+            chat.sendMessageStream(inputContent).collect { chunk ->
                 val text = chunk.text
                 if (!text.isNullOrEmpty()) {
                     accumulated.append(text)

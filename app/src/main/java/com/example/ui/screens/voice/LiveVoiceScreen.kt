@@ -108,7 +108,7 @@ fun LiveVoiceScreen(
                 Icon(
                     imageVector = if (isSpeaking.value) Icons.Default.VolumeUp else Icons.Default.Mic,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = AlphaDeepBlack,
                     modifier = Modifier.size(56.dp)
                 )
             }
@@ -164,8 +164,8 @@ fun LiveVoiceScreen(
                             statusText.value = "Tap mic to speak"
                         }
                     },
-                    containerColor = AlphaElectricBlue,
-                    contentColor = Color.White,
+                    containerColor = AlphaGold,
+                    contentColor = AlphaDeepBlack,
                     modifier = Modifier.size(72.dp),
                     shape = CircleShape
                 ) {

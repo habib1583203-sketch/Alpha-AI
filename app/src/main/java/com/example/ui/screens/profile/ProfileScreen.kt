@@ -190,7 +190,10 @@ fun ProfileScreen(
                         .fillMaxWidth()
                         .height(52.dp),
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AlphaElectricBlue)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AlphaGold,
+                        contentColor = AlphaDeepBlack
+                    )
                 ) {
                     Icon(imageVector = Icons.Default.Login, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))

@@ -30,6 +30,7 @@ fun SettingsScreen(
     onToggleAlwaysShowTranslation: (Boolean) -> Unit,
     onToggleDataSaving: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
+    onToggleMemoryEnabled: (Boolean) -> Unit = {},
     onOpenLiveVoice: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenMemory: () -> Unit = {},
@@ -85,10 +86,18 @@ fun SettingsScreen(
 
             item {
                 SettingsCategoryHeader(title = "Personalization & Memory")
+                SettingsSwitchItem(
+                    icon = Icons.Default.Memory,
+                    title = "Smart Memory Enabled",
+                    subtitle = "Remember preferences and ongoing projects across chats",
+                    checked = settings.memoryEnabled,
+                    onCheckedChange = onToggleMemoryEnabled
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 SettingsItem(
                     icon = Icons.Default.Psychology,
                     title = "Smart Memory & Preferred Name",
-                    subtitle = if (preferredName.isNotBlank()) "Preferred Name: $preferredName • Manage memories" else "Teach Alpha AI your name and preferences",
+                    subtitle = if (preferredName.isNotBlank()) "Preferred Name: $preferredName • View, edit & delete memories" else "View, edit, or delete saved memories",
                     onClick = onOpenMemory
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -312,7 +321,10 @@ fun SettingsSwitchItem(
             Switch(
                 checked = checked,
                 onCheckedChange = onCheckedChange,
-                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = AlphaElectricBlue)
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AlphaDeepBlack,
+                    checkedTrackColor = AlphaGold
+                )
             )
         }
     }

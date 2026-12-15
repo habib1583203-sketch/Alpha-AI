@@ -26,4 +26,8 @@ class SettingsViewModel : ViewModel() {
     fun toggleNotifications(enabled: Boolean) {
         _settings.update { it.copy(notificationsEnabled = enabled) }
     }
+
+    fun toggleMemoryEnabled(enabled: Boolean) {
+        _settings.update { it.copy(memoryEnabled = enabled) }
+    }
 }

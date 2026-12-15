@@ -1,9 +1,11 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AlphaDatabase
+import com.example.data.local.AttachmentEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.network.WeatherService
@@ -11,6 +13,8 @@ import com.example.data.repository.AiRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.MemoryRepository
 import com.example.model.MemoryRecord
+import com.example.model.PendingAttachment
+import com.example.util.AttachmentHelper
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -19,6 +23,106 @@ sealed interface ChatUiState {
     data object Loading : ChatUiState
     data class Streaming(val partialText: String) : ChatUiState
     data class Error(val message: String) : ChatUiState
+}
+
+data class ExtractedMemoryCandidate(
+    val key: String,
+    val category: String,
+    val content: String,
+    val isPreferredName: Boolean = false
+)
+
+object SmartMemoryExtractor {
+    private val TRANSIENT_FEELING_PREFIXES = listOf(
+        "i am sad", "i am happy", "i am tired", "i am bored", "i am angry",
+        "i feel ", "i'm feeling ", "im feeling ", "today i am", "aaj main "
+    )
+
+    fun extractExplicitMemories(userText: String): List<ExtractedMemoryCandidate> {
+        val trimmed = userText.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val lower = trimmed.lowercase()
+
+        // Never treat transient emotional or casual personal statements as permanent memory directives
+        if (TRANSIENT_FEELING_PREFIXES.any { lower.startsWith(it) }) {
+            return emptyList()
+        }
+
+        val candidates = mutableListOf<ExtractedMemoryCandidate>()
+
+        // 1. Explicit preferred name / nickname commands
+        val callMeRegex = Regex(
+            "(?:from now on(?:,|\\s+)?\\s*)?(?:please\\s+)?(?:call me|my name is)\\s+([A-Za-z0-9_\\-\\s]{2,30})",
+            RegexOption.IGNORE_CASE
+        )
+        callMeRegex.find(trimmed)?.let { match ->
+            val name = match.groupValues[1].trim().trimEnd('.', '!', ',', '?')
+            if (name.length in 2..30 && !name.equals("alpha", ignoreCase = true) && !lower.contains("friend's name")) {
+                candidates.add(
+                    ExtractedMemoryCandidate(
+                        key = "preferred_name",
+                        category = "preferred_name",
+                        content = name,
+                        isPreferredName = true
+                    )
+                )
+            }
+        }
+
+        // 2. Explicit ongoing project save commands
+        val projectRegex = Regex(
+            "(?:remember(?:\\s+that)?\\s+my\\s+(?:ongoing\\s+)?project\\s+is|my\\s+ongoing\\s+project\\s+is|save\\s+project:)\\s*(.+)",
+            RegexOption.IGNORE_CASE
+        )
+        projectRegex.find(trimmed)?.let { match ->
+            val project = match.groupValues[1].trim().trimEnd('.', '!')
+            if (project.isNotBlank()) {
+                candidates.add(
+                    ExtractedMemoryCandidate(
+                        key = "ongoing_project",
+                        category = "project",
+                        content = "Ongoing project: $project"
+                    )
+                )
+                return candidates
+            }
+        }
+
+        // 3. Explicit language / communication preference commands
+        val prefRegex = Regex(
+            "(?:from now on(?:,|\\s+)?\\s*)?(?:always\\s+(?:reply|respond|talk|speak)\\s+in|prefer\\s+(?:short|detailed|concise)\\s+(?:replies|answers))\\s*(.*)",
+            RegexOption.IGNORE_CASE
+        )
+        prefRegex.find(trimmed)?.let { match ->
+            val matchedPhrase = match.value.trim().trimEnd('.', '!')
+            if (matchedPhrase.isNotBlank()) {
+                candidates.add(
+                    ExtractedMemoryCandidate(
+                        key = "comm_pref_" + matchedPhrase.hashCode(),
+                        category = "preference",
+                        content = matchedPhrase
+                    )
+                )
+            }
+        }
+
+        // 4. Explicit "Remember that ..." commands
+        val rememberRegex = Regex("(?:please\\s+)?remember(?:\\s+that)?\\s+(.+)", RegexOption.IGNORE_CASE)
+        rememberRegex.find(trimmed)?.let { match ->
+            val fact = match.groupValues[1].trim().trimEnd('.', '!')
+            if (fact.isNotBlank() && candidates.none { it.content.contains(fact, ignoreCase = true) }) {
+                candidates.add(
+                    ExtractedMemoryCandidate(
+                        key = "mem_" + System.currentTimeMillis(),
+                        category = "fact",
+                        content = fact
+                    )
+                )
+            }
+        }
+
+        return candidates
+    }
 }
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
@@ -51,8 +155,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { uid -> memoryRepository.getTrashMemories(uid) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val attachments: StateFlow<List<AttachmentEntity>> = _userId
+        .flatMapLatest { uid -> chatRepository.getAttachments(uid) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _preferredName = MutableStateFlow("")
     val preferredName: StateFlow<String> = _preferredName.asStateFlow()
+
+    private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
+    val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -89,6 +200,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setUserId(uid: String) {
         _userId.value = uid
+        _pendingAttachment.value = null
         viewModelScope.launch {
             val name = memoryRepository.getPreferredName(uid)
             _preferredName.value = name ?: ""
@@ -97,6 +209,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+    }
+
+    fun attachUri(uri: Uri) {
+        val pending = AttachmentHelper.inspectUri(getApplication(), uri)
+        _pendingAttachment.value = pending
+    }
+
+    fun clearPendingAttachment() {
+        _pendingAttachment.value = null
+    }
+
+    fun deleteAttachment(attachmentId: String) {
+        viewModelScope.launch {
+            chatRepository.deleteAttachment(attachmentId)
+        }
     }
 
     fun selectConversation(conversationId: String?) {
@@ -144,6 +271,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun saveMemory(key: String, category: String, content: String) {
         viewModelScope.launch {
             memoryRepository.saveMemory(key, category, content, _userId.value)
+        }
+    }
+
+    fun updateMemory(memoryId: String, category: String, content: String) {
+        viewModelScope.launch {
+            memoryRepository.updateMemory(memoryId, category, content)
+            val updated = memories.value.find { it.id == memoryId }
+            if (updated?.category == "preferred_name") {
+                _preferredName.value = content.trim()
+            }
         }
     }
 
@@ -200,39 +337,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val uid = _userId.value
             chatRepository.deleteAllUserData(uid)
             _preferredName.value = ""
+            _pendingAttachment.value = null
             _currentConversationId.value = null
             _messages.value = emptyList()
         }
     }
 
-    private fun detectAndProcessMemoryCommand(userText: String) {
-        val lower = userText.lowercase().trim()
-
-        // 1. Preferred Name commands
-        val callMeRegex = Regex("(?:from now on(?:,|\\s+)?\\s*)?(?:please\\s+)?(?:call me|my name is)\\s+([A-Za-z0-9_\\-\\s]+)", RegexOption.IGNORE_CASE)
-        val match = callMeRegex.find(userText)
-        if (match != null) {
-            val extractedName = match.groupValues[1].trim().trimEnd('.', '!', ',')
-            if (extractedName.length in 2..30 && !extractedName.equals("alpha", ignoreCase = true)) {
-                setPreferredName(extractedName)
-                saveMemory("preferred_name", "preferred_name", "User's preferred name is $extractedName")
-            }
-        }
-
-        // 2. Explicit "Remember that ..." commands
-        val rememberRegex = Regex("(?:please\\s+)?remember(?:\\s+that)?\\s+(.+)", RegexOption.IGNORE_CASE)
-        val rememberMatch = rememberRegex.find(userText)
-        if (rememberMatch != null) {
-            val fact = rememberMatch.groupValues[1].trim().trimEnd('.', '!')
-            if (fact.isNotBlank()) {
-                val key = "mem_" + System.currentTimeMillis()
-                saveMemory(key, "fact", fact)
+    private fun detectAndProcessMemoryCommand(userText: String, memoryEnabled: Boolean) {
+        if (!memoryEnabled) return
+        val candidates = SmartMemoryExtractor.extractExplicitMemories(userText)
+        for (candidate in candidates) {
+            if (candidate.isPreferredName) {
+                setPreferredName(candidate.content)
+            } else {
+                saveMemory(candidate.key, candidate.category, candidate.content)
             }
         }
     }
 
     private fun extractCityForWeather(prompt: String): String {
-        val lower = prompt.lowercase()
         val inRegex = Regex("(?:weather|temperature|forecast|mausam)\\s+(?:in|of|for|at)\\s+([A-Za-z\\s]+)", RegexOption.IGNORE_CASE)
         val match = inRegex.find(prompt)
         if (match != null) {
@@ -242,50 +365,91 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return "Islamabad"
     }
 
-    fun sendMessage(content: String) {
-        if (content.isBlank()) return
+    fun sendMessage(content: String, memoryEnabled: Boolean = true) {
+        val attachmentToSend = _pendingAttachment.value
+        val trimmedContent = content.trim()
+        if (trimmedContent.isBlank() && attachmentToSend == null) return
         if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
 
+        _pendingAttachment.value = null
+
         viewModelScope.launch {
+            val effectivePrompt = trimmedContent.ifBlank {
+                if (attachmentToSend?.isImage == true) {
+                    "Analyze this image and describe what you see."
+                } else {
+                    "Review this attached file (${attachmentToSend?.fileName ?: "file"}) and help with it."
+                }
+            }
+
             var convId = _currentConversationId.value
             if (convId == null) {
-                convId = startNewConversation(content)
+                val titleSeed = trimmedContent.ifBlank { attachmentToSend?.fileName ?: "Attachment" }
+                convId = startNewConversation(titleSeed)
             } else {
                 val currentConv = conversations.value.find { it.id == convId }
                 if (currentConv != null && currentConv.title == "New Alpha Session") {
-                    val newTitle = if (content.length > 30) content.take(28) + "..." else content
+                    val titleSeed = trimmedContent.ifBlank { attachmentToSend?.fileName ?: "Attachment" }
+                    val newTitle = if (titleSeed.length > 30) titleSeed.take(28) + "..." else titleSeed
                     chatRepository.updateConversationTitle(convId, newTitle)
                 }
             }
 
-            // Detect and persist memories if user gave a memory command
-            detectAndProcessMemoryCommand(content)
+            val prepared = if (attachmentToSend != null) {
+                AttachmentHelper.persistAndPrepareForAi(getApplication(), attachmentToSend, _userId.value)
+            } else null
 
-            // Prepare isolated recent context history from current conversation only
+            if (prepared != null) {
+                chatRepository.saveAttachment(
+                    AttachmentEntity(
+                        conversationId = convId,
+                        userId = _userId.value,
+                        fileName = prepared.fileName,
+                        mimeType = prepared.mimeType,
+                        localPath = prepared.localPath,
+                        sizeBytes = prepared.sizeBytes,
+                        isImage = prepared.isImage
+                    )
+                )
+            }
+
+            detectAndProcessMemoryCommand(effectivePrompt, memoryEnabled)
+
             val historyContext = _messages.value.map { it.role to it.content }
 
-            // Save user message locally
-            chatRepository.addMessage(convId, "user", content, _userId.value)
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "user",
+                content = effectivePrompt,
+                userId = _userId.value,
+                attachmentName = prepared?.fileName ?: attachmentToSend?.fileName,
+                attachmentMimeType = prepared?.mimeType ?: attachmentToSend?.mimeType,
+                attachmentPath = prepared?.localPath
+            )
             _chatUiState.value = ChatUiState.Loading
 
-            // Weather live lookup if needed
-            val intent = aiRepository.detectIntent(content, historyContext)
+            val intent = aiRepository.detectIntent(effectivePrompt, historyContext)
             val weatherContext = if (intent == com.example.data.repository.IntentType.WEATHER) {
-                val city = extractCityForWeather(content)
+                val city = extractCityForWeather(effectivePrompt)
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
 
-            // Active memories string list
-            val activeMemoryStrings = memories.value.map { it.content }
+            val activeMemoryStrings = if (memoryEnabled) memories.value.map { it.content } else emptyList()
+            val activePreferredName = if (memoryEnabled) _preferredName.value.ifBlank { null } else null
 
             try {
                 var assistantReply = ""
                 aiRepository.generateStream(
-                    prompt = content,
+                    prompt = effectivePrompt,
                     recentHistory = historyContext,
-                    preferredName = _preferredName.value.ifBlank { null },
+                    preferredName = activePreferredName,
                     activeMemories = activeMemoryStrings,
-                    weatherContext = weatherContext
+                    weatherContext = weatherContext,
+                    attachmentBitmap = prepared?.bitmap,
+                    attachmentBytes = prepared?.inlineBytes,
+                    attachmentMimeType = prepared?.mimeType,
+                    attachmentTextContent = prepared?.textSnippet,
+                    attachmentName = prepared?.fileName
                 ) { partial ->
                     assistantReply = partial
                     _chatUiState.value = ChatUiState.Streaming(partial)
@@ -311,7 +475,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun regenerateLastResponse() {
+    fun regenerateLastResponse(memoryEnabled: Boolean = true) {
         val lastUserMessage = _messages.value.findLast { it.role == "user" } ?: return
         if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
 
@@ -327,14 +491,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
 
-            val activeMemoryStrings = memories.value.map { it.content }
+            val activeMemoryStrings = if (memoryEnabled) memories.value.map { it.content } else emptyList()
+            val activePreferredName = if (memoryEnabled) _preferredName.value.ifBlank { null } else null
 
             try {
                 var assistantReply = ""
                 aiRepository.generateStream(
                     prompt = lastUserMessage.content,
                     recentHistory = historyContext,
-                    preferredName = _preferredName.value.ifBlank { null },
+                    preferredName = activePreferredName,
                     activeMemories = activeMemoryStrings,
                     weatherContext = weatherContext
                 ) { partial ->

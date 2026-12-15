@@ -38,6 +38,11 @@ fun MemoryScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var newMemoryContent by remember { mutableStateOf("") }
     var newMemoryCategory by remember { mutableStateOf("preference") }
+    var memoryToEdit by remember { mutableStateOf<MemoryRecord?>(null) }
+    var editMemoryContent by remember { mutableStateOf("") }
+    var editMemoryCategory by remember { mutableStateOf("preference") }
+
+    val categories = listOf("preference", "project", "learning", "fact", "personal")
 
     val dateFormat = remember { SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()) }
 
@@ -117,7 +122,10 @@ fun MemoryScreen(
                             Button(
                                 onClick = { chatViewModel.setPreferredName(nameInput) },
                                 shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = AlphaElectricBlue)
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AlphaGold,
+                                    contentColor = AlphaDeepBlack
+                                )
                             ) {
                                 Text("Save", fontWeight = FontWeight.SemiBold)
                             }
@@ -141,7 +149,7 @@ fun MemoryScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Facts and preferences Alpha AI retains about you",
+                            text = "View, edit, or delete saved preferences & projects",
                             style = MaterialTheme.typography.bodySmall,
                             color = AlphaTextSecondary,
                             fontSize = 11.sp
@@ -191,10 +199,15 @@ fun MemoryScreen(
                     }
                 }
             } else {
-                items(memories) { memory ->
+                items(memories, key = { it.id }) { memory ->
                     MemoryItemCard(
                         memory = memory,
                         dateFormat = dateFormat,
+                        onEdit = {
+                            memoryToEdit = memory
+                            editMemoryContent = memory.content
+                            editMemoryCategory = memory.category
+                        },
                         onDelete = { chatViewModel.softDeleteMemory(memory.id) }
                     )
                 }
@@ -222,11 +235,24 @@ fun MemoryScreen(
             title = { Text("Add Smart Memory", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Enter a fact, preference, or goal for Alpha AI to remember:", color = AlphaTextSecondary, fontSize = 13.sp)
+                    Text("Category:", color = AlphaTextSecondary, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.take(3).forEach { cat ->
+                            FilterChip(
+                                selected = newMemoryCategory == cat,
+                                onClick = { newMemoryCategory = cat },
+                                label = { Text(cat, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    Text("Enter a fact, preference, or project for Alpha AI to remember:", color = AlphaTextSecondary, fontSize = 13.sp)
                     OutlinedTextField(
                         value = newMemoryContent,
                         onValueChange = { newMemoryContent = it },
-                        placeholder = { Text("e.g., Prefers dark mode and concise code snippets", color = AlphaTextSecondary) },
+                        placeholder = { Text("e.g., Building an Android app in Kotlin", color = AlphaTextSecondary) },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(8.dp),
                         maxLines = 3
@@ -255,12 +281,63 @@ fun MemoryScreen(
             containerColor = AlphaSurface
         )
     }
+
+    if (memoryToEdit != null) {
+        AlertDialog(
+            onDismissRequest = { memoryToEdit = null },
+            title = { Text("Edit Memory", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Category:", color = AlphaTextSecondary, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.take(3).forEach { cat ->
+                            FilterChip(
+                                selected = editMemoryCategory == cat,
+                                onClick = { editMemoryCategory = cat },
+                                label = { Text(cat, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = editMemoryContent,
+                        onValueChange = { editMemoryContent = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp),
+                        maxLines = 4
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val target = memoryToEdit
+                        if (target != null && editMemoryContent.isNotBlank()) {
+                            chatViewModel.updateMemory(target.id, editMemoryCategory, editMemoryContent.trim())
+                            memoryToEdit = null
+                        }
+                    }
+                ) {
+                    Text("Update", color = AlphaGold, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { memoryToEdit = null }) {
+                    Text("Cancel", color = AlphaTextSecondary)
+                }
+            },
+            containerColor = AlphaSurface
+        )
+    }
 }
 
 @Composable
 fun MemoryItemCard(
     memory: MemoryRecord,
     dateFormat: SimpleDateFormat,
+    onEdit: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     Surface(
@@ -284,6 +361,7 @@ fun MemoryItemCard(
                 Icon(
                     imageVector = when (memory.category) {
                         "preferred_name" -> Icons.Default.Badge
+                        "project" -> Icons.Default.WorkOutline
                         "fact" -> Icons.Default.Lightbulb
                         "learning" -> Icons.Default.School
                         else -> Icons.Default.Bookmark
@@ -309,6 +387,15 @@ fun MemoryItemCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = AlphaTextSecondary,
                     fontSize = 11.sp
+                )
+            }
+
+            IconButton(onClick = onEdit) {
+                Icon(
+                    imageVector = Icons.Default.Edit,
+                    contentDescription = "Edit Memory",
+                    tint = AlphaChampagneGold,
+                    modifier = Modifier.size(18.dp)
                 )
             }
 

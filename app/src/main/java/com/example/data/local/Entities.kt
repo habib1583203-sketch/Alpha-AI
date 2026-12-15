@@ -23,6 +23,9 @@ data class MessageEntity(
     val role: String, // "user", "assistant", "system"
     val content: String,
     val hasCreatorPhoto: Boolean = false,
+    val attachmentName: String? = null,
+    val attachmentMimeType: String? = null,
+    val attachmentPath: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -37,4 +40,17 @@ data class MemoryEntity(
     val deletedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "attachments")
+data class AttachmentEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val conversationId: String,
+    val userId: String = "local_user_1",
+    val fileName: String,
+    val mimeType: String,
+    val localPath: String,
+    val sizeBytes: Long,
+    val isImage: Boolean,
+    val createdAt: Long = System.currentTimeMillis()
 )

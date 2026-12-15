@@ -86,8 +86,8 @@ fun AuthScreen(
                     .height(52.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = AlphaElectricBlue,
-                    contentColor = Color.White
+                    containerColor = AlphaGold,
+                    contentColor = AlphaDeepBlack
                 )
             ) {
                 Text(

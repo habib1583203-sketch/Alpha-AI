@@ -67,6 +67,12 @@ class MemoryRepository(private val dao: AlphaDao) {
         return dao.getMemoryByKey("preferred_name", userId)?.content
     }
 
+    suspend fun updateMemory(memoryId: String, category: String, content: String) {
+        val trimmed = content.trim()
+        if (trimmed.isBlank()) return
+        dao.updateMemory(memoryId, category, trimmed, System.currentTimeMillis())
+    }
+
     suspend fun softDeleteMemory(memoryId: String) {
         dao.softDeleteMemory(memoryId, System.currentTimeMillis())
     }

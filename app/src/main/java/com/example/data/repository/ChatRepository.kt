@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import com.example.data.local.AlphaDao
+import com.example.data.local.AttachmentEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import kotlinx.coroutines.flow.Flow
@@ -25,6 +26,10 @@ class ChatRepository(private val dao: AlphaDao) {
         return dao.getMessagesForConversation(conversationId)
     }
 
+    fun getAttachments(userId: String = "local_user_1"): Flow<List<AttachmentEntity>> {
+        return dao.getAttachmentsForUser(userId)
+    }
+
     suspend fun createConversation(title: String, userId: String = "local_user_1"): String {
         val conversation = ConversationEntity(title = title, userId = userId)
         dao.insertConversation(conversation)
@@ -44,7 +49,10 @@ class ChatRepository(private val dao: AlphaDao) {
         role: String,
         content: String,
         userId: String = "local_user_1",
-        hasCreatorPhoto: Boolean = false
+        hasCreatorPhoto: Boolean = false,
+        attachmentName: String? = null,
+        attachmentMimeType: String? = null,
+        attachmentPath: String? = null
     ) {
         val message = MessageEntity(
             conversationId = conversationId,
@@ -52,6 +60,9 @@ class ChatRepository(private val dao: AlphaDao) {
             role = role,
             content = content,
             hasCreatorPhoto = hasCreatorPhoto,
+            attachmentName = attachmentName,
+            attachmentMimeType = attachmentMimeType,
+            attachmentPath = attachmentPath,
             timestamp = System.currentTimeMillis()
         )
         dao.insertMessage(message)
@@ -60,6 +71,14 @@ class ChatRepository(private val dao: AlphaDao) {
         if (conv != null) {
             dao.insertConversation(conv.copy(updatedAt = System.currentTimeMillis()))
         }
+    }
+
+    suspend fun saveAttachment(attachment: AttachmentEntity) {
+        dao.insertAttachment(attachment)
+    }
+
+    suspend fun deleteAttachment(attachmentId: String) {
+        dao.deleteAttachment(attachmentId)
     }
 
     suspend fun deleteConversation(conversationId: String) {
@@ -83,5 +102,6 @@ class ChatRepository(private val dao: AlphaDao) {
         dao.deleteAllConversationsForUser(userId)
         dao.deleteAllMessagesForUser(userId)
         dao.deleteAllMemoriesForUser(userId)
+        dao.deleteAllAttachmentsForUser(userId)
     }
 }

@@ -47,6 +47,16 @@ interface AlphaDao {
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesForConversation(conversationId: String)
 
+    // --- Attachments (Images & Files, User Isolated) ---
+    @Query("SELECT * FROM attachments WHERE userId = :userId ORDER BY createdAt DESC")
+    fun getAttachmentsForUser(userId: String = "local_user_1"): Flow<List<AttachmentEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAttachment(attachment: AttachmentEntity)
+
+    @Query("DELETE FROM attachments WHERE id = :attachmentId")
+    suspend fun deleteAttachment(attachmentId: String)
+
     // --- Smart Memories (User Isolated & Filtered by isDeleted = 0) ---
     @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId ORDER BY updatedAt DESC")
     fun getAllMemories(userId: String = "local_user_1"): Flow<List<MemoryEntity>>
@@ -59,6 +69,9 @@ interface AlphaDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMemory(memory: MemoryEntity)
+
+    @Query("UPDATE memories SET category = :category, content = :content, updatedAt = :updatedAt WHERE id = :memoryId")
+    suspend fun updateMemory(memoryId: String, category: String, content: String, updatedAt: Long = System.currentTimeMillis())
 
     // --- Soft Delete & Recovery for Memories ---
     @Query("UPDATE memories SET isDeleted = 1, deletedAt = :deletedAt WHERE id = :memoryId")
@@ -82,4 +95,7 @@ interface AlphaDao {
 
     @Query("DELETE FROM memories WHERE userId = :userId")
     suspend fun deleteAllMemoriesForUser(userId: String)
+
+    @Query("DELETE FROM attachments WHERE userId = :userId")
+    suspend fun deleteAllAttachmentsForUser(userId: String)
 }

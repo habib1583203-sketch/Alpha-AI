@@ -52,3 +52,12 @@ data class WeatherInfo(
     val conditionDescription: String,
     val timestamp: Long = System.currentTimeMillis()
 )
+
+data class PendingAttachment(
+    val uriString: String,
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val isImage: Boolean
+)
+

@@ -13,6 +13,7 @@ import com.example.ui.components.AppDrawer
 import com.example.ui.screens.auth.AuthScreen
 import com.example.ui.screens.chat.ChatScreen
 import com.example.ui.screens.creator.CreatorInfoScreen
+import com.example.ui.screens.files.ImagesFilesScreen
 import com.example.ui.screens.history.ChatHistoryScreen
 import com.example.ui.screens.history.SearchScreen
 import com.example.ui.screens.memory.MemoryScreen
@@ -40,6 +41,8 @@ fun AlphaNavHost(
     val currentConversationId by chatViewModel.currentConversationId.collectAsStateWithLifecycle()
     val messages by chatViewModel.messages.collectAsStateWithLifecycle()
     val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
+    val pendingAttachment by chatViewModel.pendingAttachment.collectAsStateWithLifecycle()
+    val attachments by chatViewModel.attachments.collectAsStateWithLifecycle()
     val userProfile by authViewModel.userProfile.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val preferredName by chatViewModel.preferredName.collectAsStateWithLifecycle()
@@ -73,12 +76,11 @@ fun AlphaNavHost(
                         }
                     }
                 },
+                onOpenSearch = { navController.navigate(Screen.Search.route) },
                 onOpenHistory = { navController.navigate(Screen.History.route) },
-                onOpenSearch = { navController.navigate(Screen.History.route) },
+                onOpenImagesAndFiles = { navController.navigate(Screen.ImagesAndFiles.route) },
                 onOpenSettings = { navController.navigate(Screen.Settings.route) },
                 onOpenProfile = { navController.navigate(Screen.Profile.route) },
-                onOpenMemory = { navController.navigate(Screen.Memory.route) },
-                onOpenCreator = { navController.navigate(Screen.CreatorInfo.route) },
                 onLogout = { authViewModel.logout() },
                 onCloseDrawer = { coroutineScope.launch { drawerState.close() } }
             )
@@ -110,16 +112,30 @@ fun AlphaNavHost(
                     currentConversationId = currentConversationId,
                     settings = settings,
                     chatUiState = chatUiState,
+                    pendingAttachment = pendingAttachment,
+                    onAttachUri = { uri -> chatViewModel.attachUri(uri) },
+                    onClearAttachment = { chatViewModel.clearPendingAttachment() },
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
-                    onSendMessage = { text -> chatViewModel.sendMessage(text) },
-                    onRegenerateResponse = { chatViewModel.regenerateLastResponse() },
-                    onOpenSettings = { navController.navigate(Screen.Settings.route) },
+                    onSendMessage = { text -> chatViewModel.sendMessage(text, settings.memoryEnabled) },
+                    onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled) },
+                    onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onNewChat = {
                         coroutineScope.launch {
                             chatViewModel.startNewConversation()
                         }
                     }
+                )
+            }
+            composable(Screen.Search.route) {
+                SearchScreen(
+                    searchQuery = searchQuery,
+                    searchResults = searchResults,
+                    onSearchQueryChanged = { chatViewModel.setSearchQuery(it) },
+                    onSelectConversation = { convId ->
+                        chatViewModel.selectConversation(convId)
+                    },
+                    onBack = { navController.popBackStack() }
                 )
             }
             composable(Screen.History.route) {
@@ -140,6 +156,21 @@ fun AlphaNavHost(
                     onBack = { navController.popBackStack() }
                 )
             }
+            composable(Screen.ImagesAndFiles.route) {
+                ImagesFilesScreen(
+                    attachments = attachments,
+                    onOpenConversation = { convId ->
+                        chatViewModel.selectConversation(convId)
+                        navController.navigate(Screen.Chat.route) {
+                            popUpTo(Screen.Chat.route) { inclusive = true }
+                        }
+                    },
+                    onDeleteAttachment = { attachmentId ->
+                        chatViewModel.deleteAttachment(attachmentId)
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
             composable(Screen.Settings.route) {
                 SettingsScreen(
                     settings = settings,
@@ -148,6 +179,7 @@ fun AlphaNavHost(
                     onToggleAlwaysShowTranslation = { settingsViewModel.toggleAlwaysShowTranslation(it) },
                     onToggleDataSaving = { settingsViewModel.toggleDataSaving(it) },
                     onToggleNotifications = { settingsViewModel.toggleNotifications(it) },
+                    onToggleMemoryEnabled = { settingsViewModel.toggleMemoryEnabled(it) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onOpenProfile = { navController.navigate(Screen.Profile.route) },
                     onOpenMemory = { navController.navigate(Screen.Memory.route) },
