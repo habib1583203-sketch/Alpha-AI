@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -28,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -96,15 +98,28 @@ fun ChatScreen(
         }
     }
 
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    val streamingLength = (chatUiState as? ChatUiState.Streaming)?.partialText?.length ?: 0
+
     LaunchedEffect(chatUiState) {
         if (chatUiState is ChatUiState.Loading || chatUiState is ChatUiState.Streaming) {
             wasProcessingReply = true
         }
     }
 
-    LaunchedEffect(messages.size, chatUiState) {
+    LaunchedEffect(messages.size, chatUiState, streamingLength, imeBottomPx) {
+        val hasExtraItem = chatUiState is ChatUiState.Loading ||
+            chatUiState is ChatUiState.Streaming ||
+            chatUiState is ChatUiState.Error
+        val lastIndex = if (hasExtraItem) messages.size else messages.size - 1
+        if (lastIndex >= 0) {
+            if (streamingLength > 0) {
+                listState.scrollToItem(lastIndex)
+            } else {
+                listState.animateScrollToItem(lastIndex)
+            }
+        }
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
             val lastMsg = messages.last()
             if (autoSpeakEnabled &&
                 wasProcessingReply &&
@@ -212,13 +227,14 @@ fun ChatScreen(
                 }
             }
         },
-        containerColor = AlphaBlack
+        containerColor = AlphaBlack,
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars)
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
         ) {
             // Chat conversation area
             Box(
@@ -227,10 +243,11 @@ fun ChatScreen(
                     .fillMaxWidth()
             ) {
                 if (messages.isEmpty() && chatUiState is ChatUiState.Idle) {
-                    // Empty state
+                    // Empty state (scrollable so keyboard never overlaps content)
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
                             .padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
