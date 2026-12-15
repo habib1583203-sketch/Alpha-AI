@@ -74,28 +74,49 @@ fun ChatScreen(
     val voiceHelper = remember { VoiceHelper(context) }
     val ttsHelper = remember { TtsHelper(context) }
     val currentSpeakingId by ttsHelper.currentSpeakingId.collectAsState()
+    val speakingLanguageLabel by ttsHelper.speakingLanguageLabel.collectAsState()
+    val ttsStatusMessage by ttsHelper.ttsStatusMessage.collectAsState()
 
     val networkMonitor = remember { NetworkMonitor(context) }
     val isConnected by networkMonitor.isConnected.collectAsState(initial = true)
 
     var isListening by remember { mutableStateOf(false) }
+    var voiceStatusHint by remember { mutableStateOf<String?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
 
+    LaunchedEffect(ttsStatusMessage) {
+        val msg = ttsStatusMessage
+        if (!msg.isNullOrBlank()) {
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            ttsHelper.clearStatusMessage()
+        }
+    }
+
     fun startVoiceRecognition() {
+        val localeTag = VoiceHelper.resolveSpeechLocaleTag(settings)
         isListening = true
+        voiceStatusHint = if (localeTag == null) "Listening (Auto-Detect)..." else "Listening (${settings.preferredLanguage})..."
         voiceHelper.startListening(
-            languageCode = settings.speechLanguageCode,
-            onReady = {},
+            languageCode = localeTag ?: "auto",
+            autoDetect = settings.autoDetectLanguage,
+            onReady = {
+                voiceStatusHint = if (localeTag == null) "Speak now (Auto-Detect)..." else "Speak now (${settings.preferredLanguage})..."
+            },
+            onPartialResult = { partial ->
+                textInput = partial
+            },
             onResult = { recognizedText ->
                 textInput = recognizedText
                 isListening = false
+                voiceStatusHint = null
             },
             onError = { error ->
                 isListening = false
+                voiceStatusHint = null
                 Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
             }
         )
@@ -393,6 +414,56 @@ fun ChatScreen(
                 }
             }
 
+            // Live Voice / Speaking Status Indicator
+            AnimatedVisibility(visible = isListening || currentSpeakingId != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(AlphaDeepBlack)
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = AlphaCharcoalElevated,
+                        border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isListening) Icons.Default.Mic else Icons.Default.GraphicEq,
+                                contentDescription = null,
+                                tint = AlphaGold,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    isListening -> voiceStatusHint ?: "Listening..."
+                                    !speakingLanguageLabel.isNullOrBlank() -> "Speaking ($speakingLanguageLabel)..."
+                                    else -> "Speaking..."
+                                },
+                                color = AlphaChampagneGold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (currentSpeakingId != null && !isListening) {
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Stop",
+                                    color = AlphaGold,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { ttsHelper.stop() }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Responsive Rounded Bottom Message Composer
             Box(
                 modifier = Modifier
@@ -540,6 +611,7 @@ fun ChatScreen(
                                     if (isListening) {
                                         voiceHelper.stopListening()
                                         isListening = false
+                                        voiceStatusHint = null
                                     } else {
                                         val granted = ContextCompat.checkSelfPermission(
                                             context,

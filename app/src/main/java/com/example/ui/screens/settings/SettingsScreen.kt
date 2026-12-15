@@ -1,12 +1,12 @@
 package com.example.ui.screens.settings
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,10 +15,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.AppSettings
+import com.example.model.SupportedLanguages
 import com.example.ui.theme.*
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -27,6 +29,8 @@ fun SettingsScreen(
     settings: AppSettings,
     preferredName: String = "",
     onUpdateLanguage: (String, String) -> Unit,
+    onToggleAutoDetectLanguage: (Boolean) -> Unit = {},
+    onUpdateSecondaryTranslationLanguage: (String) -> Unit = {},
     onToggleAlwaysShowTranslation: (Boolean) -> Unit,
     onToggleDataSaving: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
@@ -39,19 +43,9 @@ fun SettingsScreen(
     onDeleteAllUserData: () -> Unit = {},
     onBack: () -> Unit
 ) {
-    var showLanguageDialog by remember { mutableStateOf(false) }
+    var showPreferredLanguageDialog by remember { mutableStateOf(false) }
+    var showSecondaryLanguageDialog by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
-
-    val languages = listOf(
-        Triple("English (US)", "en-US", "English"),
-        Triple("Urdu (اردو)", "ur-PK", "اردو"),
-        Triple("Pashto (پښتو)", "ps-AF", "پښتو"),
-        Triple("Arabic (العربية)", "ar-SA", "العربية"),
-        Triple("Hindi (हिन्दी)", "hi-IN", "हिन्दी"),
-        Triple("Spanish (Español)", "es-ES", "Español"),
-        Triple("French (Français)", "fr-FR", "Français"),
-        Triple("Mandarin Chinese (中文)", "zh-CN", "中文")
-    )
 
     Scaffold(
         topBar = {
@@ -59,7 +53,11 @@ fun SettingsScreen(
                 title = { Text("Settings", fontWeight = FontWeight.Bold, color = AlphaTextPrimary) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Back", tint = AlphaTextPrimary)
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = AlphaTextPrimary
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = AlphaSurface)
@@ -71,7 +69,8 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(16.dp),
+                .padding(16.dp)
+                .testTag("settings_list"),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
@@ -124,25 +123,51 @@ fun SettingsScreen(
                 SettingsItem(
                     icon = Icons.Default.Mic,
                     title = "Start Live Voice Conversation",
-                    subtitle = "Real-time two-way spoken call with Alpha AI",
+                    subtitle = "Multilingual two-way spoken call with Alpha AI",
                     onClick = onOpenLiveVoice
                 )
             }
 
             item {
                 SettingsCategoryHeader(title = "Language & Translation")
+                SettingsSwitchItem(
+                    icon = Icons.Default.AutoAwesome,
+                    title = "Automatic Language Detection",
+                    subtitle = "Detect incoming language automatically across 30+ languages",
+                    checked = settings.autoDetectLanguage,
+                    onCheckedChange = onToggleAutoDetectLanguage,
+                    modifier = Modifier.testTag("switch_auto_detect_language")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 SettingsItem(
                     icon = Icons.Default.Language,
-                    title = "Response Language",
-                    subtitle = settings.language,
-                    onClick = { showLanguageDialog = true }
+                    title = "Preferred Language",
+                    subtitle = if (settings.preferredLanguage == SupportedLanguages.AUTO_OPTION) {
+                        "Auto (Match user's language)"
+                    } else {
+                        settings.preferredLanguage
+                    },
+                    onClick = { showPreferredLanguageDialog = true },
+                    modifier = Modifier.testTag("item_preferred_language")
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                SettingsItem(
+                    icon = Icons.Default.Subtitles,
+                    title = "Secondary Translation Language",
+                    subtitle = settings.secondaryTranslationLanguage.ifBlank {
+                        "Optional (Not set — defaults to English/Urdu if needed)"
+                    },
+                    onClick = { showSecondaryLanguageDialog = true },
+                    modifier = Modifier.testTag("item_secondary_translation_language")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 SettingsSwitchItem(
                     icon = Icons.Default.Translate,
                     title = "Always Show Translation",
-                    subtitle = "Display live translations beneath responses",
+                    subtitle = "Display original and translated response with language labels",
                     checked = settings.alwaysShowTranslation,
-                    onCheckedChange = onToggleAlwaysShowTranslation
+                    onCheckedChange = onToggleAlwaysShowTranslation,
+                    modifier = Modifier.testTag("switch_always_show_translation")
                 )
             }
 
@@ -155,6 +180,7 @@ fun SettingsScreen(
                     checked = settings.dataSaving,
                     onCheckedChange = onToggleDataSaving
                 )
+                Spacer(modifier = Modifier.height(8.dp))
                 SettingsSwitchItem(
                     icon = Icons.Default.Notifications,
                     title = "Notifications",
@@ -176,42 +202,179 @@ fun SettingsScreen(
                 SettingsItem(
                     icon = Icons.Default.Info,
                     title = "Version & Architecture",
-                    subtitle = "Alpha AI v1.0.0 • Personalization, Memory & Creator Profile",
+                    subtitle = "Alpha AI v1.0.0 • 30+ Languages, Memory & Voice",
                     onClick = onOpenCreatorInfo
                 )
             }
         }
     }
 
-    if (showLanguageDialog) {
+    if (showPreferredLanguageDialog) {
+        var filterQuery by remember { mutableStateOf("") }
+        val filtered = remember(filterQuery) {
+            if (filterQuery.isBlank()) SupportedLanguages.ALL
+            else SupportedLanguages.ALL.filter {
+                it.displayName.contains(filterQuery, ignoreCase = true) ||
+                    it.nativeName.contains(filterQuery, ignoreCase = true)
+            }
+        }
         AlertDialog(
-            onDismissRequest = { showLanguageDialog = false },
-            title = { Text("Select Language", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+            onDismissRequest = { showPreferredLanguageDialog = false },
+            title = { Text("Preferred Language", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                LazyColumn {
-                    items(languages) { (name, code, _) ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onUpdateLanguage(name, code)
-                                    showLanguageDialog = false
-                                },
-                            color = if (settings.language == name) AlphaSurfaceVariant else Color.Transparent
-                        ) {
-                            Text(
-                                text = name,
-                                color = if (settings.language == name) AlphaElectricBlue else AlphaTextPrimary,
-                                modifier = Modifier.padding(16.dp),
-                                fontSize = 16.sp
-                            )
+                Column(modifier = Modifier.heightIn(max = 420.dp)) {
+                    OutlinedTextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        placeholder = { Text("Search 30+ languages...", color = AlphaTextSecondary) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AlphaGold,
+                            unfocusedBorderColor = AlphaHairline,
+                            focusedTextColor = AlphaTextPrimary,
+                            unfocusedTextColor = AlphaTextPrimary
+                        )
+                    )
+                    LazyColumn {
+                        if (filterQuery.isBlank()) {
+                            item {
+                                val isAuto = settings.preferredLanguage == SupportedLanguages.AUTO_OPTION
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onUpdateLanguage(SupportedLanguages.AUTO_OPTION, "auto")
+                                            showPreferredLanguageDialog = false
+                                        },
+                                    color = if (isAuto) AlphaSurfaceVariant else Color.Transparent
+                                ) {
+                                    Text(
+                                        text = "Auto (Recommended — Match user language)",
+                                        color = if (isAuto) AlphaGold else AlphaTextPrimary,
+                                        fontWeight = if (isAuto) FontWeight.Bold else FontWeight.Normal,
+                                        modifier = Modifier.padding(14.dp),
+                                        fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
+                        items(filtered, key = { it.id }) { lang ->
+                            val label = SupportedLanguages.formatLabel(lang)
+                            val isSelected = settings.preferredLanguage == lang.displayName ||
+                                settings.preferredLanguage == label
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onUpdateLanguage(lang.displayName, lang.speechTag)
+                                        showPreferredLanguageDialog = false
+                                    },
+                                color = if (isSelected) AlphaSurfaceVariant else Color.Transparent
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (isSelected) AlphaGold else AlphaTextPrimary,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(14.dp),
+                                    fontSize = 15.sp
+                                )
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showLanguageDialog = false }) {
-                    Text("Close", color = AlphaElectricBlue)
+                TextButton(onClick = { showPreferredLanguageDialog = false }) {
+                    Text("Close", color = AlphaGold)
+                }
+            },
+            containerColor = AlphaSurface
+        )
+    }
+
+    if (showSecondaryLanguageDialog) {
+        var filterQuery by remember { mutableStateOf("") }
+        val filtered = remember(filterQuery) {
+            if (filterQuery.isBlank()) SupportedLanguages.ALL
+            else SupportedLanguages.ALL.filter {
+                it.displayName.contains(filterQuery, ignoreCase = true) ||
+                    it.nativeName.contains(filterQuery, ignoreCase = true)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showSecondaryLanguageDialog = false },
+            title = { Text("Secondary Translation Language", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.heightIn(max = 420.dp)) {
+                    OutlinedTextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        placeholder = { Text("Search target language...", color = AlphaTextSecondary) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AlphaGold,
+                            unfocusedBorderColor = AlphaHairline,
+                            focusedTextColor = AlphaTextPrimary,
+                            unfocusedTextColor = AlphaTextPrimary
+                        )
+                    )
+                    LazyColumn {
+                        if (filterQuery.isBlank()) {
+                            item {
+                                val isNone = settings.secondaryTranslationLanguage.isBlank()
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onUpdateSecondaryTranslationLanguage(SupportedLanguages.OPTIONAL_NONE)
+                                            showSecondaryLanguageDialog = false
+                                        },
+                                    color = if (isNone) AlphaSurfaceVariant else Color.Transparent
+                                ) {
+                                    Text(
+                                        text = "None (Optional)",
+                                        color = if (isNone) AlphaGold else AlphaTextPrimary,
+                                        fontWeight = if (isNone) FontWeight.Bold else FontWeight.Normal,
+                                        modifier = Modifier.padding(14.dp),
+                                        fontSize = 15.sp
+                                    )
+                                }
+                            }
+                        }
+                        items(filtered, key = { it.id }) { lang ->
+                            val label = SupportedLanguages.formatLabel(lang)
+                            val isSelected = settings.secondaryTranslationLanguage == lang.displayName ||
+                                settings.secondaryTranslationLanguage == label
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onUpdateSecondaryTranslationLanguage(lang.displayName)
+                                        showSecondaryLanguageDialog = false
+                                    },
+                                color = if (isSelected) AlphaSurfaceVariant else Color.Transparent
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (isSelected) AlphaGold else AlphaTextPrimary,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(14.dp),
+                                    fontSize = 15.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSecondaryLanguageDialog = false }) {
+                    Text("Close", color = AlphaGold)
                 }
             },
             containerColor = AlphaSurface
@@ -253,7 +416,7 @@ fun SettingsCategoryHeader(title: String) {
     Text(
         text = title.uppercase(),
         style = MaterialTheme.typography.labelMedium,
-        color = AlphaElectricBlue,
+        color = AlphaGold,
         fontWeight = FontWeight.Bold,
         modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
     )
@@ -264,10 +427,11 @@ fun SettingsItem(
     icon: ImageVector,
     title: String,
     subtitle: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
@@ -279,7 +443,7 @@ fun SettingsItem(
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(imageVector = icon, contentDescription = null, tint = AlphaElectricBlue, modifier = Modifier.size(24.dp))
+            Icon(imageVector = icon, contentDescription = null, tint = AlphaGold, modifier = Modifier.size(24.dp))
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = AlphaTextPrimary)
@@ -297,10 +461,11 @@ fun SettingsSwitchItem(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp)),
         color = AlphaSurface
@@ -311,7 +476,7 @@ fun SettingsSwitchItem(
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(imageVector = icon, contentDescription = null, tint = AlphaElectricBlue, modifier = Modifier.size(24.dp))
+            Icon(imageVector = icon, contentDescription = null, tint = AlphaGold, modifier = Modifier.size(24.dp))
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = AlphaTextPrimary)

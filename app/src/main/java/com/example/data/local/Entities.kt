@@ -26,6 +26,9 @@ data class MessageEntity(
     val attachmentName: String? = null,
     val attachmentMimeType: String? = null,
     val attachmentPath: String? = null,
+    val detectedLanguage: String? = null,
+    val translatedContent: String? = null,
+    val translationTargetLanguage: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 

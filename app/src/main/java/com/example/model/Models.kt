@@ -11,8 +11,11 @@ data class UserProfile(
 )
 
 data class AppSettings(
-    val language: String = "English (US)",
-    val speechLanguageCode: String = "en-US",
+    val language: String = SupportedLanguages.AUTO_OPTION,
+    val speechLanguageCode: String = "auto",
+    val autoDetectLanguage: Boolean = true,
+    val preferredLanguage: String = SupportedLanguages.AUTO_OPTION,
+    val secondaryTranslationLanguage: String = SupportedLanguages.OPTIONAL_NONE,
     val alwaysShowTranslation: Boolean = false,
     val dataSaving: Boolean = false,
     val notificationsEnabled: Boolean = true,

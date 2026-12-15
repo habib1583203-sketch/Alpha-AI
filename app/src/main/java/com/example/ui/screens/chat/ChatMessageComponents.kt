@@ -263,6 +263,21 @@ fun MessageItem(
                         message.content
                     }
 
+                    val showTranslationSection = !isUser &&
+                        !message.translatedContent.isNullOrBlank() &&
+                        !message.translationTargetLanguage.isNullOrBlank()
+
+                    if (showTranslationSection && !message.detectedLanguage.isNullOrBlank()) {
+                        Text(
+                            text = "Original (${message.detectedLanguage})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AlphaChampagneGold,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+
                     if (displayContent.isNotBlank()) {
                         RenderFormattedContent(displayContent, isUser)
                     }
@@ -278,14 +293,30 @@ fun MessageItem(
                         CreatorPhotoCard(showAge = asksAge)
                     }
 
-                    if (!isUser && settings.alwaysShowTranslation) {
+                    if (showTranslationSection) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        HorizontalDivider(color = AlphaHairline)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Translation (${message.translationTargetLanguage})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AlphaGold,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        RenderFormattedContent(message.translatedContent.orEmpty(), isUser = false)
+                    } else if (!isUser && settings.alwaysShowTranslation &&
+                        !message.translationTargetLanguage.isNullOrBlank() &&
+                        message.translatedContent == null
+                    ) {
                         Spacer(modifier = Modifier.height(8.dp))
                         HorizontalDivider(color = AlphaHairline)
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "[Translation (${settings.language})]: ${displayContent.take(80)}...",
+                            text = "Translation (${message.translationTargetLanguage}) unavailable while offline.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = AlphaChampagneGold,
+                            color = AlphaGray,
                             fontSize = 12.sp
                         )
                     }
@@ -312,9 +343,9 @@ fun MessageItem(
                                     ttsHelper.stop()
                                 } else {
                                     ttsHelper.speak(
-                                        message.content,
+                                        text = message.content,
                                         id = message.id,
-                                        languageCode = settings.speechLanguageCode
+                                        languageCode = message.detectedLanguage ?: settings.speechLanguageCode
                                     )
                                 }
                             },

@@ -1,11 +1,18 @@
 package com.example.ui.screens.voice
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -14,37 +21,129 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.AppSettings
+import com.example.model.SupportedLanguages
 import com.example.ui.theme.*
+import com.example.util.TtsHelper
 import com.example.util.VoiceHelper
+import com.example.viewmodel.ChatUiState
 import com.example.viewmodel.ChatViewModel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun LiveVoiceScreen(
     chatViewModel: ChatViewModel,
-    languageCode: String = "en-US",
+    settings: AppSettings = AppSettings(),
     onEndCall: () -> Unit
 ) {
     val context = LocalContext.current
     val voiceHelper = remember { VoiceHelper(context) }
-    val coroutineScope = rememberCoroutineScope()
+    val ttsHelper = remember { TtsHelper(context) }
 
-    var statusText = remember { mutableStateOf("Tap mic to speak with Alpha AI Live") }
-    var isListening = remember { mutableStateOf(false) }
-    var isSpeaking = remember { mutableStateOf(false) }
+    val messages by chatViewModel.messages.collectAsStateWithLifecycle()
+    val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
+    val isSpeaking by ttsHelper.isSpeaking.collectAsState()
+    val speakingLanguageLabel by ttsHelper.speakingLanguageLabel.collectAsState()
+    val ttsStatusMessage by ttsHelper.ttsStatusMessage.collectAsState()
 
-    // Pulsing animation for active voice state
+    var statusText by remember { mutableStateOf("Tap mic to speak with Alpha AI") }
+    var isListening by remember { mutableStateOf(false) }
+    var awaitingReplyToSpeak by remember { mutableStateOf(false) }
+    var lastMessageCountBeforeSend by remember { mutableIntStateOf(messages.size) }
+
+    LaunchedEffect(ttsStatusMessage) {
+        val msg = ttsStatusMessage
+        if (!msg.isNullOrBlank()) {
+            statusText = msg
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            ttsHelper.clearStatusMessage()
+        }
+    }
+
+    LaunchedEffect(chatUiState, messages.size, awaitingReplyToSpeak) {
+        if (awaitingReplyToSpeak &&
+            chatUiState is ChatUiState.Idle &&
+            messages.size > lastMessageCountBeforeSend
+        ) {
+            val latestAssistant = messages.lastOrNull { it.role == "assistant" }
+            if (latestAssistant != null) {
+                awaitingReplyToSpeak = false
+                val spokenOk = ttsHelper.speak(
+                    text = latestAssistant.content,
+                    id = latestAssistant.id,
+                    languageCode = latestAssistant.detectedLanguage ?: settings.speechLanguageCode
+                )
+                if (spokenOk) {
+                    statusText = "Speaking in ${latestAssistant.detectedLanguage ?: "Detected Language"}..."
+                }
+            }
+        } else if (awaitingReplyToSpeak && chatUiState is ChatUiState.Error) {
+            awaitingReplyToSpeak = false
+            statusText = (chatUiState as ChatUiState.Error).message
+        }
+    }
+
+    LaunchedEffect(isSpeaking) {
+        if (!isSpeaking && !isListening && !awaitingReplyToSpeak &&
+            statusText.startsWith("Speaking")
+        ) {
+            statusText = "Tap mic to speak again"
+        }
+    }
+
+    fun beginListening() {
+        ttsHelper.stop()
+        val localeTag = VoiceHelper.resolveSpeechLocaleTag(settings)
+        isListening = true
+        statusText = if (localeTag == null) {
+            "Listening (Auto-Detect)..."
+        } else {
+            "Listening (${settings.preferredLanguage})..."
+        }
+
+        voiceHelper.startListening(
+            languageCode = localeTag ?: "auto",
+            autoDetect = settings.autoDetectLanguage,
+            onReady = {
+                statusText = if (localeTag == null) "Speak now (Auto-Detect)..." else "Speak now (${settings.preferredLanguage})..."
+            },
+            onPartialResult = { partial ->
+                statusText = "\"$partial\""
+            },
+            onResult = { spokenText ->
+                isListening = false
+                statusText = "Thinking..."
+                lastMessageCountBeforeSend = messages.size
+                awaitingReplyToSpeak = true
+                chatViewModel.sendMessage(spokenText, settings.memoryEnabled, settings)
+            },
+            onError = { errorMsg ->
+                isListening = false
+                statusText = errorMsg
+            }
+        )
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            beginListening()
+        } else {
+            statusText = "Microphone permission is required for Live Voice."
+        }
+    }
+
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val scale by infiniteTransition.animateFloat(
         initialValue = 1f,
-        targetValue = 1.25f,
+        targetValue = 1.22f,
         animationSpec = infiniteRepeatable(
             animation = tween(1000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
@@ -55,17 +154,14 @@ fun LiveVoiceScreen(
     DisposableEffect(Unit) {
         onDispose {
             voiceHelper.destroy()
+            ttsHelper.destroy()
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(AlphaBlack, AlphaSurface, AlphaNavy)
-                )
-            )
+            .background(AlphaDeepBlack)
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -76,92 +172,93 @@ fun LiveVoiceScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            // Header
             Text(
                 text = "Alpha AI Live Voice",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
-                color = AlphaTextPrimary
+                color = AlphaSoftWhite
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "Real-time Spoken Conversation",
-                style = MaterialTheme.typography.bodyMedium,
-                color = AlphaTextSecondary
-            )
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = AlphaCharcoal,
+                border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.4f))
+            ) {
+                val modeLabel = if (settings.autoDetectLanguage && settings.preferredLanguage == SupportedLanguages.AUTO_OPTION) {
+                    "Multilingual Auto-Detect"
+                } else {
+                    settings.preferredLanguage
+                }
+                Text(
+                    text = if (!speakingLanguageLabel.isNullOrBlank()) "Speaking: $speakingLanguageLabel" else modeLabel,
+                    color = AlphaChampagneGold,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
 
-            Spacer(modifier = Modifier.height(64.dp))
+            Spacer(modifier = Modifier.height(56.dp))
 
-            // Animated Visual Waveform / Pulsing Orb
             Box(
                 modifier = Modifier
                     .size(140.dp)
-                    .scale(if (isListening.value || isSpeaking.value) scale else 1f)
+                    .scale(if (isListening || isSpeaking) scale else 1f)
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
-                            colors = listOf(AlphaElectricBlue, AlphaElectricBlueDark, AlphaSurfaceVariant)
+                            colors = listOf(AlphaChampagneGold, AlphaGold, AlphaCharcoalElevated)
                         )
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = if (isSpeaking.value) Icons.Default.VolumeUp else Icons.Default.Mic,
-                    contentDescription = null,
+                    imageVector = if (isSpeaking) Icons.AutoMirrored.Filled.VolumeUp else Icons.Default.Mic,
+                    contentDescription = if (isSpeaking) "Alpha AI Speaking" else "Voice Microphone",
                     tint = AlphaDeepBlack,
                     modifier = Modifier.size(56.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(48.dp))
+            Spacer(modifier = Modifier.height(44.dp))
 
             Text(
-                text = statusText.value,
+                text = statusText,
                 style = MaterialTheme.typography.titleMedium,
-                color = AlphaTextPrimary,
+                color = AlphaSoftWhite,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(64.dp))
+            Spacer(modifier = Modifier.height(56.dp))
 
-            // Control Buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Speak / Listen Button
                 FloatingActionButton(
                     onClick = {
-                        if (!isListening.value && !isSpeaking.value) {
-                            isListening.value = true
-                            statusText.value = "Listening..."
-                            voiceHelper.startListening(
-                                languageCode = languageCode,
-                                onReady = { statusText.value = "Listening..." },
-                                onResult = { spokenText ->
-                                    isListening.value = false
-                                    statusText.value = "Processing: \"$spokenText\""
-                                    coroutineScope.launch {
-                                        // Send to chat view model & get AI response
-                                        chatViewModel.sendMessage(spokenText)
-                                        isSpeaking.value = true
-                                        statusText.value = "Alpha AI speaking..."
-                                        voiceHelper.speak("I received your message: $spokenText. Phase 3 live voice conversation is active.", languageCode)
-                                        delay(3000)
-                                        isSpeaking.value = false
-                                        statusText.value = "Tap mic to speak again"
-                                    }
-                                },
-                                onError = { errorMsg ->
-                                    isListening.value = false
-                                    statusText.value = errorMsg
+                        when {
+                            isListening -> {
+                                voiceHelper.stopListening()
+                                isListening = false
+                                statusText = "Tap mic to speak"
+                            }
+                            isSpeaking -> {
+                                ttsHelper.stop()
+                                statusText = "Tap mic to speak"
+                            }
+                            else -> {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    beginListening()
+                                } else {
+                                    permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
-                            )
-                        } else {
-                            voiceHelper.stopListening()
-                            isListening.value = false
-                            statusText.value = "Tap mic to speak"
+                            }
                         }
                     },
                     containerColor = AlphaGold,
@@ -170,8 +267,8 @@ fun LiveVoiceScreen(
                     shape = CircleShape
                 ) {
                     Icon(
-                        imageVector = if (isListening.value) Icons.Default.Stop else Icons.Default.Mic,
-                        contentDescription = "Toggle Mic",
+                        imageVector = if (isListening || isSpeaking) Icons.Default.Stop else Icons.Default.Mic,
+                        contentDescription = "Toggle Voice",
                         modifier = Modifier.size(36.dp)
                     )
                 }
@@ -179,17 +276,18 @@ fun LiveVoiceScreen(
 
             Spacer(modifier = Modifier.height(32.dp))
 
-            // End Call Button
             OutlinedButton(
                 onClick = {
+                    awaitingReplyToSpeak = false
                     voiceHelper.stopListening()
-                    voiceHelper.stopSpeaking()
+                    ttsHelper.stop()
                     onEndCall()
                 },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp),
                 shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, AlphaError.copy(alpha = 0.6f)),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = AlphaError)
             ) {
                 Icon(imageVector = Icons.Default.CallEnd, contentDescription = null, tint = AlphaError)

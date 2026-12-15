@@ -12,9 +12,13 @@ import com.example.data.network.WeatherService
 import com.example.data.repository.AiRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.MemoryRepository
+import com.example.model.AppSettings
 import com.example.model.MemoryRecord
 import com.example.model.PendingAttachment
+import com.example.model.SupportedLanguages
 import com.example.util.AttachmentHelper
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -125,6 +129,7 @@ object SmartMemoryExtractor {
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatRepository: ChatRepository
     private val memoryRepository: MemoryRepository
@@ -365,12 +370,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return "Islamabad"
     }
 
-    fun sendMessage(content: String, memoryEnabled: Boolean = true) {
+    private fun resolveSecondaryTranslationTarget(
+        replyLanguageId: String,
+        settings: AppSettings
+    ): String {
+        if (settings.secondaryTranslationLanguage.isNotBlank()) {
+            return settings.secondaryTranslationLanguage
+        }
+        if (!settings.preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true) &&
+            !settings.preferredLanguage.equals(replyLanguageId, ignoreCase = true)
+        ) {
+            return settings.preferredLanguage
+        }
+        return if (replyLanguageId == "en") "Urdu" else "English"
+    }
+
+    fun sendMessage(
+        content: String,
+        memoryEnabled: Boolean = true,
+        settings: AppSettings = AppSettings(memoryEnabled = memoryEnabled)
+    ) {
         val attachmentToSend = _pendingAttachment.value
         val trimmedContent = content.trim()
         if (trimmedContent.isBlank() && attachmentToSend == null) return
         if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
 
+        val effectiveMemoryEnabled = settings.memoryEnabled && memoryEnabled
         _pendingAttachment.value = null
 
         viewModelScope.launch {
@@ -413,9 +438,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            detectAndProcessMemoryCommand(effectivePrompt, memoryEnabled)
+            detectAndProcessMemoryCommand(effectivePrompt, effectiveMemoryEnabled)
 
             val historyContext = _messages.value.map { it.role to it.content }
+            val userLangProfile = aiRepository.detectLanguageProfile(effectivePrompt)
 
             chatRepository.addMessage(
                 conversationId = convId,
@@ -424,7 +450,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 userId = _userId.value,
                 attachmentName = prepared?.fileName ?: attachmentToSend?.fileName,
                 attachmentMimeType = prepared?.mimeType ?: attachmentToSend?.mimeType,
-                attachmentPath = prepared?.localPath
+                attachmentPath = prepared?.localPath,
+                detectedLanguage = userLangProfile.displayName
             )
             _chatUiState.value = ChatUiState.Loading
 
@@ -434,8 +461,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
 
-            val activeMemoryStrings = if (memoryEnabled) memories.value.map { it.content } else emptyList()
-            val activePreferredName = if (memoryEnabled) _preferredName.value.ifBlank { null } else null
+            val activeMemoryStrings = if (effectiveMemoryEnabled) memories.value.map { it.content } else emptyList()
+            val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
 
             try {
                 var assistantReply = ""
@@ -449,7 +476,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     attachmentBytes = prepared?.inlineBytes,
                     attachmentMimeType = prepared?.mimeType,
                     attachmentTextContent = prepared?.textSnippet,
-                    attachmentName = prepared?.fileName
+                    attachmentName = prepared?.fileName,
+                    autoDetectLanguage = settings.autoDetectLanguage,
+                    preferredLanguage = settings.preferredLanguage
                 ) { partial ->
                     assistantReply = partial
                     _chatUiState.value = ChatUiState.Streaming(partial)
@@ -457,13 +486,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (assistantReply.isNotBlank()) {
                     val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
-                            intent == com.example.data.repository.IntentType.CREATOR_PHOTO
+                        intent == com.example.data.repository.IntentType.CREATOR_PHOTO
+                    val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
+
+                    var translatedText: String? = null
+                    var targetLanguageLabel: String? = null
+                    if (settings.alwaysShowTranslation) {
+                        val targetLang = resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
+                        val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
+                        val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
+                        if (!sameLanguage) {
+                            targetLanguageLabel = targetLang
+                            translatedText = aiRepository.translateText(
+                                text = assistantReply,
+                                sourceLanguageName = replyLangProfile.displayName,
+                                targetLanguageName = targetLang,
+                                dataSaving = settings.dataSaving
+                            ).getOrNull()
+                        }
+                    }
+
                     chatRepository.addMessage(
                         conversationId = convId,
                         role = "assistant",
                         content = assistantReply,
                         userId = _userId.value,
-                        hasCreatorPhoto = hasCreatorPhoto
+                        hasCreatorPhoto = hasCreatorPhoto,
+                        detectedLanguage = replyLangProfile.displayName,
+                        translatedContent = translatedText,
+                        translationTargetLanguage = targetLanguageLabel
                     )
                     _chatUiState.value = ChatUiState.Idle
                 } else {
@@ -475,9 +526,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun regenerateLastResponse(memoryEnabled: Boolean = true) {
+    fun regenerateLastResponse(
+        memoryEnabled: Boolean = true,
+        settings: AppSettings = AppSettings(memoryEnabled = memoryEnabled)
+    ) {
         val lastUserMessage = _messages.value.findLast { it.role == "user" } ?: return
         if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
+
+        val effectiveMemoryEnabled = settings.memoryEnabled && memoryEnabled
 
         viewModelScope.launch {
             val convId = _currentConversationId.value ?: return@launch
@@ -491,8 +547,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
 
-            val activeMemoryStrings = if (memoryEnabled) memories.value.map { it.content } else emptyList()
-            val activePreferredName = if (memoryEnabled) _preferredName.value.ifBlank { null } else null
+            val activeMemoryStrings = if (effectiveMemoryEnabled) memories.value.map { it.content } else emptyList()
+            val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
 
             try {
                 var assistantReply = ""
@@ -501,7 +557,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     recentHistory = historyContext,
                     preferredName = activePreferredName,
                     activeMemories = activeMemoryStrings,
-                    weatherContext = weatherContext
+                    weatherContext = weatherContext,
+                    autoDetectLanguage = settings.autoDetectLanguage,
+                    preferredLanguage = settings.preferredLanguage
                 ) { partial ->
                     assistantReply = partial
                     _chatUiState.value = ChatUiState.Streaming(partial)
@@ -509,13 +567,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (assistantReply.isNotBlank()) {
                     val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
-                            intent == com.example.data.repository.IntentType.CREATOR_PHOTO
+                        intent == com.example.data.repository.IntentType.CREATOR_PHOTO
+                    val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
+
+                    var translatedText: String? = null
+                    var targetLanguageLabel: String? = null
+                    if (settings.alwaysShowTranslation) {
+                        val targetLang = resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
+                        val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
+                        val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
+                        if (!sameLanguage) {
+                            targetLanguageLabel = targetLang
+                            translatedText = aiRepository.translateText(
+                                text = assistantReply,
+                                sourceLanguageName = replyLangProfile.displayName,
+                                targetLanguageName = targetLang,
+                                dataSaving = settings.dataSaving
+                            ).getOrNull()
+                        }
+                    }
+
                     chatRepository.addMessage(
                         conversationId = convId,
                         role = "assistant",
                         content = assistantReply,
                         userId = _userId.value,
-                        hasCreatorPhoto = hasCreatorPhoto
+                        hasCreatorPhoto = hasCreatorPhoto,
+                        detectedLanguage = replyLangProfile.displayName,
+                        translatedContent = translatedText,
+                        translationTargetLanguage = targetLanguageLabel
                     )
                     _chatUiState.value = ChatUiState.Idle
                 } else {

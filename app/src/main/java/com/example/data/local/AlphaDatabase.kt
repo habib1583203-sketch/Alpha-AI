@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MemoryEntity::class,
         AttachmentEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AlphaDatabase : RoomDatabase() {
@@ -48,6 +48,14 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN detectedLanguage TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN translatedContent TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN translationTargetLanguage TEXT")
+            }
+        }
+
         fun getDatabase(context: Context): AlphaDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -55,7 +63,7 @@ abstract class AlphaDatabase : RoomDatabase() {
                     AlphaDatabase::class.java,
                     "alpha_ai_database"
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

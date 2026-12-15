@@ -52,7 +52,10 @@ class ChatRepository(private val dao: AlphaDao) {
         hasCreatorPhoto: Boolean = false,
         attachmentName: String? = null,
         attachmentMimeType: String? = null,
-        attachmentPath: String? = null
+        attachmentPath: String? = null,
+        detectedLanguage: String? = null,
+        translatedContent: String? = null,
+        translationTargetLanguage: String? = null
     ) {
         val message = MessageEntity(
             conversationId = conversationId,
@@ -63,6 +66,9 @@ class ChatRepository(private val dao: AlphaDao) {
             attachmentName = attachmentName,
             attachmentMimeType = attachmentMimeType,
             attachmentPath = attachmentPath,
+            detectedLanguage = detectedLanguage,
+            translatedContent = translatedContent,
+            translationTargetLanguage = translationTargetLanguage,
             timestamp = System.currentTimeMillis()
         )
         dao.insertMessage(message)

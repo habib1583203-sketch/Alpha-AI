@@ -2,6 +2,8 @@ package com.example.data.repository
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.model.LanguageDetectionProfile
+import com.example.model.SupportedLanguages
 import com.example.model.WeatherInfo
 import com.example.util.TimeService
 import com.google.firebase.Firebase
@@ -73,6 +75,11 @@ enum class ConversationLanguage {
     MIXED_URDU_ENGLISH,
     ENGLISH
 }
+
+data class TranslationRequest(
+    val sourceLanguage: String?,
+    val targetLanguage: String
+)
 
 enum class AdaptiveStyle {
     SUPPORTIVE_EMPATHETIC,
@@ -175,57 +182,85 @@ class AiRepository {
         }
     }
 
+    fun detectLanguageProfile(prompt: String): LanguageDetectionProfile {
+        return SupportedLanguages.detectLanguageProfile(prompt)
+    }
+
     fun detectLanguage(prompt: String): ConversationLanguage {
-        val lower = prompt.lowercase()
-        val hasArabicScript = prompt.any { ch -> ch in '\u0600'..'\u06FF' }
-        val pashtoSpecificChars = setOf('ټ', 'څ', 'ځ', 'ډ', 'ړ', 'ږ', 'ښ', 'ګ', 'ڼ', 'ې', 'ۍ')
-        val hasPashtoScript = prompt.any { it in pashtoSpecificChars }
+        val profile = detectLanguageProfile(prompt)
+        return when (profile.languageId) {
+            "ur" -> ConversationLanguage.URDU_SCRIPT
+            "ps" -> ConversationLanguage.PASHTO
+            "ur-roman" -> ConversationLanguage.ROMAN_URDU
+            "ur-en" -> ConversationLanguage.MIXED_URDU_ENGLISH
+            else -> ConversationLanguage.ENGLISH
+        }
+    }
 
-        if (hasPashtoScript) return ConversationLanguage.PASHTO
-        if (hasArabicScript) {
-            if (lower.contains("پښتو") || lower.contains("څنګه") || lower.contains("ستاسو") || lower.contains("زما")) {
-                return ConversationLanguage.PASHTO
+    fun detectTranslationRequest(prompt: String): TranslationRequest? {
+        val trimmed = prompt.trim()
+        if (trimmed.isBlank()) return null
+        val lower = trimmed.lowercase()
+
+        val hasTranslateKeyword = lower.contains("translate") ||
+            lower.contains("translation") ||
+            lower.contains("tarjuma") ||
+            lower.contains("tarjama") ||
+            lower.contains("ترجمہ") ||
+            lower.contains("ترجم") ||
+            lower.contains("ژباړه") ||
+            lower.contains("अनुवाद")
+        if (!hasTranslateKeyword) return null
+
+        // Pattern 1: "Translate [from] <Source> to/into <Target>"
+        val pairRegex = Regex(
+            "(?:translate|translation)\\s+(?:from\\s+)?([a-zA-Z\\u0600-\\u06FF()]+)\\s+(?:to|into|in)\\s+([a-zA-Z\\u0600-\\u06FF()]+)",
+            RegexOption.IGNORE_CASE
+        )
+        pairRegex.find(trimmed)?.let { match ->
+            val src = SupportedLanguages.findByNameOrCode(match.groupValues[1])
+            val tgt = SupportedLanguages.findByNameOrCode(match.groupValues[2])
+            if (tgt != null && src != null && src.id != tgt.id) {
+                return TranslationRequest(sourceLanguage = src.displayName, targetLanguage = tgt.displayName)
             }
-            return ConversationLanguage.URDU_SCRIPT
         }
 
-        val words = lower.split(Regex("[\\s,.!?؛،'\"()]+")).filter { it.isNotBlank() }.toSet()
-
-        val pashtoRomanMarkers = setOf(
-            "tsanga", "sanga", "kha", "der", "khair", "zama", "sta", "staso", "jor", "karay",
-            "pukhto", "pashto", "wrora", "yarana", "manana", "shukriya", "pa", "ye", "yam"
+        // Pattern 2: "Translate ... to/into <Target>" or "Iska <Target> [mein] tarjuma karo"
+        val intoRegex = Regex(
+            "(?:to|into|in|mein|me)\\s+([a-zA-Z\\u0600-\\u06FF()]+)\\b",
+            RegexOption.IGNORE_CASE
         )
-        val pashtoHit = lower.contains("tsanga ye") || lower.contains("sanga ye") ||
-            lower.contains("kha yam") || lower.contains("der kha") || lower.contains("pa khair") ||
-            lower.contains("cha jor karay") || (words.intersect(pashtoRomanMarkers).size >= 2 && "tsanga" in words || "zama" in words || "pukhto" in words)
-        if (pashtoHit) return ConversationLanguage.PASHTO
+        for (match in intoRegex.findAll(trimmed)) {
+            val candidate = SupportedLanguages.findByNameOrCode(match.groupValues[1])
+            if (candidate != null) {
+                return TranslationRequest(sourceLanguage = null, targetLanguage = candidate.displayName)
+            }
+        }
 
-        val romanUrduMarkers = setOf(
-            "kya", "kyu", "kyun", "hai", "hain", "ho", "hun", "hoon", "yaar", "yar", "bhai", "jani",
-            "kaise", "kese", "kesa", "theek", "thik", "nahi", "nhi", "ni", "karo", "karna", "krna",
-            "batao", "btao", "acha", "accha", "bohat", "boht", "bahut", "samajh", "smjh", "mazak",
-            "gapshup", "gupshup", "dil", "udaas", "khush", "pareshan", "tum", "aap", "ap", "mera",
-            "meri", "mere", "hum", "mein", "main", "aur", "lekin", "magar", "phir", "fir", "abhi",
-            "kal", "aaj", "subah", "raat", "waqt", "mausam", "barish", "kisne", "kiski", "uska",
-            "uski", "bhejo", "dikhao", "chahiye", "chahie", "lagao", "sunao", "zindagi", "dost"
+        val beforeTarjumaRegex = Regex(
+            "\\b([a-zA-Z\\u0600-\\u06FF()]+)\\s+(?:mein|me)?\\s*(?:tarjuma|tarjama|translation|translate|ترجمہ|ژباړه)",
+            RegexOption.IGNORE_CASE
         )
-        val romanHits = words.count { it in romanUrduMarkers }
-        if (romanHits >= 1) {
-            val englishStrongWords = setOf(
-                "project", "code", "kotlin", "android", "function", "database", "firebase", "error",
-                "debug", "algorithm", "software", "explain", "summary", "schedule", "meeting",
-                "feeling", "today", "actually", "because", "understand", "learning", "weekend",
-                "career", "interview", "presentation", "design", "architecture", "server"
+        for (match in beforeTarjumaRegex.findAll(trimmed)) {
+            val candidate = SupportedLanguages.findByNameOrCode(match.groupValues[1])
+            if (candidate != null) {
+                return TranslationRequest(sourceLanguage = null, targetLanguage = candidate.displayName)
+            }
+        }
+
+        // Pattern 3: Mention of any single target language alongside translate/tarjuma
+        val words = trimmed.split(Regex("[\\s,.!?؛،:]+"))
+        val mentionedLangs = words.mapNotNull { SupportedLanguages.findByNameOrCode(it) }.distinctBy { it.id }
+        if (mentionedLangs.size >= 2) {
+            return TranslationRequest(
+                sourceLanguage = mentionedLangs.first().displayName,
+                targetLanguage = mentionedLangs.last().displayName
             )
-            val englishHits = words.count { it in englishStrongWords }
-            return if (englishHits >= 1 && words.size >= 4) {
-                ConversationLanguage.MIXED_URDU_ENGLISH
-            } else {
-                ConversationLanguage.ROMAN_URDU
-            }
+        } else if (mentionedLangs.size == 1) {
+            return TranslationRequest(sourceLanguage = null, targetLanguage = mentionedLangs.first().displayName)
         }
 
-        return ConversationLanguage.ENGLISH
+        return TranslationRequest(sourceLanguage = null, targetLanguage = "English")
     }
 
     fun selectAdaptiveStyle(
@@ -347,7 +382,7 @@ class AiRepository {
 
         // 6. Specialized domains
         return when {
-            lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") -> IntentType.TRANSLATION
+            detectTranslationRequest(prompt) != null || lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") || lower.contains("ژباړه") -> IntentType.TRANSLATION
             lower.contains("dictionary") || lower.contains("meaning of") || lower.contains("define ") || lower.contains("matlab") || lower.contains("lughat") -> IntentType.DICTIONARY
             lower.contains("learn english") || lower.contains("english practice") || lower.contains("correct my english") || lower.contains("grammar check") -> IntentType.ENGLISH_LEARNING
             lower.contains("debug") || lower.contains("error") || lower.contains("bug") || lower.contains("fix code") -> IntentType.DEBUGGING
@@ -393,7 +428,9 @@ class AiRepository {
         userPrompt: String = "",
         preferredName: String? = null,
         activeMemories: List<String> = emptyList(),
-        weatherContext: WeatherInfo? = null
+        weatherContext: WeatherInfo? = null,
+        autoDetectLanguage: Boolean = true,
+        preferredLanguage: String = SupportedLanguages.AUTO_OPTION
     ): String {
         val now = Date()
         val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.ENGLISH)
@@ -403,7 +440,9 @@ class AiRepository {
 
         val resolvedCityTime = if (userPrompt.isNotBlank()) TimeService.resolveTimeForPrompt(userPrompt) else null
         val emotion = if (userPrompt.isNotBlank()) detectEmotion(userPrompt) else EmotionalCue.NEUTRAL
-        val language = if (userPrompt.isNotBlank()) detectLanguage(userPrompt) else ConversationLanguage.ENGLISH
+        val legacyLanguage = if (userPrompt.isNotBlank()) detectLanguage(userPrompt) else ConversationLanguage.ENGLISH
+        val languageProfile = if (userPrompt.isNotBlank()) detectLanguageProfile(userPrompt) else LanguageDetectionProfile("en", "English", "en-US")
+        val translationRequest = if (userPrompt.isNotBlank()) detectTranslationRequest(userPrompt) else null
         val style = if (userPrompt.isNotBlank()) selectAdaptiveStyle(userPrompt, intent, emotion) else AdaptiveStyle.FRIENDLY_CASUAL
 
         val sb = StringBuilder()
@@ -450,14 +489,37 @@ class AiRepository {
         }
         sb.append("\n")
 
-        sb.append("MULTILINGUAL CONVERSATION (Detected Language: ").append(language.name).append("):\n")
-        sb.append("- Automatically reply in the SAME language and script the user used unless they explicitly ask for another language.\n")
-        when (language) {
-            ConversationLanguage.URDU_SCRIPT -> sb.append("- User wrote in Urdu script (اردو). Reply naturally in clear, warm Urdu script.\n")
-            ConversationLanguage.PASHTO -> sb.append("- User wrote in Pashto (پښتو / Roman Pashto). Reply naturally and warmly in Pashto.\n")
-            ConversationLanguage.ROMAN_URDU -> sb.append("- User wrote in Roman Urdu. Reply naturally in everyday Roman Urdu (friendly Pakistani phrasing, never awkward textbook translation).\n")
-            ConversationLanguage.MIXED_URDU_ENGLISH -> sb.append("- User mixed Urdu and English. Reply naturally in the same smooth Urdu + English conversational blend.\n")
-            ConversationLanguage.ENGLISH -> sb.append("- User wrote in English. Reply in natural, conversational English.\n")
+        sb.append("MULTILINGUAL & TRANSLATION INTELLIGENCE (Detected: ")
+            .append(languageProfile.displayName)
+            .append(" / ").append(legacyLanguage.name)
+            .append("):\n")
+        sb.append("- Support all major world and regional languages naturally, including English, Urdu, Pashto, Arabic, Hindi, Punjabi, Persian (Farsi), Turkish, Chinese, Japanese, Korean, French, German, Spanish, Portuguese, Russian, Italian, Bengali, Indonesian, Malay, Dutch, Thai, Vietnamese, Swahili, Greek, Polish, Tamil, Telugu, Marathi, Nepali, plus Roman Urdu, Roman Pashto, and mixed-language text.\n")
+        sb.append("- Auto-Detect Mode: ").append(if (autoDetectLanguage) "ON" else "OFF")
+            .append(" | Preferred Language Setting: ").append(preferredLanguage).append("\n")
+
+        if (translationRequest != null) {
+            sb.append("- ACTIVE TRANSLATION REQUEST: Translate accurately")
+            if (!translationRequest.sourceLanguage.isNullOrBlank()) {
+                sb.append(" from ").append(translationRequest.sourceLanguage)
+            }
+            sb.append(" into ").append(translationRequest.targetLanguage).append(".\n")
+            sb.append("- Translate by meaning and context rather than word-for-word, preserving tone, emotional nuance, proper names, and formatting.\n")
+        } else if (autoDetectLanguage && preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true)) {
+            sb.append("- Automatically reply in the SAME language and script the user used in their latest message (handling language switches seamlessly mid-conversation).\n")
+            when {
+                legacyLanguage == ConversationLanguage.URDU_SCRIPT -> sb.append("- User wrote in Urdu script (اردو). Reply naturally in clear, warm Urdu script.\n")
+                legacyLanguage == ConversationLanguage.PASHTO -> sb.append("- User wrote in Pashto (پښتو / Roman Pashto). Reply naturally and warmly in Pashto matching their script.\n")
+                legacyLanguage == ConversationLanguage.ROMAN_URDU -> sb.append("- User wrote in Roman Urdu. Reply naturally in everyday Roman Urdu (friendly Pakistani phrasing, never awkward textbook translation).\n")
+                legacyLanguage == ConversationLanguage.MIXED_URDU_ENGLISH -> sb.append("- User mixed Urdu and English. Reply naturally in the same smooth Urdu + English conversational blend.\n")
+                !languageProfile.isSupported -> sb.append("- The script/language may be less common or partially unsupported. Be completely honest if you are unsure of fluency rather than guessing inaccurately.\n")
+                else -> sb.append("- Reply naturally in ${languageProfile.displayName} unless the user explicitly asks to switch languages.\n")
+            }
+        } else if (!preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true)) {
+            if (autoDetectLanguage) {
+                sb.append("- Respect the language of the user's message (${languageProfile.displayName}) when clear; otherwise default to $preferredLanguage.\n")
+            } else {
+                sb.append("- Preferred response language is set to $preferredLanguage. Reply in $preferredLanguage unless the user explicitly asks for translation into another language.\n")
+            }
         }
         sb.append("\n")
 
@@ -529,8 +591,8 @@ class AiRepository {
             IntentType.RESEARCH -> "Provide well-researched, factual summaries. Distinguish facts from uncertainty and do not invent links or citations."
             IntentType.APP_SEARCH -> "Suggest genuine Android applications with accurate names and functional descriptions."
             IntentType.IMAGE_SEARCH -> "Provide helpful visual guidance, identifying subjects, context, and legitimate visual sources."
-            IntentType.TRANSLATION -> "Translate accurately and naturally across languages (especially Urdu, Pashto, Roman Urdu, Arabic, and English)."
-            IntentType.DICTIONARY -> "Provide clear definitions, pronunciations, example sentences, and Urdu/English equivalents."
+            IntentType.TRANSLATION -> "Translate accurately and naturally by meaning and context rather than word-for-word, preserving tone, intent, names, and formatting across all supported languages."
+            IntentType.DICTIONARY -> "Provide clear definitions, pronunciations, example sentences, and multilingual equivalents."
             IntentType.ENGLISH_LEARNING -> "Be an encouraging, natural English coach with friendly practice and gentle corrections."
             IntentType.GENERAL -> "Respond naturally, thoughtfully, and helpfully to whatever the user is sharing or asking."
         }
@@ -550,6 +612,8 @@ class AiRepository {
         attachmentMimeType: String? = null,
         attachmentTextContent: String? = null,
         attachmentName: String? = null,
+        autoDetectLanguage: Boolean = true,
+        preferredLanguage: String = SupportedLanguages.AUTO_OPTION,
         onChunk: (String) -> Unit
     ): String {
         val intent = detectIntent(prompt, recentHistory)
@@ -558,7 +622,9 @@ class AiRepository {
             userPrompt = prompt,
             preferredName = preferredName,
             activeMemories = activeMemories,
-            weatherContext = weatherContext
+            weatherContext = weatherContext,
+            autoDetectLanguage = autoDetectLanguage,
+            preferredLanguage = preferredLanguage
         )
 
         val userInputText = buildString {
@@ -595,6 +661,52 @@ class AiRepository {
                 }
             }
             accumulated.toString()
+        }
+    }
+
+    suspend fun translateText(
+        text: String,
+        sourceLanguageName: String?,
+        targetLanguageName: String,
+        dataSaving: Boolean = false
+    ): Result<String> {
+        val cleanSourceText = text.replace("[CREATOR_PHOTO]", "").trim()
+        if (cleanSourceText.isBlank() || targetLanguageName.isBlank()) {
+            return Result.failure(IllegalArgumentException("Text and target language are required for translation."))
+        }
+
+        val translationSystemPrompt = buildString {
+            append("You are an expert multilingual translator. ")
+            append("Translate the user's text")
+            if (!sourceLanguageName.isNullOrBlank()) {
+                append(" from ").append(sourceLanguageName)
+            }
+            append(" into ").append(targetLanguageName).append(". ")
+            append("Translate meaning, context, tone, and intent accurately — never word-for-word. ")
+            append("Preserve names, code blocks, and formatting. ")
+            if (dataSaving) {
+                append("Keep output concise and direct. ")
+            }
+            append("Return ONLY the translated text without commentary or quotation marks.")
+        }
+
+        val fastModel = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, translationSystemPrompt)
+        val primaryBackup = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, translationSystemPrompt)
+
+        return try {
+            val response = runWithFallback(primary = fastModel, fallback = primaryBackup) { model ->
+                model.generateContent(cleanSourceText).text.orEmpty().trim()
+            }
+            if (response.isBlank()) {
+                Result.failure(IllegalStateException("Translation returned empty content."))
+            } else {
+                Result.success(response)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Translation failed", e)
+            Result.failure(e)
         }
     }
 }

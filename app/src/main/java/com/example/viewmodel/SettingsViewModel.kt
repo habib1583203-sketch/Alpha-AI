@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import androidx.lifecycle.ViewModel
 import com.example.model.AppSettings
+import com.example.model.SupportedLanguages
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,8 +12,38 @@ class SettingsViewModel : ViewModel() {
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
-    fun updateLanguage(lang: String, code: String = "en-US") {
-        _settings.update { it.copy(language = lang, speechLanguageCode = code) }
+    fun updateLanguage(lang: String, code: String = "auto") {
+        updatePreferredLanguage(lang, code)
+    }
+
+    fun toggleAutoDetectLanguage(enabled: Boolean) {
+        _settings.update { current ->
+            val updatedSpeechCode = if (enabled && current.preferredLanguage == SupportedLanguages.AUTO_OPTION) {
+                "auto"
+            } else {
+                current.speechLanguageCode
+            }
+            current.copy(
+                autoDetectLanguage = enabled,
+                speechLanguageCode = updatedSpeechCode
+            )
+        }
+    }
+
+    fun updatePreferredLanguage(lang: String, code: String = "auto") {
+        _settings.update {
+            it.copy(
+                preferredLanguage = lang,
+                language = lang,
+                speechLanguageCode = code
+            )
+        }
+    }
+
+    fun updateSecondaryTranslationLanguage(lang: String) {
+        _settings.update {
+            it.copy(secondaryTranslationLanguage = lang)
+        }
     }
 
     fun toggleAlwaysShowTranslation(enabled: Boolean) {

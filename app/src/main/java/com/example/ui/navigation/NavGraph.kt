@@ -116,8 +116,8 @@ fun AlphaNavHost(
                     onAttachUri = { uri -> chatViewModel.attachUri(uri) },
                     onClearAttachment = { chatViewModel.clearPendingAttachment() },
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
-                    onSendMessage = { text -> chatViewModel.sendMessage(text, settings.memoryEnabled) },
-                    onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled) },
+                    onSendMessage = { text -> chatViewModel.sendMessage(text, settings.memoryEnabled, settings) },
+                    onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled, settings) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onNewChat = {
@@ -175,7 +175,9 @@ fun AlphaNavHost(
                 SettingsScreen(
                     settings = settings,
                     preferredName = preferredName,
-                    onUpdateLanguage = { lang, code -> settingsViewModel.updateLanguage(lang, code) },
+                    onUpdateLanguage = { lang, code -> settingsViewModel.updatePreferredLanguage(lang, code) },
+                    onToggleAutoDetectLanguage = { settingsViewModel.toggleAutoDetectLanguage(it) },
+                    onUpdateSecondaryTranslationLanguage = { settingsViewModel.updateSecondaryTranslationLanguage(it) },
                     onToggleAlwaysShowTranslation = { settingsViewModel.toggleAlwaysShowTranslation(it) },
                     onToggleDataSaving = { settingsViewModel.toggleDataSaving(it) },
                     onToggleNotifications = { settingsViewModel.toggleNotifications(it) },
@@ -207,7 +209,7 @@ fun AlphaNavHost(
             composable(Screen.Voice.route) {
                 LiveVoiceScreen(
                     chatViewModel = chatViewModel,
-                    languageCode = settings.speechLanguageCode,
+                    settings = settings,
                     onEndCall = { navController.popBackStack() }
                 )
             }

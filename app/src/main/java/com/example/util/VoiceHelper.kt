@@ -2,33 +2,41 @@ package com.example.util
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
 import android.util.Log
-import java.util.Locale
+import com.example.model.AppSettings
+import com.example.model.SupportedLanguages
 
 class VoiceHelper(private val context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
-    private var textToSpeech: TextToSpeech? = null
-    private var isTtsInitialized = false
 
-    init {
-        textToSpeech = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                textToSpeech?.language = Locale.getDefault()
-                isTtsInitialized = true
+    companion object {
+        fun resolveSpeechLocaleTag(settings: AppSettings): String? {
+            if (settings.autoDetectLanguage &&
+                settings.preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true)
+            ) {
+                return null
             }
+            if (!settings.speechLanguageCode.isBlank() &&
+                !settings.speechLanguageCode.equals("auto", ignoreCase = true)
+            ) {
+                return settings.speechLanguageCode
+            }
+            return SupportedLanguages.findByNameOrCode(settings.preferredLanguage)?.speechTag
         }
     }
 
     fun startListening(
-        languageCode: String = "en-US",
+        languageCode: String = "auto",
+        autoDetect: Boolean = true,
         onResult: (String) -> Unit,
         onError: (String) -> Unit,
-        onReady: () -> Unit = {}
+        onReady: () -> Unit = {},
+        onPartialResult: (String) -> Unit = {}
     ) {
         try {
             if (SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -43,18 +51,19 @@ class VoiceHelper(private val context: Context) {
                         override fun onError(error: Int) {
                             val msg = when (error) {
                                 SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
-                                SpeechRecognizer.ERROR_CLIENT -> "Client side error"
-                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Insufficient permissions"
-                                SpeechRecognizer.ERROR_NETWORK -> "Network error"
-                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
+                                SpeechRecognizer.ERROR_CLIENT -> "Speech recognizer client error"
+                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
+                                SpeechRecognizer.ERROR_NETWORK -> "Network error during speech recognition"
+                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition network timeout"
                                 SpeechRecognizer.ERROR_NO_MATCH -> "No speech recognized. Please try again."
-                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer busy"
-                                SpeechRecognizer.ERROR_SERVER -> "Server error"
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer busy"
+                                SpeechRecognizer.ERROR_SERVER -> "Speech recognition service error"
                                 SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech input detected"
                                 else -> "Speech recognition error"
                             }
                             onError(msg)
                         }
+
                         override fun onResults(results: Bundle?) {
                             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             if (!matches.isNullOrEmpty()) {
@@ -63,19 +72,45 @@ class VoiceHelper(private val context: Context) {
                                 onError("No speech recognized.")
                             }
                         }
-                        override fun onPartialResults(partialResults: Bundle?) {}
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val partial = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                            if (!partial.isNullOrBlank()) {
+                                onPartialResult(partial)
+                            }
+                        }
+
                         override fun onEvent(eventType: Int, params: Bundle?) {}
                     })
                 }
 
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageCode)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+
+                    val explicitTag = if (languageCode.isBlank() || languageCode.equals("auto", ignoreCase = true)) {
+                        null
+                    } else {
+                        SupportedLanguages.findByNameOrCode(languageCode)?.speechTag ?: languageCode
+                    }
+
+                    if (explicitTag != null) {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, explicitTag)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, explicitTag)
+                    } else if (autoDetect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                        putExtra(
+                            RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
+                            RecognizerIntent.LANGUAGE_SWITCH_HIGH_PRECISION
+                        )
+                    }
                 }
                 speechRecognizer?.startListening(intent)
             } else {
-                onError("Speech recognition not available on this device.")
+                onError("Speech recognition service is unavailable on this device.")
             }
         } catch (e: Exception) {
             Log.e("VoiceHelper", "Failed to start listening", e)
@@ -86,37 +121,15 @@ class VoiceHelper(private val context: Context) {
     fun stopListening() {
         try {
             speechRecognizer?.stopListening()
-        } catch (e: Exception) {
-            // ignore
-        }
-    }
-
-    fun speak(text: String, languageCode: String = "en-US") {
-        if (!isTtsInitialized) return
-        try {
-            val locale = Locale.forLanguageTag(languageCode)
-            textToSpeech?.language = locale
-            textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
-        } catch (e: Exception) {
-            Log.e("VoiceHelper", "TTS speak failed", e)
-        }
-    }
-
-    fun stopSpeaking() {
-        try {
-            textToSpeech?.stop()
-        } catch (e: Exception) {
-            // ignore
+        } catch (_: Exception) {
         }
     }
 
     fun destroy() {
         try {
             speechRecognizer?.destroy()
-            textToSpeech?.stop()
-            textToSpeech?.shutdown()
-        } catch (e: Exception) {
-            // ignore
+            speechRecognizer = null
+        } catch (_: Exception) {
         }
     }
 }

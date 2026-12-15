@@ -167,8 +167,11 @@ class ExampleUnitTest {
     @Test
     fun testAppSettingsDefaults() {
         val settings = AppSettings()
-        assertEquals("English (US)", settings.language)
-        assertEquals("en-US", settings.speechLanguageCode)
+        assertTrue(settings.autoDetectLanguage)
+        assertEquals("Auto", settings.preferredLanguage)
+        assertEquals("Auto", settings.language)
+        assertEquals("auto", settings.speechLanguageCode)
+        assertEquals("", settings.secondaryTranslationLanguage)
         assertFalse(settings.alwaysShowTranslation)
         assertFalse(settings.dataSaving)
         assertTrue(settings.notificationsEnabled)
