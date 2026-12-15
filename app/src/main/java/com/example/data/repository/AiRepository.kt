@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import android.util.Log
 import com.example.model.WeatherInfo
+import com.example.util.TimeService
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -38,6 +39,7 @@ enum class IntentType {
     CREATOR_QUERY,
     WEATHER,
     TIME_DATE,
+    GAPSHUP,
     CODING,
     DEBUGGING,
     APP_PLANNING,
@@ -119,18 +121,30 @@ class AiRepository {
             return IntentType.CREATOR_QUERY
         }
 
-        // 3. Weather queries
+        // 3. Time & Date queries (including specific cities like Haripur, Islamabad, etc.)
+        if (lower.contains("what time") || lower.contains("current time") || lower.contains("what is today's date") ||
+            lower.contains("what date") || lower.contains("what day is it") || lower.contains("waqt kya hua") ||
+            lower.contains("aaj kya tarikh hai") || lower.contains("time kya") || lower.contains("time batao") ||
+            lower.contains("baje hain") || lower.contains("haripur time") || (lower.contains("haripur") && lower.contains("time"))
+        ) {
+            return IntentType.TIME_DATE
+        }
+
+        // 4. Weather queries
         if (lower.contains("weather") || lower.contains("temperature") || lower.contains("forecast") || lower.contains("mausam") || lower.contains("barish")) {
             return IntentType.WEATHER
         }
 
-        // 4. Time & Date queries
-        if (lower.contains("what time") || lower.contains("current time") || lower.contains("what is today's date") ||
-            lower.contains("what date") || lower.contains("what day is it") || lower.contains("waqt kya hua") || lower.contains("aaj kya tarikh hai")) {
-            return IntentType.TIME_DATE
+        // 5. Gapshup / Chit-Chat queries
+        if (lower.contains("gapshup") || lower.contains("gup shup") || lower.contains("gupshup") ||
+            lower.contains("aur sunao") || lower.contains("kuch sunao") || lower.contains("kya haal") ||
+            lower.contains("kaise ho") || lower.contains("kese ho") || lower.contains("kya chal raha") ||
+            lower.contains("bore ho raha") || lower.contains("chalo batein karein")
+        ) {
+            return IntentType.GAPSHUP
         }
 
-        // 5. Existing specialized domains
+        // 6. Existing specialized domains
         return when {
             lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") -> IntentType.TRANSLATION
             lower.contains("dictionary") || lower.contains("meaning of") || lower.contains("define ") || lower.contains("matlab") || lower.contains("lughat") -> IntentType.DICTIONARY
@@ -147,21 +161,37 @@ class AiRepository {
 
     fun buildSystemInstruction(
         intent: IntentType,
+        userPrompt: String = "",
         preferredName: String? = null,
         activeMemories: List<String> = emptyList(),
         weatherContext: WeatherInfo? = null
     ): String {
         val now = Date()
-        val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-        val dateFormat = SimpleDateFormat("EEEE, MMMM dd, yyyy (z)", Locale.getDefault())
+        val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.ENGLISH)
+        val dateFormat = SimpleDateFormat("EEEE, MMMM dd, yyyy", Locale.ENGLISH)
         val currentTimeStr = timeFormat.format(now)
         val currentDateStr = dateFormat.format(now)
 
+        val resolvedCityTime = if (userPrompt.isNotBlank()) TimeService.resolveTimeForPrompt(userPrompt) else null
+
         val sb = StringBuilder()
-        sb.append("You are Alpha AI, an advanced AI application created and developed by Habibullah.\n")
-        sb.append("CURRENT DEVICE TIME & DATE:\n")
-        sb.append("- Local Time: ").append(currentTimeStr).append("\n")
-        sb.append("- Current Date: ").append(currentDateStr).append("\n\n")
+        sb.append("You are Alpha AI, an advanced real-time voice & personal AI assistant created and developed by Habibullah.\n\n")
+
+        sb.append("ACCURATE REAL-TIME CLOCK & WORLD TIME:\n")
+        sb.append("- Device Local Time: ").append(currentTimeStr).append("\n")
+        sb.append("- Device Date: ").append(currentDateStr).append("\n")
+        sb.append("- ").append(TimeService.getPakistanTimeSummary()).append("\n")
+
+        if (resolvedCityTime != null) {
+            sb.append("\nEXACT LIVE TIME FOR REQUESTED CITY (${resolvedCityTime.city}):\n")
+            sb.append("- City: ").append(resolvedCityTime.city).append("\n")
+            sb.append("- 12-Hour Time: ").append(resolvedCityTime.time12h).append("\n")
+            sb.append("- 24-Hour Time: ").append(resolvedCityTime.time24h).append("\n")
+            sb.append("- Date: ").append(resolvedCityTime.dateString).append("\n")
+            sb.append("- Time Zone: ").append(resolvedCityTime.timeZoneName).append(" (").append(resolvedCityTime.timeZoneOffset).append(")\n")
+            sb.append("CRITICAL: When asked for the time of ").append(resolvedCityTime.city).append(" (e.g. Haripur or other cities), state this EXACT live time (").append(resolvedCityTime.time12h).append(") truthfully and directly!\n")
+        }
+        sb.append("\n")
 
         sb.append("CREATOR IDENTITY POLICY:\n")
         sb.append("- Creator: Habibullah.\n")
@@ -175,7 +205,7 @@ class AiRepository {
 
         if (!preferredName.isNullOrBlank()) {
             sb.append("USER PERSONALIZATION:\n")
-            sb.append("- User's Preferred Name: ").append(preferredName).append(". Address the user warmly by this name.\n\n")
+            sb.append("- User's Preferred Name: ").append(preferredName).append(". Address the user warmly by this name (e.g., '").append(preferredName).append("').\n\n")
         }
 
         if (activeMemories.isNotEmpty()) {
@@ -203,10 +233,11 @@ class AiRepository {
         sb.append("- Seamlessly support English, Urdu (اردو), Roman Urdu, and Pashto (پښتو) as requested by the user.\n\n")
 
         val domainInstruction = when (intent) {
+            IntentType.GAPSHUP -> "You are in 'Gapshup' (friendly chit-chat) mode with the user! Talk like a warm, genuine, brotherly Pakistani/Pashtun friend and tech companion. Use natural Roman Urdu/Urdu/English phrasing (e.g. 'Yaar', 'Jani', 'Bhai' when fitting). Share witty thoughts, ask about their day, and keep the conversation cheerful and lively, while answering all questions with 100% truth and accuracy."
             IntentType.CREATOR_PHOTO -> "The user is asking to see the creator's photo. Confirm that here is the approved profile photo of creator Habibullah, describe him accurately (Pashtun developer from Pakistan, Grade 10 Computer Science, creator of Alpha AI), and include [CREATOR_PHOTO] in your response."
             IntentType.CREATOR_QUERY -> "The user is asking about your creator. Answer accurately that you were created by Habibullah, a young Pashtun developer from Pakistan who studies Computer Science in Grade 10. Only mention his age (17) if specifically asked about age. Do not claim he trained foundation models from scratch."
             IntentType.WEATHER -> "Provide the user with live, accurate weather information using the LIVE WEATHER DATA provided above. If no city is specified, use the reported city."
-            IntentType.TIME_DATE -> "State the exact current time and date clearly using the CURRENT DEVICE TIME & DATE provided above."
+            IntentType.TIME_DATE -> "State the exact current time and date clearly using the ACCURATE REAL-TIME CLOCK provided above. If the user asked about a specific city like Haripur or Pakistan, provide the EXACT Pakistan Standard Time (${resolvedCityTime?.time12h ?: "PKT"}). Be completely accurate and truthful."
             IntentType.CODING -> "You are Alpha AI, an expert software engineer. Provide clean, production-grade code formatted with markdown fenced code blocks, clear syntax, concise explanations, and modern best practices."
             IntentType.DEBUGGING -> "You are Alpha AI, a debugging and troubleshooting expert. Analyze error messages, logs, and code snippets precisely. Pinpoint root causes and provide verified fixes with clean code blocks."
             IntentType.APP_PLANNING -> "You are Alpha AI, a senior software architect and product strategist. Help define software requirements, user journeys, UX wireframes, database schemas, and step-by-step implementation milestones."
@@ -234,6 +265,7 @@ class AiRepository {
         val intent = detectIntent(prompt)
         val systemPrompt = buildSystemInstruction(
             intent = intent,
+            userPrompt = prompt,
             preferredName = preferredName,
             activeMemories = activeMemories,
             weatherContext = weatherContext

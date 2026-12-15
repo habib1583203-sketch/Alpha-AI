@@ -23,6 +23,10 @@ service cloud.firestore {
       match /memory/{memoryId} {
         allow read, write: if isOwner(userId);
       }
+
+      match /trash/{trashId} {
+        allow read, write: if isOwner(userId);
+      }
     }
   }
 }

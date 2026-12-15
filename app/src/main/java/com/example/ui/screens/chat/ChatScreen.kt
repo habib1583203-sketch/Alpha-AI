@@ -39,6 +39,7 @@ import com.example.model.AppSettings
 import com.example.ui.theme.*
 import com.example.util.NetworkMonitor
 import com.example.util.VoiceHelper
+import com.example.util.TtsHelper
 import com.example.viewmodel.ChatUiState
 import com.example.ui.components.CreatorPhotoCard
 import java.text.SimpleDateFormat
@@ -62,6 +63,10 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val context = LocalContext.current
     val voiceHelper = remember { VoiceHelper(context) }
+    val ttsHelper = remember { TtsHelper(context) }
+    var autoSpeakEnabled by remember { mutableStateOf(true) }
+    val currentSpeakingId by ttsHelper.currentSpeakingId.collectAsState()
+
     val networkMonitor = remember { NetworkMonitor(context) }
     val isConnected by networkMonitor.isConnected.collectAsState(initial = true)
 
@@ -92,12 +97,17 @@ fun ChatScreen(
     LaunchedEffect(messages.size, chatUiState) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
+            val lastMsg = messages.last()
+            if (lastMsg.role == "assistant" && autoSpeakEnabled && chatUiState !is ChatUiState.Streaming) {
+                ttsHelper.speak(lastMsg.content, id = lastMsg.id, languageCode = settings.speechLanguageCode)
+            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             voiceHelper.destroy()
+            ttsHelper.destroy()
         }
     }
 
@@ -139,6 +149,21 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = {
+                                autoSpeakEnabled = !autoSpeakEnabled
+                                if (!autoSpeakEnabled) ttsHelper.stop()
+                                val msg = if (autoSpeakEnabled) "Live Voice Speech: ON" else "Live Voice Speech: OFF"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.testTag("auto_speak_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (autoSpeakEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                                contentDescription = "Live Voice Speech",
+                                tint = if (autoSpeakEnabled) AlphaElectricBlueLight else AlphaTextSecondary
+                            )
+                        }
                         IconButton(onClick = onOpenLiveVoice, modifier = Modifier.testTag("live_voice_button")) {
                             Icon(imageVector = Icons.Default.Mic, contentDescription = "Live Voice Call", tint = AlphaElectricBlue)
                         }
@@ -228,9 +253,9 @@ fun ChatScreen(
 
                         // Suggestion Chips
                         val suggestions = listOf(
-                            "Write a Kotlin Compose animation example",
-                            "Explain Urdu & English meaning of 'Resilience'",
-                            "Plan an Android app with cloud database",
+                            "Haripur ka live time kya hai?",
+                            "Yaar thodi gapshup lagao, kya haal hai?",
+                            "What is the weather in Islamabad today?",
                             "Start Live Voice conversation"
                         )
                         suggestions.forEach { suggestion ->
@@ -272,6 +297,8 @@ fun ChatScreen(
                             MessageItem(
                                 message = message,
                                 settings = settings,
+                                ttsHelper = ttsHelper,
+                                currentSpeakingId = currentSpeakingId,
                                 onRegenerate = onRegenerateResponse
                             )
                         }
@@ -468,6 +495,8 @@ fun StreamingBubble(text: String) {
 fun MessageItem(
     message: MessageEntity,
     settings: AppSettings,
+    ttsHelper: TtsHelper? = null,
+    currentSpeakingId: String? = null,
     onRegenerate: () -> Unit
 ) {
     val isUser = message.role == "user"
@@ -562,6 +591,28 @@ fun MessageItem(
                         fontSize = 11.sp
                     )
                     Spacer(modifier = Modifier.width(8.dp))
+                    // Speak aloud button
+                    if (ttsHelper != null) {
+                        val isThisSpeaking = currentSpeakingId == message.id
+                        IconButton(
+                            onClick = {
+                                if (isThisSpeaking) {
+                                    ttsHelper.stop()
+                                } else {
+                                    ttsHelper.speak(message.content, id = message.id, languageCode = settings.speechLanguageCode)
+                                }
+                            },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isThisSpeaking) Icons.Default.VolumeUp else Icons.Default.VolumeMute,
+                                contentDescription = "Speak Response Aloud",
+                                tint = if (isThisSpeaking) AlphaElectricBlueLight else AlphaTextSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
                     // Copy answer button
                     IconButton(
                         onClick = {

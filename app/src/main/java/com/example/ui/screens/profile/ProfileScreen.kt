@@ -23,6 +23,7 @@ import com.example.ui.theme.*
 fun ProfileScreen(
     userProfile: UserProfile,
     onSignIn: () -> Unit,
+    onSwitchAccount: (String, String, String) -> Unit = { _, _, _ -> },
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -46,9 +47,9 @@ fun ProfileScreen(
                 .padding(innerPadding)
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(24.dp)
+            verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             // Avatar placeholder
             Box(
@@ -100,6 +101,70 @@ fun ProfileScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = AlphaTextPrimary
                     )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "User ID: ${userProfile.id} • Data isolated in private subcollection",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AlphaTextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            // Multi-account verification section for testing data isolation
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = AlphaSurfaceVariant
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(imageVector = Icons.Default.Security, contentDescription = null, tint = AlphaElectricBlueLight, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Account Isolation Switcher (QA)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = AlphaTextPrimary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Switch between separate accounts to verify that chat history, preferred name, and smart memory remain strictly isolated.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AlphaTextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onSwitchAccount("user_account_1", "habib1583203@gmail.com", "Habibullah")
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = if (userProfile.id == "user_account_1") AlphaElectricBlueLight else AlphaTextSecondary
+                            )
+                        ) {
+                            Text("Account 1 (Habib)", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onSwitchAccount("user_account_2", "tester.farhan@gmail.com", "Farhan Khan")
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = if (userProfile.id == "user_account_2") AlphaElectricBlueLight else AlphaTextSecondary
+                            )
+                        ) {
+                            Text("Account 2 (Farhan)", fontSize = 12.sp)
+                        }
+                    }
                 }
             }
 

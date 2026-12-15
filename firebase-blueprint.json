@@ -6,6 +6,7 @@
         "uid": { "type": "string" },
         "email": { "type": "string" },
         "displayName": { "type": "string" },
+        "preferredName": { "type": "string" },
         "updatedAt": { "type": "timestamp" }
       }
     },
@@ -14,6 +15,8 @@
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "timestamp" },
         "createdAt": { "type": "timestamp" },
         "updatedAt": { "type": "timestamp" }
       }
@@ -25,6 +28,7 @@
         "conversationId": { "type": "string" },
         "role": { "type": "string" },
         "content": { "type": "string" },
+        "hasCreatorPhoto": { "type": "boolean" },
         "timestamp": { "type": "timestamp" }
       }
     },
@@ -34,7 +38,19 @@
         "id": { "type": "string" },
         "category": { "type": "string" },
         "content": { "type": "string" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "timestamp" },
         "createdAt": { "type": "timestamp" }
+      }
+    },
+    "TrashRecord": {
+      "path": "/users/{userId}/trash/{trashId}",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "originalId": { "type": "string" },
+        "payload": { "type": "string" },
+        "deletedAt": { "type": "timestamp" }
       }
     }
   }

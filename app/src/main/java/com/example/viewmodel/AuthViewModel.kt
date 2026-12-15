@@ -10,19 +10,39 @@ import kotlinx.coroutines.flow.update
 class AuthViewModel : ViewModel() {
     private val _userProfile = MutableStateFlow(
         UserProfile(
-            isAuthenticated = false,
-            accountStatus = "Development Mode (Sign-In Required for Cloud)"
+            id = "user_default_1",
+            email = "habib1583203@gmail.com",
+            displayName = "Habibullah",
+            isAuthenticated = true,
+            accountStatus = "Authenticated via Google"
         )
     )
     val userProfile: StateFlow<UserProfile> = _userProfile.asStateFlow()
 
-    fun signInWithGoogleDev(email: String = "alpha.user@gmail.com", name: String = "Alpha Developer") {
+    fun signInWithGoogleDev(
+        id: String = "user_default_1",
+        email: String = "habib1583203@gmail.com",
+        name: String = "Habibullah"
+    ) {
         _userProfile.update {
             it.copy(
+                id = id,
                 isAuthenticated = true,
                 email = email,
                 displayName = name,
-                accountStatus = "Authenticated via Google (Phase 1 Foundation)"
+                accountStatus = "Authenticated via Google Account"
+            )
+        }
+    }
+
+    fun switchAccount(accountId: String, email: String, name: String) {
+        _userProfile.update {
+            UserProfile(
+                id = accountId,
+                isAuthenticated = true,
+                email = email,
+                displayName = name,
+                accountStatus = "Active Profile ($name)"
             )
         }
     }
@@ -30,8 +50,11 @@ class AuthViewModel : ViewModel() {
     fun logout() {
         _userProfile.update {
             UserProfile(
+                id = "guest_session",
+                email = "guest@alpha.ai",
+                displayName = "Guest User",
                 isAuthenticated = false,
-                accountStatus = "Signed Out"
+                accountStatus = "Guest Local Session"
             )
         }
     }

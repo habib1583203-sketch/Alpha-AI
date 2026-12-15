@@ -46,6 +46,10 @@ fun AlphaNavHost(
     val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
     val searchResults by chatViewModel.searchResults.collectAsStateWithLifecycle()
 
+    LaunchedEffect(userProfile.id) {
+        chatViewModel.setUserId(userProfile.id)
+    }
+
     val startDestination = Screen.Chat.route
 
     ModalNavigationDrawer(
@@ -158,6 +162,9 @@ fun AlphaNavHost(
                     userProfile = userProfile,
                     onSignIn = {
                         authViewModel.signInWithGoogleDev()
+                    },
+                    onSwitchAccount = { id, email, name ->
+                        authViewModel.switchAccount(id, email, name)
                     },
                     onLogout = {
                         authViewModel.logout()
