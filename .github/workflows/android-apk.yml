@@ -49,6 +49,20 @@ jobs:
             cp .env.example .env
           fi
 
+          if [ ! -f app/google-services.json ] && [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+          fi
+
+          if [ ! -s app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing or empty. Commit app/google-services.json or set GOOGLE_SERVICES_JSON_BASE64 secret."
+            exit 1
+          fi
+
+          if ! grep -q "com.aistudio.alphaai.phrone" app/google-services.json; then
+            echo "::error::app/google-services.json does not contain package com.aistudio.alphaai.phrone."
+            exit 1
+          fi
+
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               base64 --decode debug.keystore.base64 > debug.keystore
@@ -64,6 +78,8 @@ jobs:
                 -dname "CN=Android Debug,O=Android,C=US"
             fi
           fi
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Check optional release signing secrets
         shell: bash
@@ -93,6 +109,11 @@ jobs:
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
             echo "::error::Generated Debug APK is missing or empty at $APK_PATH"
+            exit 1
+          fi
+          GS_VALUES="app/build/generated/res/processDebugGoogleServices/values/values.xml"
+          if [ ! -s "$GS_VALUES" ] || ! grep -q "google_app_id" "$GS_VALUES"; then
+            echo "::error::Generated Firebase resources (google_app_id) are missing from $GS_VALUES."
             exit 1
           fi
           APK_SIZE_BYTES=$(wc -c < "$APK_PATH")

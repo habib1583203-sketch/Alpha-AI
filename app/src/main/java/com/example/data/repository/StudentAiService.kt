@@ -1,9 +1,11 @@
 package com.example.data.repository
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.data.local.StudentProfileEntity
 import com.example.model.*
+import com.example.util.ensureFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -29,14 +31,20 @@ private const val STUDENT_TAG = "StudentAiService"
 private const val STUDENT_PRIMARY_TIMEOUT_MS = 28_000L
 private const val STUDENT_FALLBACK_TIMEOUT_MS = 40_000L
 
-class StudentAiService {
+class StudentAiService(context: Context? = null) {
+    private val appContext: Context? = context?.applicationContext ?: context
 
     private fun createModel(
         modelName: String,
         level: ThinkingLevel,
         systemInstructionText: String? = null
-    ): GenerativeModel =
-        Firebase.ai.generativeModel(
+    ): GenerativeModel {
+        if (!ensureFirebaseInitialized(appContext)) {
+            throw IllegalStateException(
+                "Firebase is not configured in this APK (missing google-services.json resources). Rebuild the APK with app/google-services.json included."
+            )
+        }
+        return Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
@@ -47,6 +55,7 @@ class StudentAiService {
                 content { text(text) }
             }
         )
+    }
 
     private fun isTransientFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true

@@ -41,7 +41,7 @@ class StudentViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private val repository: StudentRepository
-    private val aiService = StudentAiService()
+    private val aiService = StudentAiService(application)
 
     private val _userId = MutableStateFlow("local_user_1")
     val userId: StateFlow<String> = _userId.asStateFlow()

@@ -1,11 +1,13 @@
 package com.example.data.repository
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.model.LanguageDetectionProfile
 import com.example.model.SupportedLanguages
 import com.example.model.WeatherInfo
 import com.example.util.TimeService
+import com.example.util.ensureFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -90,13 +92,20 @@ enum class AdaptiveStyle {
     PROFESSIONAL_SERIOUS
 }
 
-class AiRepository {
+class AiRepository(context: Context? = null) {
+    private val appContext: Context? = context?.applicationContext ?: context
+
     private fun createModel(
         modelName: String,
         level: ThinkingLevel,
         systemInstructionText: String? = null
-    ): GenerativeModel =
-        Firebase.ai.generativeModel(
+    ): GenerativeModel {
+        if (!ensureFirebaseInitialized(appContext)) {
+            throw IllegalStateException(
+                "Firebase is not configured in this APK (missing google-services.json resources). Rebuild the APK with app/google-services.json included."
+            )
+        }
+        return Firebase.ai.generativeModel(
             modelName = modelName,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
@@ -107,6 +116,7 @@ class AiRepository {
                 content { text(text) }
             }
         )
+    }
 
     private val primaryModel by lazy {
         createModel("gemini-4-hydrogen", ThinkingLevel.LOW)

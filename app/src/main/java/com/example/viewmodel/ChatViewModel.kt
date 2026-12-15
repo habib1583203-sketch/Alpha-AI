@@ -133,7 +133,7 @@ object SmartMemoryExtractor {
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatRepository: ChatRepository
     private val memoryRepository: MemoryRepository
-    private val aiRepository = AiRepository()
+    private val aiRepository = AiRepository(application)
 
     private val _userId = MutableStateFlow("local_user_1")
     val userId: StateFlow<String> = _userId.asStateFlow()
