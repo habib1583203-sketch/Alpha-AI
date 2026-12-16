@@ -52,7 +52,7 @@ service cloud.firestore {
         data.key.size() >= 1 &&
         data.key.size() <= 128 &&
         data.category is string &&
-        data.category in ['preferred_name', 'preference', 'project', 'learning', 'fact', 'personal'] &&
+        data.category in ['preferred_name', 'preference', 'project', 'learning', 'fact', 'summary', 'personal'] &&
         data.content is string &&
         data.content.size() >= 1 &&
         data.content.size() <= 4000 &&

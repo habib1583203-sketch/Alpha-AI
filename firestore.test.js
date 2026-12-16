@@ -126,6 +126,25 @@ test("Authenticated owner: Smart Memory CRUD, soft-delete, and restore match Kot
     })
   );
 
+  // Summary category memory also succeeds
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("memory")
+      .doc("mem_summary_1")
+      .set({
+        userId: ALICE_UID,
+        key: "session_summary_1",
+        category: "summary",
+        content: "Recent session focus: Built Alpha AI offline engine",
+        isDeleted: false,
+        clientUpdatedAtMs: Date.now(),
+        createdAt: created,
+        updatedAt: created,
+      })
+  );
+
   // List own memory subcollection succeeds
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("memory").get()

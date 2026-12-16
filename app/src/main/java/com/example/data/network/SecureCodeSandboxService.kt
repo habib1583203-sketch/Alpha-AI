@@ -16,7 +16,18 @@ data class CodeExecutionResult(
     val exitCode: Int,
     val isExecuted: Boolean,
     val durationMs: Long? = null,
-    val timedOut: Boolean = false
+    val timedOut: Boolean = false,
+    val hasTests: Boolean = false,
+    val testsPassed: Boolean? = null
+)
+
+data class CodeFixDiff(
+    val language: String,
+    val originalCode: String,
+    val modifiedCode: String,
+    val diagnosis: String,
+    val unifiedDiff: String,
+    val verificationStatus: String // "Generated Suggestion (Not Executed)" vs "Executed & Verified"
 )
 
 data class SandboxConfig(
@@ -35,6 +46,7 @@ sealed interface CodeSandboxOutcome {
 object SecureCodeSandboxService {
     private const val TAG = "SecureCodeSandbox"
     private const val MAX_CODE_CHARS = 32_768
+    private const val MAX_TEST_CHARS = 16_384
     private const val CONNECT_TIMEOUT_MS = 8000
     private const val READ_TIMEOUT_MS = 12000
 
@@ -66,13 +78,63 @@ object SecureCodeSandboxService {
         return config.endpointUrl.trim().isNotBlank()
     }
 
+    fun buildUnifiedDiff(originalCode: String, modifiedCode: String): String {
+        val oldLines = originalCode.lines()
+        val newLines = modifiedCode.lines()
+        val max = maxOf(oldLines.size, newLines.size)
+        val out = StringBuilder()
+        var changes = 0
+        for (i in 0 until max) {
+            val oldLine = oldLines.getOrNull(i)
+            val newLine = newLines.getOrNull(i)
+            if (oldLine == newLine) {
+                if (oldLine != null) out.append("  ").append(oldLine).append("\n")
+            } else {
+                if (oldLine != null) {
+                    out.append("- ").append(oldLine).append("\n")
+                    changes++
+                }
+                if (newLine != null) {
+                    out.append("+ ").append(newLine).append("\n")
+                    changes++
+                }
+            }
+        }
+        return if (changes == 0) "(no changes detected between original and modified code)" else out.toString().trim()
+    }
+
+    fun createCodeFixDiff(
+        language: String,
+        originalCode: String,
+        modifiedCode: String,
+        diagnosis: String,
+        executionResult: CodeExecutionResult? = null
+    ): CodeFixDiff {
+        val status = when {
+            executionResult == null || !executionResult.isExecuted ->
+                "AI-Generated Fix Suggestion (Not Executed — Remote Sandbox Awaiting External Hosting)"
+            executionResult.exitCode == 0 && executionResult.testsPassed != false ->
+                "Executed & Verified in Isolated Sandbox (Exit Code 0)"
+            else ->
+                "Executed with Errors in Sandbox (Exit Code ${executionResult.exitCode})"
+        }
+        return CodeFixDiff(
+            language = language,
+            originalCode = originalCode,
+            modifiedCode = modifiedCode,
+            diagnosis = diagnosis,
+            unifiedDiff = buildUnifiedDiff(originalCode, modifiedCode),
+            verificationStatus = status
+        )
+    }
+
     suspend fun executeCode(language: String, code: String): Result<CodeExecutionResult> {
         val cleanCode = code.trim()
         if (cleanCode.isBlank()) {
             return Result.success(CodeExecutionResult("", "Code is empty.", -1, false))
         }
 
-        return when (val outcome = executeCodeDetailed(language, cleanCode, currentConfigFromBuild())) {
+        return when (val outcome = executeCodeDetailed(language, cleanCode, currentConfigFromBuild(), testCode = "")) {
             is CodeSandboxOutcome.Executed -> Result.success(outcome.result)
             is CodeSandboxOutcome.Rejected -> Result.success(
                 CodeExecutionResult("", outcome.reason, -1, false)
@@ -85,15 +147,22 @@ object SecureCodeSandboxService {
     suspend fun executeCodeDetailed(
         language: String,
         code: String,
-        config: SandboxConfig = currentConfigFromBuild()
+        config: SandboxConfig = currentConfigFromBuild(),
+        testCode: String = ""
     ): CodeSandboxOutcome = withContext(Dispatchers.IO) {
         val cleanCode = code.trim()
+        val cleanTest = testCode.trim()
         if (cleanCode.isBlank()) {
             return@withContext CodeSandboxOutcome.Rejected("Code is empty.")
         }
         if (cleanCode.length > MAX_CODE_CHARS) {
             return@withContext CodeSandboxOutcome.Rejected(
                 "Code exceeds sandbox limit of $MAX_CODE_CHARS characters."
+            )
+        }
+        if (cleanTest.length > MAX_TEST_CHARS) {
+            return@withContext CodeSandboxOutcome.Rejected(
+                "Test suite exceeds sandbox limit of $MAX_TEST_CHARS characters."
             )
         }
 
@@ -105,7 +174,7 @@ object SecureCodeSandboxService {
         val endpoint = config.endpointUrl.trim()
         if (endpoint.isBlank()) {
             return@withContext CodeSandboxOutcome.Unconfigured(
-                "Remote code execution is not enabled in this standalone app build. Copy the snippet to run it in your local IDE or compiler."
+                "Remote code execution is awaiting external sandbox hosting (no sandbox URL is attached to this APK). Code was NOT executed."
             )
         }
 
@@ -137,6 +206,9 @@ object SecureCodeSandboxService {
             val payload = JSONObject().apply {
                 put("language", normalizedLang)
                 put("code", cleanCode)
+                if (cleanTest.isNotBlank()) {
+                    put("testCode", cleanTest)
+                }
                 put("timeoutMs", config.timeoutMs.coerceIn(500, 10000))
             }.toString()
 
@@ -168,6 +240,10 @@ object SecureCodeSandboxService {
         val exitCode = obj.optInt("exitCode", 0)
         val timedOut = obj.optBoolean("timedOut", false)
         val durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null
+        val hasTests = obj.optBoolean("hasTests", false)
+        val testsPassed = if (obj.has("testsPassed") && !obj.isNull("testsPassed")) {
+            obj.optBoolean("testsPassed")
+        } else null
 
         val combinedError = when {
             timedOut -> stderr.ifBlank { "Execution timed out inside sandbox container." }
@@ -181,7 +257,9 @@ object SecureCodeSandboxService {
             exitCode = exitCode,
             isExecuted = true,
             durationMs = durationMs,
-            timedOut = timedOut
+            timedOut = timedOut,
+            hasTests = hasTests,
+            testsPassed = testsPassed
         )
     }
 }

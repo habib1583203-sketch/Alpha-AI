@@ -240,10 +240,10 @@ class StudentAiService(context: Context? = null) {
         }
 
         val inputContent = content("user") {
-            if (attachmentBitmap != null) {
-                image(attachmentBitmap)
-            } else if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) {
+            if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) {
                 inlineData(attachmentBytes, attachmentMimeType)
+            } else if (attachmentBitmap != null) {
+                image(attachmentBitmap)
             }
             text(userText)
         }
@@ -310,8 +310,8 @@ class StudentAiService(context: Context? = null) {
         }
 
         val input = content("user") {
-            if (attachmentBitmap != null) image(attachmentBitmap)
-            else if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) inlineData(attachmentBytes, attachmentMimeType)
+            if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) inlineData(attachmentBytes, attachmentMimeType)
+            else if (attachmentBitmap != null) image(attachmentBitmap)
             text("Generate ${format.label} notes in $language for $subject based on:\n$sourceText")
         }
 
@@ -466,8 +466,8 @@ class StudentAiService(context: Context? = null) {
             userPrompt = prompt
         )
         val inputContent = content("user") {
-            if (bitmap != null) image(bitmap)
-            else if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            else if (bitmap != null) image(bitmap)
             text(
                 buildString {
                     append("[Book / Study File: ").append(bookTitle).append("]\n")
@@ -535,8 +535,8 @@ class StudentAiService(context: Context? = null) {
             )
         }
         val input = content("user") {
-            if (bitmap != null) image(bitmap)
-            else if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            else if (bitmap != null) image(bitmap)
             text(promptText)
         }
         val primary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
@@ -575,8 +575,8 @@ class StudentAiService(context: Context? = null) {
             append("""Return ONLY a valid JSON array of objects with exact keys "front" and "back".""")
         }
         val input = content("user") {
-            if (bitmap != null) image(bitmap)
-            else if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            else if (bitmap != null) image(bitmap)
             text(promptText)
         }
         val primary = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
@@ -613,8 +613,8 @@ class StudentAiService(context: Context? = null) {
         )
 
         val input = content("user") {
-            if (bitmap != null) image(bitmap)
-            else if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
+            else if (bitmap != null) image(bitmap)
             text(
                 buildString {
                     append("[Study Document: ").append(fileName).append("]\n")

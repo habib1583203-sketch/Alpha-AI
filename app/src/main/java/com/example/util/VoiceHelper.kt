@@ -14,7 +14,28 @@ import com.example.model.SupportedLanguages
 class VoiceHelper(private val context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
 
+    data class VoiceCapabilities(
+        val speechRecognizerAvailable: Boolean,
+        val isTurnBasedOnly: Boolean = true,
+        val architectureNote: String,
+        val multilingualCaveat: String
+    )
+
     companion object {
+        fun getVoiceCapabilities(context: Context): VoiceCapabilities {
+            val sttReady = try {
+                SpeechRecognizer.isRecognitionAvailable(context)
+            } catch (_: Exception) {
+                false
+            }
+            return VoiceCapabilities(
+                speechRecognizerAvailable = sttReady,
+                isTurnBasedOnly = true,
+                architectureNote = "Turn-based two-way voice (Speech-to-Text -> AI -> Text-to-Speech), not raw full-duplex streaming.",
+                multilingualCaveat = "English works natively on most devices. Urdu, Roman Urdu, Pashto & Roman Pashto accuracy depends on installed OS Speech & TTS language packs."
+            )
+        }
+
         fun resolveSpeechLocaleTag(settings: AppSettings): String? {
             if (settings.autoDetectLanguage &&
                 settings.preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true)

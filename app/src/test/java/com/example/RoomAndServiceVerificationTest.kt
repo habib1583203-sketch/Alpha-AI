@@ -40,8 +40,8 @@ class RoomAndServiceVerificationTest {
     }
 
     @Test
-    fun roomMigrationsFromV2ThroughV6PreserveDataAndMatchSchema() = runBlocking {
-        // Create a version-2 SQLite schema before opening Room at version 6
+    fun roomMigrationsFromV2ThroughV7PreserveDataAndMatchSchema() = runBlocking {
+        // Create a version-2 SQLite schema before opening Room at version 7
         val config = SupportSQLiteOpenHelper.Configuration.builder(context)
             .name(testDbName)
             .callback(object : SupportSQLiteOpenHelper.Callback(2) {
@@ -111,7 +111,8 @@ class RoomAndServiceVerificationTest {
                 AlphaDatabase.MIGRATION_2_3,
                 AlphaDatabase.MIGRATION_3_4,
                 AlphaDatabase.MIGRATION_4_5,
-                AlphaDatabase.MIGRATION_5_6
+                AlphaDatabase.MIGRATION_5_6,
+                AlphaDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -124,6 +125,9 @@ class RoomAndServiceVerificationTest {
             val messages = migratedDb.alphaDao().getMessagesForConversation("c_v2").first()
             assertEquals(1, messages.size)
             assertEquals("Hello from v2", messages[0].content)
+
+            val syncOps = migratedDb.alphaDao().getPendingSyncOpsOnce("local_user_1")
+            assertTrue(syncOps.isEmpty())
         } finally {
             migratedDb.close()
         }

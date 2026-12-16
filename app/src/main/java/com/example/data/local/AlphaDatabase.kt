@@ -20,9 +20,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         StudyPlanItemEntity::class,
         QuizResultEntity::class,
         LessonProgressEntity::class,
-        StudentFileEntity::class
+        StudentFileEntity::class,
+        PendingSyncOpEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class AlphaDatabase : RoomDatabase() {
@@ -198,6 +199,23 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_sync_ops` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `targetId` TEXT NOT NULL,
+                        `opType` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AlphaDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -205,7 +223,7 @@ abstract class AlphaDatabase : RoomDatabase() {
                     AlphaDatabase::class.java,
                     "alpha_ai_database"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration(true)
                     .build()
                 INSTANCE = instance

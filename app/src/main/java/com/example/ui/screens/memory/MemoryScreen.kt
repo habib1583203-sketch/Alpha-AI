@@ -1,13 +1,18 @@
 package com.example.ui.screens.memory
 
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,9 +20,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.repository.MemoryRepository
 import com.example.model.MemoryRecord
 import com.example.ui.theme.*
 import com.example.viewmodel.ChatViewModel
@@ -31,12 +39,17 @@ fun MemoryScreen(
     onOpenTrash: () -> Unit,
     onBack: () -> Unit
 ) {
+    BackHandler { onBack() }
+
+    val context = LocalContext.current
     val memories by chatViewModel.memories.collectAsState()
     val preferredName by chatViewModel.preferredName.collectAsState()
     val syncState by chatViewModel.memorySyncState.collectAsState()
     val currentUserId by chatViewModel.userId.collectAsState()
 
     var nameInput by remember(preferredName) { mutableStateOf(preferredName) }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedCategoryFilter by remember { mutableStateOf("all") }
     var showAddDialog by remember { mutableStateOf(false) }
     var newMemoryContent by remember { mutableStateOf("") }
     var newMemoryCategory by remember { mutableStateOf("preference") }
@@ -44,7 +57,19 @@ fun MemoryScreen(
     var editMemoryContent by remember { mutableStateOf("") }
     var editMemoryCategory by remember { mutableStateOf("preference") }
 
-    val categories = listOf("preference", "project", "learning", "fact", "personal")
+    val categories = listOf("preference", "project", "learning", "fact", "summary", "personal")
+    val filterTabs = listOf("all") + categories
+
+    val filteredMemories = remember(memories, searchQuery, selectedCategoryFilter) {
+        memories.filter { mem ->
+            val matchesCat = selectedCategoryFilter == "all" || mem.category.equals(selectedCategoryFilter, ignoreCase = true)
+            val matchesQuery = searchQuery.isBlank() ||
+                mem.content.contains(searchQuery, ignoreCase = true) ||
+                mem.category.contains(searchQuery, ignoreCase = true) ||
+                mem.key.contains(searchQuery, ignoreCase = true)
+            matchesCat && matchesQuery
+        }
+    }
 
     val dateFormat = remember { SimpleDateFormat("MMM dd, yyyy", Locale.getDefault()) }
 
@@ -53,8 +78,8 @@ fun MemoryScreen(
             TopAppBar(
                 title = { Text("Smart Memory", fontWeight = FontWeight.Bold, color = AlphaTextPrimary) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Back", tint = AlphaTextPrimary)
+                    IconButton(onClick = onBack, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = AlphaTextPrimary)
                     }
                 },
                 actions = {
@@ -185,6 +210,64 @@ fun MemoryScreen(
                 }
             }
 
+            // Search & Filter Section
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search saved memories...", color = AlphaTextSecondary, fontSize = 14.sp) },
+                        leadingIcon = {
+                            Icon(imageVector = Icons.Default.Search, contentDescription = null, tint = AlphaGold)
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(imageVector = Icons.Default.Close, contentDescription = "Clear Search", tint = AlphaTextSecondary)
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("memory_search_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AlphaGold,
+                            unfocusedBorderColor = AlphaHairline,
+                            focusedContainerColor = AlphaSurface,
+                            unfocusedContainerColor = AlphaSurface,
+                            focusedTextColor = AlphaTextPrimary,
+                            unfocusedTextColor = AlphaTextPrimary
+                        )
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filterTabs.forEach { cat ->
+                            val selected = selectedCategoryFilter == cat
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectedCategoryFilter = cat },
+                                label = {
+                                    Text(
+                                        text = if (cat == "all") "All (${memories.size})" else cat.replaceFirstChar { it.uppercase() },
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
             // Memories List Header & Add Button
             item {
                 Row(
@@ -194,13 +277,13 @@ fun MemoryScreen(
                 ) {
                     Column {
                         Text(
-                            text = "ACTIVE MEMORIES (${memories.size})",
+                            text = "ACTIVE MEMORIES (${filteredMemories.size})",
                             style = MaterialTheme.typography.labelMedium,
                             color = AlphaElectricBlue,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "View, edit, or delete saved preferences & projects",
+                            text = "View, search, edit, or delete saved preferences & projects",
                             style = MaterialTheme.typography.bodySmall,
                             color = AlphaTextSecondary,
                             fontSize = 11.sp
@@ -222,7 +305,7 @@ fun MemoryScreen(
                 }
             }
 
-            if (memories.isEmpty()) {
+            if (filteredMemories.isEmpty()) {
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -237,10 +320,19 @@ fun MemoryScreen(
                         ) {
                             Icon(imageVector = Icons.Default.Psychology, contentDescription = null, tint = AlphaTextSecondary, modifier = Modifier.size(44.dp))
                             Spacer(modifier = Modifier.height(12.dp))
-                            Text("No Memories Stored Yet", style = MaterialTheme.typography.bodyLarge, color = AlphaTextPrimary, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = if (memories.isEmpty()) "No Memories Stored Yet" else "No Matching Memories",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = AlphaTextPrimary,
+                                fontWeight = FontWeight.Medium
+                            )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Tell Alpha AI to remember things in chat, like \"Remember I love Kotlin\" or \"Call me Jani\".",
+                                text = if (memories.isEmpty()) {
+                                    "Tell Alpha AI to remember things in chat, like \"Remember I love Kotlin\" or \"Call me Jani\"."
+                                } else {
+                                    "Try clearing your search filter to see all ${memories.size} stored memories."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AlphaTextSecondary,
                                 fontSize = 12.sp,
@@ -250,7 +342,7 @@ fun MemoryScreen(
                     }
                 }
             } else {
-                items(memories, key = { it.id }) { memory ->
+                items(filteredMemories, key = { it.id }) { memory ->
                     MemoryItemCard(
                         memory = memory,
                         dateFormat = dateFormat,
@@ -288,10 +380,12 @@ fun MemoryScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Category:", color = AlphaTextSecondary, fontSize = 12.sp)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        categories.take(3).forEach { cat ->
+                        categories.forEach { cat ->
                             FilterChip(
                                 selected = newMemoryCategory == cat,
                                 onClick = { newMemoryCategory = cat },
@@ -313,9 +407,19 @@ fun MemoryScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (newMemoryContent.isNotBlank()) {
-                            val key = "mem_" + System.currentTimeMillis()
-                            chatViewModel.saveMemory(key, newMemoryCategory, newMemoryContent.trim())
+                        val cleaned = newMemoryContent.trim()
+                        if (cleaned.isNotBlank()) {
+                            if (MemoryRepository.containsSensitiveData(cleaned)) {
+                                Toast.makeText(
+                                    context,
+                                    "Passwords, OTPs, card numbers, and private keys are never saved to Smart Memory.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                return@TextButton
+                            }
+                            val normHash = MemoryRepository.normalizeForComparison(cleaned).hashCode().toUInt().toString(16)
+                            val key = "mem_${newMemoryCategory}_$normHash"
+                            chatViewModel.saveMemory(key, newMemoryCategory, cleaned)
                             newMemoryContent = ""
                             showAddDialog = false
                         }
@@ -341,10 +445,12 @@ fun MemoryScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Category:", color = AlphaTextSecondary, fontSize = 12.sp)
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        categories.take(3).forEach { cat ->
+                        categories.forEach { cat ->
                             FilterChip(
                                 selected = editMemoryCategory == cat,
                                 onClick = { editMemoryCategory = cat },
@@ -365,8 +471,17 @@ fun MemoryScreen(
                 TextButton(
                     onClick = {
                         val target = memoryToEdit
-                        if (target != null && editMemoryContent.isNotBlank()) {
-                            chatViewModel.updateMemory(target.id, editMemoryCategory, editMemoryContent.trim())
+                        val cleaned = editMemoryContent.trim()
+                        if (target != null && cleaned.isNotBlank()) {
+                            if (MemoryRepository.containsSensitiveData(cleaned)) {
+                                Toast.makeText(
+                                    context,
+                                    "Passwords, OTPs, card numbers, and private keys cannot be stored in Smart Memory.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                return@TextButton
+                            }
+                            chatViewModel.updateMemory(target.id, editMemoryCategory, cleaned)
                             memoryToEdit = null
                         }
                     }

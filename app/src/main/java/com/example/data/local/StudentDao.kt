@@ -96,6 +96,21 @@ interface StudentDao {
     @Query("SELECT * FROM student_files WHERE userId = :userId ORDER BY createdAt DESC")
     fun getStudentFiles(userId: String): Flow<List<StudentFileEntity>>
 
+    @Query("SELECT * FROM student_files WHERE userId = :userId ORDER BY createdAt DESC")
+    suspend fun getStudentFilesOnce(userId: String): List<StudentFileEntity>
+
+    @Query("SELECT * FROM study_notes WHERE userId = :userId ORDER BY updatedAt DESC")
+    suspend fun getStudyNotesOnce(userId: String): List<StudyNoteEntity>
+
+    @Query("SELECT * FROM study_notes WHERE userId = :userId AND (title LIKE '%' || :query || '%' OR subject LIKE '%' || :query || '%' OR content LIKE '%' || :query || '%') ORDER BY updatedAt DESC LIMIT 30")
+    fun searchStudyNotes(query: String, userId: String): Flow<List<StudyNoteEntity>>
+
+    @Query("SELECT * FROM flashcards WHERE userId = :userId ORDER BY nextReviewAt ASC")
+    suspend fun getFlashcardsOnce(userId: String): List<FlashcardEntity>
+
+    @Query("SELECT * FROM study_plan_items WHERE userId = :userId ORDER BY scheduledDateIso ASC")
+    suspend fun getStudyPlanItemsOnce(userId: String): List<StudyPlanItemEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertStudentFile(file: StudentFileEntity)
 

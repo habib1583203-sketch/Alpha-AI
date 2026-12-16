@@ -226,6 +226,23 @@ fun CameraCaptureScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(14.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = AlphaDeepBlack.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.55f))
+                ) {
+                    Text(
+                        text = "CAMERA ACTIVE",
+                        color = AlphaGold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+
                 if (cameraError != null) {
                     Surface(
                         modifier = Modifier

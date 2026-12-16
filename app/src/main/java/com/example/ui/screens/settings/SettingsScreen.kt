@@ -1,5 +1,6 @@
 package com.example.ui.screens.settings
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -15,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -22,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.example.model.AppSettings
 import com.example.model.SupportedLanguages
 import com.example.ui.theme.*
+import com.example.util.DeviceCompatibilityChecker
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,8 +44,13 @@ fun SettingsScreen(
     onOpenTrash: () -> Unit = {},
     onOpenCreatorInfo: () -> Unit = {},
     onDeleteAllUserData: () -> Unit = {},
+    isNetworkOnline: Boolean = true,
     onBack: () -> Unit
 ) {
+    BackHandler { onBack() }
+    val context = LocalContext.current
+    val hardwareReport = remember(context) { DeviceCompatibilityChecker.inspect(context) }
+
     var showPreferredLanguageDialog by remember { mutableStateOf(false) }
     var showSecondaryLanguageDialog by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
@@ -198,6 +206,57 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsCategoryHeader(title = "Offline & Device Readiness")
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .testTag("offline_diagnostics_card"),
+                    color = AlphaSurface
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (isNetworkOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                                contentDescription = null,
+                                tint = AlphaGold,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = if (isNetworkOnline) "Mode: Online (Cloud AI + Live Web)" else "Mode: Offline Local Intelligence",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AlphaTextPrimary
+                                )
+                                Text(
+                                    text = hardwareReport.readinessLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AlphaGold
+                                )
+                            }
+                        }
+                        Text(
+                            text = "RAM: ${hardwareReport.totalRamMb} MB (Free: ${hardwareReport.availableRamMb} MB) • Storage Free: ${hardwareReport.freeStorageMb} MB • CPU Cores: ${hardwareReport.cpuCores} • 64-bit: ${if (hardwareReport.supports64Bit) "Yes" else "No"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaTextSecondary
+                        )
+                        Text(
+                            text = hardwareReport.explanation,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaTextSecondary
+                        )
+                    }
+                }
+            }
+
+            item {
                 SettingsCategoryHeader(title = "Developer & Debug Tools")
                 ShowDebugTokenCard()
             }
@@ -207,7 +266,7 @@ fun SettingsScreen(
                 SettingsItem(
                     icon = Icons.Default.Info,
                     title = "Version & Architecture",
-                    subtitle = "Alpha AI v1.0.0 • 30+ Languages, Memory & Voice",
+                    subtitle = "Alpha AI v1.0.0 • 30+ Languages, Memory, Web & Offline",
                     onClick = onOpenCreatorInfo
                 )
             }

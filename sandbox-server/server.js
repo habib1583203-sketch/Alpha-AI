@@ -33,7 +33,7 @@ app.post("/execute", (req, res) => {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
-  const { language, code, timeoutMs = 5000 } = req.body || {};
+  const { language, code, testCode = "", timeoutMs = 5000 } = req.body || {};
   const runtime = RUNTIMES[String(language || "").toLowerCase()];
   if (!runtime) {
     return res.status(400).json({ error: `Unsupported language: ${language}` });
@@ -41,7 +41,12 @@ app.post("/execute", (req, res) => {
   if (typeof code !== "string" || !code.trim() || code.length > 32768) {
     return res.status(400).json({ error: "Code must be a non-empty string <= 32768 chars." });
   }
+  if (typeof testCode !== "string" || testCode.length > 16384) {
+    return res.status(400).json({ error: "testCode must be a string <= 16384 chars." });
+  }
 
+  const combinedSource = testCode.trim() ? `${code}\n\n${testCode.trim()}` : code;
+  const hasTests = Boolean(testCode.trim());
   const safeTimeout = Math.min(Math.max(Number(timeoutMs) || 5000, 500), 10000);
   const start = Date.now();
   const containerName = `alpha-sbx-${crypto.randomUUID()}`;
@@ -59,7 +64,7 @@ app.post("/execute", (req, res) => {
     "--security-opt=no-new-privileges",
     "--user", "65534:65534",
     runtime.image,
-    ...runtime.cmd(code)
+    ...runtime.cmd(combinedSource)
   ];
 
   execFile("docker", dockerArgs, { timeout: safeTimeout, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
@@ -71,7 +76,9 @@ app.post("/execute", (req, res) => {
         stderr: "Execution timed out.",
         exitCode: 124,
         timedOut: true,
-        durationMs
+        durationMs,
+        hasTests,
+        testsPassed: false
       });
     }
     const exitCode = typeof err?.code === "number" ? err.code : 0;
@@ -80,7 +87,9 @@ app.post("/execute", (req, res) => {
       stderr: stderr || (err && !exitCode ? err.message : ""),
       exitCode,
       timedOut: false,
-      durationMs
+      durationMs,
+      hasTests,
+      testsPassed: hasTests ? exitCode === 0 : null
     });
   });
 });

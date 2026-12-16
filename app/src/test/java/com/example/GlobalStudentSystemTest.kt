@@ -30,6 +30,8 @@ class GlobalStudentSystemTest {
     @get:Rule
     val composeRule = createComposeRule()
 
+    private val viewModelStore = androidx.lifecycle.ViewModelStore()
+
     @Before
     fun setUp() {
         AlphaDatabase.resetInstanceForTesting()
@@ -37,7 +39,13 @@ class GlobalStudentSystemTest {
 
     @After
     fun tearDown() {
+        viewModelStore.clear()
         AlphaDatabase.resetInstanceForTesting()
+    }
+
+    private fun createTrackedViewModel(app: Application): StudentViewModel {
+        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        return androidx.lifecycle.ViewModelProvider(viewModelStore, factory)[StudentViewModel::class.java]
     }
 
     @Test
@@ -118,7 +126,7 @@ class GlobalStudentSystemTest {
     @Test
     fun globalDashboardShowsBookTutorAndRecommendations() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = StudentViewModel(app)
+        val vm = createTrackedViewModel(app)
 
         composeRule.setContent {
             AlphaAITheme {
@@ -149,7 +157,7 @@ class GlobalStudentSystemTest {
     @Test
     fun studentProfileScreenSupportsSwitchingCountryAndCurriculum() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = StudentViewModel(app)
+        val vm = createTrackedViewModel(app)
 
         composeRule.setContent {
             AlphaAITheme {
@@ -171,7 +179,7 @@ class GlobalStudentSystemTest {
     @Test
     fun bookTutorScreenRendersUploadControlsAndComposer() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = StudentViewModel(app)
+        val vm = createTrackedViewModel(app)
 
         composeRule.setContent {
             AlphaAITheme {

@@ -213,6 +213,14 @@ fun ChatScreen(
         }
     }
 
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onAttachUri(uri)
+        }
+    }
+
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -394,8 +402,10 @@ fun ChatScreen(
 
                 AnimatedVisibility(visible = !isConnected) {
                     Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AlphaError
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("offline_mode_banner"),
+                        color = AlphaCharcoalElevated
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -404,13 +414,13 @@ fun ChatScreen(
                             Icon(
                                 imageVector = Icons.Default.WifiOff,
                                 contentDescription = null,
-                                tint = AlphaSoftWhite,
+                                tint = AlphaGold,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Offline. Connect to the internet for AI responses.",
-                                color = AlphaSoftWhite,
+                                text = "Offline Local Mode — Answering from saved memories, chats & study notes.",
+                                color = AlphaChampagneGold,
                                 fontSize = 12.sp
                             )
                         }
@@ -625,7 +635,7 @@ fun ChatScreen(
                                         )
                                     } else {
                                         Icon(
-                                            imageVector = Icons.Default.Description,
+                                            imageVector = if (pendingAttachment.isVideo) Icons.Default.Videocam else Icons.Default.Description,
                                             contentDescription = null,
                                             tint = AlphaGold,
                                             modifier = Modifier.size(20.dp)
@@ -788,6 +798,11 @@ fun ChatScreen(
             onPickImage = {
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onPickVideo = {
+                videoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                 )
             },
             onPickFile = {

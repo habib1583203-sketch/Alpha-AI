@@ -61,6 +61,9 @@ fun AlphaNavHost(
     val preferredName by chatViewModel.preferredName.collectAsStateWithLifecycle()
     val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
     val searchResults by chatViewModel.searchResults.collectAsStateWithLifecycle()
+    val matchingMemoriesForSearch by chatViewModel.matchingMemoriesForSearch.collectAsStateWithLifecycle()
+    val matchingNotesForSearch by chatViewModel.matchingNotesForSearch.collectAsStateWithLifecycle()
+    val isNetworkOnline by chatViewModel.isNetworkOnline.collectAsStateWithLifecycle()
 
     LaunchedEffect(userProfile.id) {
         chatViewModel.setUserId(userProfile.id)
@@ -176,7 +179,11 @@ fun AlphaNavHost(
                     onSelectConversation = { convId ->
                         chatViewModel.selectConversation(convId)
                     },
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popBackStack() },
+                    matchingMemories = matchingMemoriesForSearch,
+                    matchingNotes = matchingNotesForSearch,
+                    onOpenMemories = { navController.navigate(Screen.Memory.route) },
+                    onOpenNotes = { navController.navigate(Screen.StudentNotes.route) }
                 )
             }
             composable(Screen.History.route) {
@@ -229,6 +236,7 @@ fun AlphaNavHost(
                     onOpenTrash = { navController.navigate(Screen.Trash.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
                     onDeleteAllUserData = { chatViewModel.requestDeleteAllUserData() },
+                    isNetworkOnline = isNetworkOnline,
                     onBack = { navController.popBackStack() }
                 )
             }

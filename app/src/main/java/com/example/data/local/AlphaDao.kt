@@ -12,7 +12,15 @@ interface AlphaDao {
     @Query("SELECT * FROM conversations WHERE isDeleted = 0 AND userId = :userId ORDER BY updatedAt DESC")
     fun getAllConversations(userId: String = "local_user_1"): Flow<List<ConversationEntity>>
 
-    @Query("SELECT * FROM conversations WHERE isDeleted = 0 AND userId = :userId AND title LIKE '%' || :query || '%' ORDER BY updatedAt DESC")
+    @Query(
+        """
+        SELECT DISTINCT c.* FROM conversations c
+        LEFT JOIN messages m ON m.conversationId = c.id
+        WHERE c.isDeleted = 0 AND c.userId = :userId
+          AND (c.title LIKE '%' || :query || '%' OR m.content LIKE '%' || :query || '%')
+        ORDER BY c.updatedAt DESC
+        """
+    )
     fun searchConversations(query: String, userId: String = "local_user_1"): Flow<List<ConversationEntity>>
 
     @Query("SELECT * FROM conversations WHERE id = :conversationId")
@@ -41,6 +49,26 @@ interface AlphaDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC")
     fun getMessagesForConversation(conversationId: String): Flow<List<MessageEntity>>
 
+    @Query(
+        """
+        SELECT m.* FROM messages m
+        INNER JOIN conversations c ON c.id = m.conversationId
+        WHERE c.isDeleted = 0 AND m.userId = :userId AND m.content LIKE '%' || :query || '%'
+        ORDER BY m.timestamp DESC LIMIT 50
+        """
+    )
+    fun searchMessages(query: String, userId: String = "local_user_1"): Flow<List<MessageEntity>>
+
+    @Query(
+        """
+        SELECT m.* FROM messages m
+        INNER JOIN conversations c ON c.id = m.conversationId
+        WHERE c.isDeleted = 0 AND m.userId = :userId AND m.content LIKE '%' || :query || '%'
+        ORDER BY m.timestamp DESC LIMIT :limit
+        """
+    )
+    suspend fun searchMessagesOnce(query: String, userId: String = "local_user_1", limit: Int = 15): List<MessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: MessageEntity)
 
@@ -51,6 +79,9 @@ interface AlphaDao {
     @Query("SELECT * FROM attachments WHERE userId = :userId ORDER BY createdAt DESC")
     fun getAttachmentsForUser(userId: String = "local_user_1"): Flow<List<AttachmentEntity>>
 
+    @Query("SELECT * FROM attachments WHERE userId = :userId ORDER BY createdAt DESC")
+    suspend fun getAttachmentsOnce(userId: String = "local_user_1"): List<AttachmentEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAttachment(attachment: AttachmentEntity)
 
@@ -60,6 +91,12 @@ interface AlphaDao {
     // --- Smart Memories (User Isolated & Filtered by isDeleted = 0) ---
     @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId ORDER BY updatedAt DESC")
     fun getAllMemories(userId: String = "local_user_1"): Flow<List<MemoryEntity>>
+
+    @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId ORDER BY updatedAt DESC")
+    suspend fun getActiveMemoriesOnce(userId: String = "local_user_1"): List<MemoryEntity>
+
+    @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId AND (content LIKE '%' || :query || '%' OR category LIKE '%' || :query || '%' OR `key` LIKE '%' || :query || '%') ORDER BY updatedAt DESC")
+    fun searchMemories(query: String, userId: String = "local_user_1"): Flow<List<MemoryEntity>>
 
     @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId AND category = :category ORDER BY updatedAt DESC")
     fun getMemoriesByCategory(category: String, userId: String = "local_user_1"): Flow<List<MemoryEntity>>
@@ -91,6 +128,19 @@ interface AlphaDao {
 
     @Query("DELETE FROM memories WHERE id = :memoryId")
     suspend fun permanentDeleteMemory(memoryId: String)
+
+    // --- Persistent Offline Sync Queue ---
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPendingSyncOp(op: PendingSyncOpEntity)
+
+    @Query("SELECT * FROM pending_sync_ops WHERE userId = :userId ORDER BY createdAt ASC")
+    suspend fun getPendingSyncOpsOnce(userId: String): List<PendingSyncOpEntity>
+
+    @Query("DELETE FROM pending_sync_ops WHERE id = :opId")
+    suspend fun deletePendingSyncOp(opId: String)
+
+    @Query("DELETE FROM pending_sync_ops WHERE userId = :userId")
+    suspend fun deletePendingSyncOpsForUser(userId: String)
 
     // --- Delete My Data (Total User Wipe) ---
     @Query("DELETE FROM conversations WHERE userId = :userId")

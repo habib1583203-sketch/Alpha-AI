@@ -29,6 +29,7 @@ fun AttachmentOptionsBottomSheet(
     onDismiss: () -> Unit,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
+    onPickVideo: () -> Unit = {},
     onCaptureCamera: () -> Unit = {},
     onShareScreen: () -> Unit = {},
     onStartLiveVoice: () -> Unit
@@ -71,9 +72,21 @@ fun AttachmentOptionsBottomSheet(
             Spacer(modifier = Modifier.height(8.dp))
 
             AttachmentSheetRow(
+                icon = Icons.Default.Videocam,
+                title = "Upload Video Clip",
+                subtitle = "Analyze short MP4/WebM clips (up to 18 MB)",
+                tag = "attach_video_option",
+                onClick = {
+                    onDismiss()
+                    onPickVideo()
+                }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            AttachmentSheetRow(
                 icon = Icons.Default.AttachFile,
                 title = "Upload Document or File",
-                subtitle = "Select PDFs, code, notes, or text files",
+                subtitle = "PDF, DOCX, ZIP, CSV, JSON, code, or text files",
                 tag = "attach_file_option",
                 onClick = {
                     onDismiss()
@@ -109,7 +122,7 @@ fun AttachmentOptionsBottomSheet(
             AttachmentSheetRow(
                 icon = Icons.Default.GraphicEq,
                 title = "Live Voice Session",
-                subtitle = "Start a spoken voice conversation",
+                subtitle = "Turn-based spoken conversation (STT -> AI -> TTS)",
                 tag = "attach_live_voice_option",
                 onClick = {
                     onDismiss()

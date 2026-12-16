@@ -39,6 +39,28 @@ sealed interface WebSearchOutcome {
     data class Failed(val reason: String, val providerLabel: String? = null) : WebSearchOutcome
 }
 
+data class WebPageContent(
+    val url: String,
+    val finalUrl: String,
+    val title: String,
+    val excerpt: String,
+    val publishedDate: String? = null,
+    val fetchedAtMillis: Long = System.currentTimeMillis(),
+    val truncated: Boolean = false
+)
+
+sealed interface WebFetchOutcome {
+    data class Success(val page: WebPageContent) : WebFetchOutcome
+    data class Rejected(val reason: String) : WebFetchOutcome
+    data class Failed(val reason: String) : WebFetchOutcome
+}
+
+data class BrowseSearchBundle(
+    val searchOutcome: WebSearchOutcome,
+    val fetchedPages: List<WebPageContent>,
+    val fetchErrors: List<String> = emptyList()
+)
+
 object RealTimeSearchService {
     private const val TAG = "RealTimeSearchService"
     private const val CONNECT_TIMEOUT_MS = 8000
@@ -339,6 +361,235 @@ object RealTimeSearchService {
             }
         }
         return results
+    }
+
+    private const val MAX_WEB_PAGE_BYTES = 512 * 1024 // 512 KB cap per page
+    private const val MAX_PAGE_EXCERPT_CHARS = 5500
+
+    private val URL_REGEX = Regex("https?://[^\\s\\)\\]>\"'`,]+", RegexOption.IGNORE_CASE)
+
+    fun extractUrls(text: String): List<String> {
+        if (text.isBlank()) return emptyList()
+        return URL_REGEX.findAll(text)
+            .map { it.value.trimEnd('.', ',', ';', ':', '!', '?') }
+            .distinct()
+            .take(3)
+            .toList()
+    }
+
+    suspend fun searchAndBrowse(
+        query: String,
+        count: Int = 5,
+        fetchTopPages: Int = 2,
+        config: SearchBackendConfig = currentConfigFromBuild()
+    ): BrowseSearchBundle = withContext(Dispatchers.IO) {
+        val explicitUrls = extractUrls(query)
+        val outcome = if (explicitUrls.isEmpty()) {
+            searchWebDetailed(query, count, config)
+        } else {
+            WebSearchOutcome.Empty("Direct URL inspection requested.", "Direct URL")
+        }
+
+        val candidateUrls = mutableListOf<String>()
+        candidateUrls.addAll(explicitUrls)
+        if (outcome is WebSearchOutcome.Success && fetchTopPages > 0) {
+            outcome.results.forEach { res ->
+                val link = res.link.trim()
+                val isOpaqueWrapper = link.contains("news.google.com/rss/articles", ignoreCase = true)
+                if (link.startsWith("https://", ignoreCase = true) && !isOpaqueWrapper && link !in candidateUrls) {
+                    candidateUrls.add(link)
+                }
+            }
+        }
+
+        val pages = mutableListOf<WebPageContent>()
+        val errors = mutableListOf<String>()
+        val maxFetches = maxOf(explicitUrls.size, fetchTopPages).coerceAtMost(3)
+        for (url in candidateUrls.take(maxFetches)) {
+            when (val fetched = fetchWebPageContent(url)) {
+                is WebFetchOutcome.Success -> pages.add(fetched.page)
+                is WebFetchOutcome.Rejected -> errors.add("$url: ${fetched.reason}")
+                is WebFetchOutcome.Failed -> errors.add("$url: ${fetched.reason}")
+            }
+        }
+
+        BrowseSearchBundle(
+            searchOutcome = outcome,
+            fetchedPages = pages,
+            fetchErrors = errors
+        )
+    }
+
+    suspend fun fetchWebPageContent(
+        urlString: String,
+        allowLoopbackForTesting: Boolean = false
+    ): WebFetchOutcome = withContext(Dispatchers.IO) {
+        val cleaned = urlString.trim()
+        if (cleaned.isBlank()) {
+            return@withContext WebFetchOutcome.Rejected("URL is blank.")
+        }
+
+        var currentUrl = cleaned
+        var redirects = 0
+        try {
+            while (redirects <= 3) {
+                val parsed = try {
+                    URL(currentUrl)
+                } catch (_: Exception) {
+                    return@withContext WebFetchOutcome.Rejected("Invalid URL format: $currentUrl")
+                }
+
+                val isAllowedLocal = allowLoopbackForTesting && parsed.host in setOf("localhost", "127.0.0.1")
+                if (!parsed.protocol.equals("https", ignoreCase = true) && !isAllowedLocal) {
+                    return@withContext WebFetchOutcome.Rejected("Only HTTPS URLs are permitted for live web browsing.")
+                }
+
+                if (!isAllowedLocal && isPrivateOrDisallowedHost(parsed.host)) {
+                    return@withContext WebFetchOutcome.Rejected("Blocked private, loopback, or internal network address.")
+                }
+
+                val conn = parsed.openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = false
+                conn.requestMethod = "GET"
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = READ_TIMEOUT_MS
+                conn.setRequestProperty("User-Agent", "AlphaAI/1.0 (Android; contact: alphaai)")
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,text/plain,application/json")
+
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    conn.disconnect()
+                    if (location.isBlank() || redirects >= 3) {
+                        return@withContext WebFetchOutcome.Failed("Too many redirects or missing Location header.")
+                    }
+                    currentUrl = URL(parsed, location).toString()
+                    redirects++
+                    continue
+                }
+
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    return@withContext WebFetchOutcome.Failed("HTTP $code while retrieving page.")
+                }
+
+                val contentType = conn.contentType.orEmpty().lowercase()
+                val isTextual = contentType.isBlank() ||
+                    contentType.contains("text/") ||
+                    contentType.contains("html") ||
+                    contentType.contains("xml") ||
+                    contentType.contains("json")
+                if (!isTextual) {
+                    conn.disconnect()
+                    return@withContext WebFetchOutcome.Rejected("Unsupported web content type '$contentType' (only text/HTML pages can be read).")
+                }
+
+                val rawBytes = readLimitedBytes(conn.inputStream, MAX_WEB_PAGE_BYTES + 1)
+                conn.disconnect()
+                val truncatedBytes = rawBytes.size > MAX_WEB_PAGE_BYTES
+                val rawBody = rawBytes.copyOf(minOf(rawBytes.size, MAX_WEB_PAGE_BYTES)).toString(Charsets.UTF_8)
+
+                val page = if (contentType.contains("html") || rawBody.contains("<html", ignoreCase = true) || rawBody.contains("<body", ignoreCase = true)) {
+                    extractHtmlPageContent(cleaned, currentUrl, rawBody, truncatedBytes)
+                } else {
+                    val plain = rawBody.replace(Regex("\\s+"), " ").trim()
+                    WebPageContent(
+                        url = cleaned,
+                        finalUrl = currentUrl,
+                        title = extractHost(currentUrl),
+                        excerpt = plain.take(MAX_PAGE_EXCERPT_CHARS),
+                        publishedDate = null,
+                        truncated = truncatedBytes || plain.length > MAX_PAGE_EXCERPT_CHARS
+                    )
+                }
+                return@withContext WebFetchOutcome.Success(page)
+            }
+            return@withContext WebFetchOutcome.Failed("Too many redirects.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchWebPageContent failed for $currentUrl: ${e.message}")
+            return@withContext WebFetchOutcome.Failed(e.localizedMessage ?: "Failed to retrieve webpage.")
+        }
+    }
+
+    internal fun isPrivateOrDisallowedHost(host: String): Boolean {
+        val lower = host.trim().lowercase()
+        if (lower.isBlank() || lower == "localhost" || lower.endsWith(".local") || lower.endsWith(".internal")) {
+            return true
+        }
+        return try {
+            val addresses = java.net.InetAddress.getAllByName(lower)
+            addresses.any { addr ->
+                addr.isAnyLocalAddress ||
+                    addr.isLoopbackAddress ||
+                    addr.isLinkLocalAddress ||
+                    addr.isSiteLocalAddress ||
+                    addr.isMulticastAddress ||
+                    isUniqueLocalIpv6(addr)
+            }
+        } catch (_: Exception) {
+            // If hostname cannot resolve or looks raw-numeric internal, treat conservatively only if literal IPv4/6 private
+            false
+        }
+    }
+
+    private fun isUniqueLocalIpv6(addr: java.net.InetAddress): Boolean {
+        val bytes = addr.address
+        return bytes.size == 16 && (bytes[0].toInt() and 0xFE) == 0xFC
+    }
+
+    internal fun extractHtmlPageContent(
+        requestedUrl: String,
+        finalUrl: String,
+        html: String,
+        wasByteTruncated: Boolean = false
+    ): WebPageContent {
+        val titleMatch = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)
+        val rawTitle = titleMatch?.groupValues?.getOrNull(1).orEmpty()
+        val cleanTitle = cleanHtmlText(rawTitle).ifBlank { extractHost(finalUrl) }
+
+        val datePatterns = listOf(
+            Regex("""<meta[^>]+property=["']article:published_time["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+name=["'](?:pubdate|publishdate|date|DC\.date\.issued)["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<time[^>]+datetime=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        )
+        val publishedDate = datePatterns.firstNotNullOfOrNull { regex ->
+            regex.find(html)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
+        }
+
+        val stripped = html
+            .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
+            .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
+            .replace(Regex("(?is)<noscript[^>]*>.*?</noscript>"), " ")
+            .replace(Regex("(?is)<svg[^>]*>.*?</svg>"), " ")
+            .replace(Regex("(?is)<!--.*?-->"), " ")
+        val bodyText = cleanHtmlText(stripped)
+        val truncated = wasByteTruncated || bodyText.length > MAX_PAGE_EXCERPT_CHARS
+
+        return WebPageContent(
+            url = requestedUrl,
+            finalUrl = finalUrl,
+            title = cleanTitle.take(180),
+            excerpt = bodyText.take(MAX_PAGE_EXCERPT_CHARS),
+            publishedDate = publishedDate,
+            truncated = truncated
+        )
+    }
+
+    private fun readLimitedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        stream.use { input ->
+            while (total < maxBytes) {
+                val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+        }
+        return out.toByteArray()
     }
 
     private fun cleanHtmlText(raw: String): String {

@@ -9,13 +9,17 @@ import com.example.data.local.AlphaDatabase
 import com.example.data.local.AttachmentEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
+import com.example.data.local.StudyNoteEntity
+import com.example.data.network.BrowseSearchBundle
 import com.example.data.network.CodeSandboxOutcome
 import com.example.data.network.RealTimeSearchService
 import com.example.data.network.SearchResult
 import com.example.data.network.SecureCodeSandboxService
+import com.example.data.network.WebPageContent
 import com.example.data.network.WeatherService
 import com.example.data.network.WebSearchOutcome
 import com.example.data.repository.AiRepository
+import com.example.data.repository.CentralAiOrchestrator
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.IntentType
 import com.example.data.repository.MemoryRepository
@@ -29,11 +33,13 @@ import com.example.util.AttachmentHelper
 import com.example.util.NetworkMonitor
 import com.example.util.ensureFirebaseInitialized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private const val CHAT_VM_TAG = "ChatViewModel"
 
@@ -60,6 +66,7 @@ object SmartMemoryExtractor {
     fun extractExplicitMemories(userText: String): List<ExtractedMemoryCandidate> {
         val trimmed = userText.trim()
         if (trimmed.isBlank()) return emptyList()
+        if (MemoryRepository.containsSensitiveData(trimmed)) return emptyList()
         val lower = trimmed.lowercase()
 
         if (TRANSIENT_FEELING_PREFIXES.any { lower.startsWith(it) }) {
@@ -111,9 +118,10 @@ object SmartMemoryExtractor {
         prefRegex.find(trimmed)?.let { match ->
             val matchedPhrase = match.value.trim().trimEnd('.', '!')
             if (matchedPhrase.isNotBlank()) {
+                val hash = abs(MemoryRepository.normalizeForComparison(matchedPhrase).hashCode())
                 candidates.add(
                     ExtractedMemoryCandidate(
-                        key = "comm_pref_" + matchedPhrase.hashCode(),
+                        key = "comm_pref_$hash",
                         category = "preference",
                         content = matchedPhrase
                     )
@@ -125,9 +133,10 @@ object SmartMemoryExtractor {
         rememberRegex.find(trimmed)?.let { match ->
             val fact = match.groupValues[1].trim().trimEnd('.', '!')
             if (fact.isNotBlank() && candidates.none { it.content.contains(fact, ignoreCase = true) }) {
+                val hash = abs(MemoryRepository.normalizeForComparison(fact).hashCode())
                 candidates.add(
                     ExtractedMemoryCandidate(
-                        key = "mem_" + System.currentTimeMillis(),
+                        key = "mem_fact_$hash",
                         category = "fact",
                         content = fact
                     )
@@ -143,7 +152,9 @@ object SmartMemoryExtractor {
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatRepository: ChatRepository
     private val memoryRepository: MemoryRepository
+    private val database: AlphaDatabase
     private val aiRepository = AiRepository(application)
+    private val orchestrator: CentralAiOrchestrator
     private val networkMonitor: NetworkMonitor? = try {
         NetworkMonitor(application)
     } catch (e: Exception) {
@@ -163,8 +174,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var reconnectSyncJob: Job? = null
 
     init {
-        val db = AlphaDatabase.getDatabase(application)
-        chatRepository = ChatRepository(db.alphaDao())
+        database = AlphaDatabase.getDatabase(application)
+        chatRepository = ChatRepository(database.alphaDao())
         val cloudSync = try {
             if (ensureFirebaseInitialized(application)) {
                 FirestoreMemorySyncService(application)
@@ -173,7 +184,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             Log.w(CHAT_VM_TAG, "Cloud sync unavailable at startup: ${e.message}")
             null
         }
-        memoryRepository = MemoryRepository(db.alphaDao(), cloudSync)
+        memoryRepository = MemoryRepository(database.alphaDao(), cloudSync)
+        orchestrator = CentralAiOrchestrator(
+            aiRepository = aiRepository,
+            alphaDao = database.alphaDao(),
+            studentDao = database.studentDao()
+        )
     }
 
     val memorySyncState: StateFlow<MemorySyncState> = memoryRepository.syncState
@@ -236,6 +252,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val matchingMemoriesForSearch: StateFlow<List<MemoryRecord>> = combine(_searchQuery, _userId) { query, uid ->
+        query.trim() to uid
+    }.debounce(300)
+        .flatMapLatest { (query, uid) ->
+            if (query.isBlank()) flowOf(emptyList())
+            else memoryRepository.searchMemories(query, uid)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val matchingNotesForSearch: StateFlow<List<StudyNoteEntity>> = combine(_searchQuery, _userId) { query, uid ->
+        query.trim() to uid
+    }.debounce(300)
+        .flatMapLatest { (query, uid) ->
+            if (query.isBlank()) flowOf(emptyList())
+            else database.studentDao().searchStudyNotes(query, uid)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val isNetworkOnline: StateFlow<Boolean> = (networkMonitor?.isConnected ?: flowOf(true))
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            networkMonitor?.isCurrentlyConnected() ?: true
+        )
 
     fun setUserId(uid: String) {
         val changed = _userId.value != uid
@@ -358,7 +399,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun captureSessionSummaryIfAppropriate(previousMessages: List<MessageEntity>, uid: String) {
+        if (previousMessages.size < 4) return
+        val existing = memories.value
+        val summaryCandidate = CentralAiOrchestrator.extractSessionProjectSummary(previousMessages, existing) ?: return
+        viewModelScope.launch {
+            memoryRepository.saveMemory(summaryCandidate.key, summaryCandidate.category, summaryCandidate.content, uid)
+        }
+    }
+
     fun selectConversation(conversationId: String?) {
+        if (conversationId != _currentConversationId.value) {
+            captureSessionSummaryIfAppropriate(_messages.value, _userId.value)
+        }
         _currentConversationId.value = conversationId
         if (conversationId != null) {
             viewModelScope.launch {
@@ -374,6 +427,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun startNewConversation(initialMessage: String? = null): String {
+        captureSessionSummaryIfAppropriate(_messages.value, _userId.value)
         val title = if (!initialMessage.isNullOrBlank()) {
             if (initialMessage.length > 30) initialMessage.take(28) + "..." else initialMessage
         } else {
@@ -581,19 +635,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun shouldRunWebSearch(prompt: String, intent: IntentType): Boolean {
-        if (intent == IntentType.RESEARCH) return true
-        val lower = prompt.lowercase()
-        return lower.contains("search web") ||
-            lower.contains("search the web") ||
-            lower.contains("web search") ||
-            lower.contains("look up online") ||
-            lower.contains("latest news") ||
-            lower.contains("breaking news") ||
-            lower.contains("current news") ||
-            lower.contains("today's news")
-    }
-
     private fun detectAndProcessMemoryCommand(userText: String, memoryEnabled: Boolean) {
         if (!memoryEnabled) return
         val candidates = SmartMemoryExtractor.extractExplicitMemories(userText)
@@ -604,31 +645,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 saveMemory(candidate.key, candidate.category, candidate.content)
             }
         }
-    }
-
-    private fun extractCityForWeather(prompt: String): String {
-        val inRegex = Regex("(?:weather|temperature|forecast|mausam)\\s+(?:in|of|for|at)\\s+([A-Za-z\\s]+)", RegexOption.IGNORE_CASE)
-        val match = inRegex.find(prompt)
-        if (match != null) {
-            val city = match.groupValues[1].trim().trimEnd('?', '.', '!')
-            if (city.isNotBlank()) return city
-        }
-        return "Islamabad"
-    }
-
-    private fun resolveSecondaryTranslationTarget(
-        replyLanguageId: String,
-        settings: AppSettings
-    ): String {
-        if (settings.secondaryTranslationLanguage.isNotBlank()) {
-            return settings.secondaryTranslationLanguage
-        }
-        if (!settings.preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true) &&
-            !settings.preferredLanguage.equals(replyLanguageId, ignoreCase = true)
-        ) {
-            return settings.preferredLanguage
-        }
-        return if (replyLanguageId == "en") "Urdu" else "English"
     }
 
     fun sendMessage(
@@ -646,10 +662,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             val effectivePrompt = trimmedContent.ifBlank {
-                if (attachmentToSend?.isImage == true) {
-                    "Analyze this image and describe what you see."
-                } else {
-                    "Review this attached file (${attachmentToSend?.fileName ?: "file"}) and help with it."
+                when {
+                    attachmentToSend?.isImage == true -> "Analyze this image and describe what you see."
+                    attachmentToSend?.isVideo == true -> "Analyze this attached video clip and summarize what happens."
+                    else -> "Review this attached file (${attachmentToSend?.fileName ?: "file"}) and help with it."
                 }
             }
 
@@ -667,7 +683,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val prepared = if (attachmentToSend != null) {
-                AttachmentHelper.persistAndPrepareForAi(getApplication(), attachmentToSend, _userId.value)
+                AttachmentHelper.persistAndPrepareForAi(
+                    context = getApplication(),
+                    pending = attachmentToSend,
+                    userId = _userId.value,
+                    queryHint = effectivePrompt
+                )
             } else null
 
             if (prepared != null) {
@@ -701,55 +722,138 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             _chatUiState.value = ChatUiState.Loading
 
-            val intent = aiRepository.detectIntent(effectivePrompt, historyContext)
+            // If attachment processing failed or exceeded safe format/size limits, surface an honest diagnostic directly if unsupported
+            val attachmentWarning = prepared?.rejectionOrLimitMessage
+            if (prepared != null && attachmentWarning != null && prepared.diagnostics?.isSupported == false && trimmedContent.isBlank()) {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "I could not process **${prepared.fileName}**: $attachmentWarning",
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
+            // Offline Local Intelligence route when device has no internet capability
+            val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
+            if (!isOnline) {
+                val offlineReply = orchestrator.answerOffline(
+                    query = effectivePrompt,
+                    userId = _userId.value,
+                    memoryEnabled = effectiveMemoryEnabled
+                )
+                val fullOfflineText = buildString {
+                    if (!attachmentWarning.isNullOrBlank()) {
+                        append("**Attachment Notice:** ").append(attachmentWarning).append("\n\n")
+                    }
+                    append(offlineReply.answerText)
+                }
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = fullOfflineText,
+                    userId = _userId.value,
+                    detectedLanguage = "Offline Local Mode"
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
+            val intent = orchestrator.detectIntent(effectivePrompt, historyContext)
             val weatherContext = if (intent == IntentType.WEATHER) {
-                val city = extractCityForWeather(effectivePrompt)
+                val city = orchestrator.extractCityForWeather(effectivePrompt)
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
 
             var liveSearchResults: List<SearchResult> = emptyList()
+            var fetchedWebPages: List<WebPageContent> = emptyList()
             var liveSearchStatusNote: String? = null
-            if (shouldRunWebSearch(effectivePrompt, intent)) {
+            if (orchestrator.shouldRunWebOrUrlLookup(effectivePrompt, intent)) {
+                val explicitUrls = RealTimeSearchService.extractUrls(effectivePrompt)
+                val title = if (explicitUrls.isNotEmpty()) {
+                    "Browse HTTPS URL(s) & Web Sources"
+                } else {
+                    "Run Live Web Search & Page Reader"
+                }
+                val targetSummary = if (explicitUrls.isNotEmpty()) {
+                    explicitUrls.joinToString(", ").take(120)
+                } else {
+                    effectivePrompt.take(120)
+                }
                 val approvedTask = taskManager.requestUserConfirmation(
                     type = AutonomousTaskType.WEB_SEARCH,
-                    title = "Run Live Web Search",
-                    description = "Searches free public sources (Google News RSS, Wikipedia & Hacker News) for current articles, links, and dates.",
-                    targetSummary = effectivePrompt.take(120),
-                    permissionOrRiskNote = "Sends your search query over HTTPS to public sources. No API key required."
+                    title = title,
+                    description = "Searches free public sources (Google News RSS, Wikipedia & Hacker News) and retrieves safe HTTPS webpage text with citations.",
+                    targetSummary = targetSummary,
+                    permissionOrRiskNote = "Connects over HTTPS to public websites/sources with SSRF protection. No API key required."
                 )
                 if (approvedTask != null) {
-                    val outcomeDeferred = kotlinx.coroutines.CompletableDeferred<WebSearchOutcome>()
+                    val bundleDeferred = CompletableDeferred<BrowseSearchBundle>()
                     taskManager.launchApprovedTask(
                         task = approvedTask,
                         onComplete = { res ->
-                            val out = res.getOrNull()
-                            when (out) {
-                                is WebSearchOutcome.Success ->
-                                    "Retrieved ${out.results.size} sources via ${out.providerLabel}."
-                                is WebSearchOutcome.Unconfigured -> out.reason
-                                is WebSearchOutcome.Empty -> out.reason
-                                is WebSearchOutcome.Failed -> out.reason
-                                null -> res.exceptionOrNull()?.localizedMessage ?: "Search failed."
+                            val bundle = res.getOrNull()
+                            if (bundle == null) {
+                                res.exceptionOrNull()?.localizedMessage ?: "Search failed."
+                            } else {
+                                val searchDesc = when (val out = bundle.searchOutcome) {
+                                    is WebSearchOutcome.Success -> "${out.results.size} search results (${out.providerLabel})"
+                                    is WebSearchOutcome.Unconfigured -> out.reason
+                                    is WebSearchOutcome.Empty -> out.reason
+                                    is WebSearchOutcome.Failed -> out.reason
+                                }
+                                if (bundle.fetchedPages.isNotEmpty()) {
+                                    "$searchDesc + ${bundle.fetchedPages.size} retrieved page(s)"
+                                } else {
+                                    searchDesc
+                                }
                             }
                         }
                     ) {
-                        val out = RealTimeSearchService.searchWebDetailed(effectivePrompt, count = 5)
-                        outcomeDeferred.complete(out)
-                        out
+                        val bundle = RealTimeSearchService.searchAndBrowse(
+                            query = effectivePrompt,
+                            count = 5,
+                            fetchTopPages = 2
+                        )
+                        bundleDeferred.complete(bundle)
+                        bundle
                     }
-                    when (val outcome = outcomeDeferred.await()) {
+                    val bundle = bundleDeferred.await()
+                    fetchedWebPages = bundle.fetchedPages
+                    when (val outcome = bundle.searchOutcome) {
                         is WebSearchOutcome.Success -> liveSearchResults = outcome.results
                         is WebSearchOutcome.Unconfigured -> liveSearchStatusNote = outcome.reason
-                        is WebSearchOutcome.Empty -> liveSearchStatusNote = outcome.reason
-                        is WebSearchOutcome.Failed -> liveSearchStatusNote = outcome.reason
+                        is WebSearchOutcome.Empty -> if (fetchedWebPages.isEmpty()) liveSearchStatusNote = outcome.reason
+                        is WebSearchOutcome.Failed -> if (fetchedWebPages.isEmpty()) liveSearchStatusNote = outcome.reason
+                    }
+                    if (bundle.fetchErrors.isNotEmpty() && fetchedWebPages.isEmpty()) {
+                        val fetchErrText = bundle.fetchErrors.joinToString("; ")
+                        liveSearchStatusNote = listOfNotNull(liveSearchStatusNote, "Webpage fetch note: $fetchErrText")
+                            .joinToString(" | ")
                     }
                 } else {
-                    liveSearchStatusNote = "Live web search was cancelled by the user; answer without claiming live web lookup."
+                    liveSearchStatusNote = "Live web browsing/search was cancelled by the user; answer without claiming live web lookup."
                 }
             }
 
-            val activeMemoryStrings = if (effectiveMemoryEnabled) memories.value.map { it.content } else emptyList()
+            val activeMemoryStrings = orchestrator.selectRelevantMemories(
+                query = effectivePrompt,
+                memories = memories.value,
+                memoryEnabled = effectiveMemoryEnabled,
+                limit = 12
+            )
             val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
+
+            val promptTextSnippet = buildString {
+                if (!attachmentWarning.isNullOrBlank()) {
+                    append("ATTACHMENT DIAGNOSTIC: ").append(attachmentWarning).append("\n\n")
+                }
+                if (!prepared?.textSnippet.isNullOrBlank()) {
+                    append(prepared?.textSnippet)
+                }
+            }.ifBlank { null }
 
             try {
                 var assistantReply = ""
@@ -760,11 +864,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     activeMemories = activeMemoryStrings,
                     weatherContext = weatherContext,
                     searchResults = liveSearchResults,
+                    fetchedWebPages = fetchedWebPages,
                     searchStatusNote = liveSearchStatusNote,
                     attachmentBitmap = prepared?.bitmap,
                     attachmentBytes = prepared?.inlineBytes,
                     attachmentMimeType = prepared?.mimeType,
-                    attachmentTextContent = prepared?.textSnippet,
+                    attachmentTextContent = promptTextSnippet,
                     attachmentName = prepared?.fileName,
                     autoDetectLanguage = settings.autoDetectLanguage,
                     preferredLanguage = settings.preferredLanguage
@@ -781,7 +886,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     var translatedText: String? = null
                     var targetLanguageLabel: String? = null
                     if (settings.alwaysShowTranslation) {
-                        val targetLang = resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
+                        val targetLang = orchestrator.resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
                         val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
                         val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
                         if (!sameLanguage) {
@@ -830,13 +935,36 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             _chatUiState.value = ChatUiState.Loading
 
-            val intent = aiRepository.detectIntent(lastUserMessage.content, historyContext)
+            val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
+            if (!isOnline) {
+                val offlineReply = orchestrator.answerOffline(
+                    query = lastUserMessage.content,
+                    userId = _userId.value,
+                    memoryEnabled = effectiveMemoryEnabled
+                )
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = offlineReply.answerText,
+                    userId = _userId.value,
+                    detectedLanguage = "Offline Local Mode"
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
+            val intent = orchestrator.detectIntent(lastUserMessage.content, historyContext)
             val weatherContext = if (intent == IntentType.WEATHER) {
-                val city = extractCityForWeather(lastUserMessage.content)
+                val city = orchestrator.extractCityForWeather(lastUserMessage.content)
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
 
-            val activeMemoryStrings = if (effectiveMemoryEnabled) memories.value.map { it.content } else emptyList()
+            val activeMemoryStrings = orchestrator.selectRelevantMemories(
+                query = lastUserMessage.content,
+                memories = memories.value,
+                memoryEnabled = effectiveMemoryEnabled,
+                limit = 12
+            )
             val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
 
             try {
@@ -862,7 +990,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     var translatedText: String? = null
                     var targetLanguageLabel: String? = null
                     if (settings.alwaysShowTranslation) {
-                        val targetLang = resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
+                        val targetLang = orchestrator.resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
                         val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
                         val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
                         if (!sameLanguage) {

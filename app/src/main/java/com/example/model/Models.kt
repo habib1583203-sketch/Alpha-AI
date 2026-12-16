@@ -61,6 +61,9 @@ data class PendingAttachment(
     val fileName: String,
     val mimeType: String,
     val sizeBytes: Long,
-    val isImage: Boolean
+    val isImage: Boolean,
+    val isVideo: Boolean = false,
+    val durationMs: Long? = null
 )
+
 

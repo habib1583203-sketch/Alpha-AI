@@ -294,7 +294,7 @@ class FirestoreMemorySyncService(
 
     companion object {
         private val ALLOWED_CATEGORIES = setOf(
-            "preferred_name", "preference", "project", "learning", "fact", "personal"
+            "preferred_name", "preference", "project", "learning", "fact", "summary", "personal"
         )
 
         fun sanitizeFirestoreDocId(rawId: String): String {

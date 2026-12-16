@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.data.network.SearchResult
+import com.example.data.network.WebPageContent
 import com.example.model.LanguageDetectionProfile
 import com.example.model.SupportedLanguages
 import com.example.model.WeatherInfo
@@ -441,6 +442,7 @@ class AiRepository(context: Context? = null) {
         activeMemories: List<String> = emptyList(),
         weatherContext: WeatherInfo? = null,
         searchResults: List<SearchResult> = emptyList(),
+        fetchedWebPages: List<WebPageContent> = emptyList(),
         searchStatusNote: String? = null,
         autoDetectLanguage: Boolean = true,
         preferredLanguage: String = SupportedLanguages.AUTO_OPTION
@@ -585,16 +587,32 @@ class AiRepository(context: Context? = null) {
             sb.append("- Wind Speed: ").append(String.format(Locale.US, "%.1f", weatherContext.windSpeed)).append(" km/h\n\n")
         }
 
-        if (searchResults.isNotEmpty()) {
-            sb.append("VERIFIED LIVE WEB SEARCH RESULTS (use strictly as factual grounding; include exact clickable markdown links [Source](URL) and publication dates when present):\n")
-            searchResults.forEachIndexed { idx, res ->
-                sb.append("${idx + 1}. ${res.title} (${res.source})")
-                if (!res.publishedDate.isNullOrBlank()) {
-                    sb.append(" • Published: ${res.publishedDate}")
+        if (searchResults.isNotEmpty() || fetchedWebPages.isNotEmpty()) {
+            if (searchResults.isNotEmpty()) {
+                sb.append("VERIFIED LIVE WEB SEARCH RESULTS (use strictly as factual grounding; include exact clickable markdown links [Source](URL) and publication dates when present):\n")
+                searchResults.forEachIndexed { idx, res ->
+                    sb.append("${idx + 1}. ${res.title} (${res.source})")
+                    if (!res.publishedDate.isNullOrBlank()) {
+                        sb.append(" • Published: ${res.publishedDate}")
+                    }
+                    sb.append("\n   URL: ${res.link}\n   Snippet: ${res.snippet}\n")
                 }
-                sb.append("\n   URL: ${res.link}\n   Snippet: ${res.snippet}\n")
             }
-            sb.append("- Clearly separate verified facts from those search results vs your own explanation or uncertainty. Never fabricate URLs or dates.\n\n")
+            if (fetchedWebPages.isNotEmpty()) {
+                sb.append("\nVERIFIED RETRIEVED WEB PAGE CONTENT (extracted live via HTTPS; cite source URL and dates accurately):\n")
+                fetchedWebPages.forEachIndexed { idx, page ->
+                    sb.append("Page ${idx + 1}: ${page.title}\n")
+                    sb.append("URL: ${page.finalUrl}\n")
+                    if (!page.publishedDate.isNullOrBlank()) {
+                        sb.append("Published: ${page.publishedDate}\n")
+                    }
+                    if (page.truncated) {
+                        sb.append("Note: Page content was truncated cleanly at safe buffer size.\n")
+                    }
+                    sb.append("Excerpt:\n").append(page.excerpt).append("\n\n")
+                }
+            }
+            sb.append("- Clearly separate verified facts from retrieved pages/search results vs your own explanation or uncertainty. Never fabricate URLs or dates.\n\n")
         } else if (!searchStatusNote.isNullOrBlank()) {
             sb.append("LIVE WEB SEARCH STATUS:\n")
             sb.append("- ").append(searchStatusNote).append("\n")
@@ -638,6 +656,7 @@ class AiRepository(context: Context? = null) {
         activeMemories: List<String> = emptyList(),
         weatherContext: WeatherInfo? = null,
         searchResults: List<SearchResult> = emptyList(),
+        fetchedWebPages: List<WebPageContent> = emptyList(),
         searchStatusNote: String? = null,
         attachmentBitmap: Bitmap? = null,
         attachmentBytes: ByteArray? = null,
@@ -656,6 +675,7 @@ class AiRepository(context: Context? = null) {
             activeMemories = activeMemories,
             weatherContext = weatherContext,
             searchResults = searchResults,
+            fetchedWebPages = fetchedWebPages,
             searchStatusNote = searchStatusNote,
             autoDetectLanguage = autoDetectLanguage,
             preferredLanguage = preferredLanguage
@@ -671,14 +691,12 @@ class AiRepository(context: Context? = null) {
             append(prompt)
         }
 
-        val inputContent = content("user") {
-            if (attachmentBitmap != null) {
-                image(attachmentBitmap)
-            } else if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) {
-                inlineData(attachmentBytes, attachmentMimeType)
-            }
-            text(userInputText)
-        }
+        val inputContent = buildUserInputContent(
+            userInputText = userInputText,
+            attachmentBitmap = attachmentBitmap,
+            attachmentBytes = attachmentBytes,
+            attachmentMimeType = attachmentMimeType
+        )
 
         val chatHistory = buildNormalizedChatHistory(recentHistory)
         val dynamicPrimary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, systemPrompt)
@@ -742,5 +760,19 @@ class AiRepository(context: Context? = null) {
             Log.e(TAG, "Translation failed", e)
             Result.failure(e)
         }
+    }
+
+    internal fun buildUserInputContent(
+        userInputText: String,
+        attachmentBitmap: Bitmap? = null,
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null
+    ): Content = content("user") {
+        if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) {
+            inlineData(attachmentBytes, attachmentMimeType)
+        } else if (attachmentBitmap != null) {
+            image(attachmentBitmap)
+        }
+        text(userInputText)
     }
 }

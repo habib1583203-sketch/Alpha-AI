@@ -160,3 +160,13 @@ data class StudentFileEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "pending_sync_ops")
+data class PendingSyncOpEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String,
+    val targetId: String,
+    val opType: String, // "DELETE_MEMORY" or "DELETE_ALL_MEMORIES"
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+

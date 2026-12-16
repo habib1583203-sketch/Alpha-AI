@@ -3,6 +3,7 @@ package com.example.ui.screens.voice
 import android.Manifest
 import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
@@ -45,6 +46,7 @@ fun LiveVoiceScreen(
     val context = LocalContext.current
     val voiceHelper = remember { VoiceHelper(context) }
     val ttsHelper = remember { TtsHelper(context) }
+    val voiceCapabilities = remember { VoiceHelper.getVoiceCapabilities(context) }
 
     val messages by chatViewModel.messages.collectAsStateWithLifecycle()
     val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
@@ -56,6 +58,14 @@ fun LiveVoiceScreen(
     var isListening by remember { mutableStateOf(false) }
     var awaitingReplyToSpeak by remember { mutableStateOf(false) }
     var lastMessageCountBeforeSend by remember { mutableIntStateOf(messages.size) }
+
+    BackHandler {
+        isListening = false
+        awaitingReplyToSpeak = false
+        voiceHelper.stopListening()
+        ttsHelper.stop()
+        onEndCall()
+    }
 
     LaunchedEffect(ttsStatusMessage) {
         val msg = ttsStatusMessage
@@ -228,8 +238,20 @@ fun LiveVoiceScreen(
                 color = AlphaSoftWhite,
                 textAlign = TextAlign.Center
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = if (voiceCapabilities.speechRecognizerAvailable) {
+                    "Turn-based STT -> AI -> TTS • Urdu/Pashto relies on OS speech packs"
+                } else {
+                    "OS Speech Recognition unavailable on this device"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = AlphaGray,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center
+            )
 
-            Spacer(modifier = Modifier.height(56.dp))
+            Spacer(modifier = Modifier.height(48.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

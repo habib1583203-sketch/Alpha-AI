@@ -70,6 +70,8 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var captureHandled = false
+    @Volatile
+    private var isCleanedUp = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -262,6 +264,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun cleanupAndStop() {
+        if (isCleanedUp) return
+        isCleanedUp = true
         try {
             virtualDisplay?.release()
         } catch (_: Exception) {
@@ -285,7 +289,9 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        cleanupAndStop()
+        if (!isCleanedUp) {
+            cleanupAndStop()
+        }
         super.onDestroy()
     }
 
