@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AlphaDatabase
 import com.example.data.local.StudentProfileEntity
 import com.example.data.repository.StudentAiService
 import com.example.model.GlobalEducationCatalog
@@ -13,7 +14,9 @@ import com.example.ui.screens.student.StudentDashboardScreen
 import com.example.ui.screens.student.StudentProfileScreen
 import com.example.ui.theme.AlphaAITheme
 import com.example.viewmodel.StudentViewModel
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,6 +29,16 @@ class GlobalStudentSystemTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Before
+    fun setUp() {
+        AlphaDatabase.resetInstanceForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        AlphaDatabase.resetInstanceForTesting()
+    }
 
     @Test
     fun allRequestedCountriesAndInternationalCurriculaAreSupportedAndExtensible() {

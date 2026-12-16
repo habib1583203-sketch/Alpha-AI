@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -32,7 +33,7 @@ abstract class AlphaDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AlphaDatabase? = null
 
-        private val MIGRATION_2_3 = object : Migration(2, 3) {
+        internal val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN attachmentName TEXT")
                 db.execSQL("ALTER TABLE messages ADD COLUMN attachmentMimeType TEXT")
@@ -56,7 +57,7 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
-        private val MIGRATION_3_4 = object : Migration(3, 4) {
+        internal val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN detectedLanguage TEXT")
                 db.execSQL("ALTER TABLE messages ADD COLUMN translatedContent TEXT")
@@ -64,7 +65,7 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
-        private val MIGRATION_4_5 = object : Migration(4, 5) {
+        internal val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
                     """
@@ -185,7 +186,7 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
-        private val MIGRATION_5_6 = object : Migration(5, 6) {
+        internal val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE student_profiles ADD COLUMN country TEXT NOT NULL DEFAULT 'Pakistan'")
                 db.execSQL("ALTER TABLE student_profiles ADD COLUMN regionOrState TEXT NOT NULL DEFAULT 'Khyber Pakhtunkhwa'")
@@ -205,10 +206,18 @@ abstract class AlphaDatabase : RoomDatabase() {
                     "alpha_ai_database"
                 )
                     .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
-                    .fallbackToDestructiveMigration()
+                    .fallbackToDestructiveMigration(true)
                     .build()
                 INSTANCE = instance
                 instance
+            }
+        }
+
+        @VisibleForTesting
+        internal fun resetInstanceForTesting() {
+            synchronized(this) {
+                INSTANCE?.close()
+                INSTANCE = null
             }
         }
     }

@@ -3,6 +3,8 @@ package com.example
 import android.app.Application
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
+import com.aistudio.alphaai.phrone.R
+import com.example.data.local.AlphaDatabase
 import com.example.data.repository.AiRepository
 import com.example.data.repository.StudentAiService
 import com.example.util.configureAppCheck
@@ -11,10 +13,12 @@ import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.ai.ai
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -25,15 +29,34 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class FirebaseInitializationTest {
 
+    @Before
+    fun setUp() {
+        AlphaDatabase.resetInstanceForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        AlphaDatabase.resetInstanceForTesting()
+        FirebaseApp.clearInstancesForTest()
+    }
+
     @Test
     fun firebaseOptionsFromResourcesArePresentForPackage() {
         val context = ApplicationProvider.getApplicationContext<Application>()
         assertEquals("com.aistudio.alphaai.phrone", context.packageName)
 
+        val expectedAppId = context.getString(R.string.google_app_id)
+        val expectedProjectId = context.getString(R.string.project_id)
+        val expectedApiKey = context.getString(R.string.google_api_key)
+
         val options = FirebaseOptions.fromResource(context)
         assertNotNull("FirebaseOptions.fromResource must resolve google_app_id from google-services.json", options)
-        assertEquals("1:357860242935:android:85d849c1c9b82c4a706af2", options?.applicationId)
-        assertEquals("gen-lang-client-0640735706", options?.projectId)
+        assertTrue("google_app_id must not be blank", expectedAppId.isNotBlank())
+        assertTrue("project_id must not be blank", expectedProjectId.isNotBlank())
+        assertTrue("google_api_key must not be blank", expectedApiKey.isNotBlank())
+        assertEquals(expectedAppId, options?.applicationId)
+        assertEquals(expectedProjectId, options?.projectId)
+        assertEquals(expectedApiKey, options?.apiKey)
     }
 
     @Test

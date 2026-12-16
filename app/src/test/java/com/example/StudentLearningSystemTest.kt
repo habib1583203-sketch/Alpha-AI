@@ -46,6 +46,7 @@ class StudentLearningSystemTest {
 
     @Before
     fun setUp() {
+        AlphaDatabase.resetInstanceForTesting()
         val context = ApplicationProvider.getApplicationContext<Context>()
         db = Room.inMemoryDatabaseBuilder(context, AlphaDatabase::class.java)
             .allowMainThreadQueries()
@@ -57,6 +58,7 @@ class StudentLearningSystemTest {
     @After
     fun tearDown() {
         db.close()
+        AlphaDatabase.resetInstanceForTesting()
     }
 
     @Test
@@ -183,8 +185,12 @@ class StudentLearningSystemTest {
         repo.saveStudyPlanItem(overdue)
         val shifted = repo.rescheduleMissedSessions(listOf(overdue))
         assertEquals(1, shifted)
+        val todayIso = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
         val updatedPlan = repo.getStudyPlanItems("stu_a").first().first()
-        assertTrue(updatedPlan.scheduledDateIso >= "2026-01-01")
+        assertTrue(
+            "Expected rescheduled date (${updatedPlan.scheduledDateIso}) >= today ($todayIso)",
+            updatedPlan.scheduledDateIso >= todayIso
+        )
 
         // 3. Privacy Isolation & Delete All Student Data
         repo.saveStudyNote(StudyNoteEntity(id = "n_a", userId = "stu_a", subject = "Urdu", title = "A", noteType = "SUMMARY", content = "Note A"))
