@@ -92,52 +92,75 @@ class SystemRepairVerificationTest {
     }
 
     @Test
-    fun realTimeSearchReportsUnconfiguredHonestlyAndParsesRealProviders() = runBlocking {
-        val unconfigured = RealTimeSearchService.searchWebDetailed(
+    fun zeroConfigSearchParsesFreePublicSourcesAndHandlesDisabledGracefully() = runBlocking {
+        assertTrue(RealTimeSearchService.currentConfigFromBuild().enablePublicSources)
+
+        val disabledOutcome = RealTimeSearchService.searchWebDetailed(
             query = "Android 16 release",
-            config = SearchBackendConfig()
+            config = SearchBackendConfig(enablePublicSources = false)
         )
-        assertTrue(unconfigured is WebSearchOutcome.Unconfigured)
+        assertTrue(disabledOutcome is WebSearchOutcome.Unconfigured)
 
-        val googleJson = """
+        val rssXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <item>
+                  <title>Android 16 Developer Update - Android Blog</title>
+                  <link>https://android-developers.googleblog.com/2026/01/release.html</link>
+                  <pubDate>Thu, 15 Jan 2026 10:00:00 GMT</pubDate>
+                  <description>&lt;p&gt;Official Android platform release notes.&lt;/p&gt;</description>
+                  <source url="https://android-developers.googleblog.com">Android Developers Blog</source>
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+        val rssResults = RealTimeSearchService.parseGoogleNewsRss(rssXml, 5)
+        assertEquals(1, rssResults.size)
+        assertEquals("Android 16 Developer Update - Android Blog", rssResults[0].title)
+        assertEquals("https://android-developers.googleblog.com/2026/01/release.html", rssResults[0].link)
+        assertEquals("Android Developers Blog", rssResults[0].source)
+        assertEquals("Thu, 15 Jan 2026 10:00:00 GMT", rssResults[0].publishedDate)
+
+        val wikiJson = """
             {
-              "items": [
-                {
-                  "title": "Android Developers Blog",
-                  "link": "https://android-developers.googleblog.com/2026/01/release.html",
-                  "snippet": "Official Android platform release notes.",
-                  "displayLink": "android-developers.googleblog.com",
-                  "pagemap": {
-                    "metatags": [{ "article:published_time": "2026-01-15T10:00:00Z" }]
+              "query": {
+                "search": [
+                  {
+                    "title": "Kotlin (programming language)",
+                    "pageid": 36685971,
+                    "snippet": "<span class=\"searchmatch\">Kotlin</span> is a cross-platform language.",
+                    "timestamp": "2026-02-01T12:00:00Z"
                   }
-                }
-              ]
+                ]
+              }
             }
         """.trimIndent()
-        val googleResults = RealTimeSearchService.parseGoogleCseResponse(googleJson, 5)
-        assertEquals(1, googleResults.size)
-        assertEquals("Android Developers Blog", googleResults[0].title)
-        assertEquals("https://android-developers.googleblog.com/2026/01/release.html", googleResults[0].link)
-        assertEquals("2026-01-15T10:00:00Z", googleResults[0].publishedDate)
+        val wikiResults = RealTimeSearchService.parseWikipediaSearchResponse(wikiJson, 5)
+        assertEquals(1, wikiResults.size)
+        assertEquals("https://en.wikipedia.org/?curid=36685971", wikiResults[0].link)
+        assertEquals("Wikipedia", wikiResults[0].source)
+        assertEquals("Kotlin is a cross-platform language.", wikiResults[0].snippet)
 
-        val tavilyJson = """
+        val hnJson = """
             {
-              "results": [
+              "hits": [
                 {
-                  "title": "Kotlin Multiplatform Updates",
+                  "objectID": "998877",
+                  "title": "Kotlin 2.2 Released",
                   "url": "https://kotlinlang.org/docs/whatsnew.html",
-                  "content": "Summary of recent Kotlin changes.",
-                  "published_date": "2026-02-01"
+                  "author": "jetbrains",
+                  "created_at": "2026-02-01T09:00:00.000Z"
                 }
               ]
             }
         """.trimIndent()
-        val tavilyResults = RealTimeSearchService.parseTavilyResponse(tavilyJson, 5)
-        assertEquals(1, tavilyResults.size)
-        assertEquals("kotlinlang.org", tavilyResults[0].source)
-        assertEquals("2026-02-01", tavilyResults[0].publishedDate)
+        val hnResults = RealTimeSearchService.parseHackerNewsResponse(hnJson, 5)
+        assertEquals(1, hnResults.size)
+        assertEquals("kotlinlang.org", hnResults[0].source)
+        assertEquals("2026-02-01T09:00:00.000Z", hnResults[0].publishedDate)
 
-        // Ensure AiRepository embeds verified sources & warns when unconfigured
+        // Ensure AiRepository embeds verified sources & handles unavailable lookup honestly
         val groundedPrompt = aiRepo.buildSystemInstruction(
             intent = IntentType.RESEARCH,
             userPrompt = "search web kotlin release",
@@ -155,22 +178,27 @@ class SystemRepairVerificationTest {
         assertTrue(groundedPrompt.contains("https://kotlinlang.org/releases"))
         assertTrue(groundedPrompt.contains("Published: 2026-02-01"))
 
-        val unconfiguredPrompt = aiRepo.buildSystemInstruction(
+        val offlinePrompt = aiRepo.buildSystemInstruction(
             intent = IntentType.RESEARCH,
             userPrompt = "latest news",
-            searchStatusNote = "Live web search is not configured yet."
+            searchStatusNote = "Live web lookup couldn't reach public sources right now."
         )
-        assertTrue(unconfiguredPrompt.contains("Do NOT pretend you searched the live web"))
+        assertTrue(offlinePrompt.contains("Do NOT pretend you searched the live web"))
     }
 
     @Test
-    fun codeSandboxEnforcesHttpsRejectsUnconfiguredAndParsesIsolatedOutput() = runBlocking {
+    fun codeSandboxDisabledByDefaultWithoutEnvPromptsAndEnforcesHttpsWhenAttached() = runBlocking {
+        assertFalse(SecureCodeSandboxService.isAvailable())
+
         val unconfigured = SecureCodeSandboxService.executeCodeDetailed(
             language = "python",
             code = "print(2 + 2)",
             config = SandboxConfig()
         )
         assertTrue(unconfigured is CodeSandboxOutcome.Unconfigured)
+        val reason = (unconfigured as CodeSandboxOutcome.Unconfigured).reason
+        assertFalse(reason.contains(".env"))
+        assertFalse(reason.contains("AI Studio Secrets"))
 
         val insecureRemote = SecureCodeSandboxService.executeCodeDetailed(
             language = "python",
@@ -272,7 +300,7 @@ class SystemRepairVerificationTest {
             title = "Run PYTHON Snippet in Sandbox",
             description = "Executes snippet in isolated container.",
             targetSummary = "print('hello')",
-            permissionOrRiskNote = "Requires HTTPS CODE_SANDBOX_URL",
+            permissionOrRiskNote = "Uses HTTPS isolated sandbox",
             status = AutonomousTaskStatus.AWAITING_CONFIRMATION
         )
 
@@ -341,5 +369,20 @@ class SystemRepairVerificationTest {
         composeRule.onNodeWithText("Cloud Memory Synchronization").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("sync_memories_button").performScrollTo().assertIsDisplayed().performClick()
         assertTrue(syncClicked)
+    }
+
+    @Test
+    fun codeBlockOmitsDeadEndRunButtonWhenSandboxDisabled() {
+        composeRule.setContent {
+            AlphaAITheme {
+                com.example.ui.screens.chat.RenderFormattedContent(
+                    content = "```kotlin\nprintln(\"Alpha\")\n```",
+                    isUser = false,
+                    onRunCode = null
+                )
+            }
+        }
+        composeRule.onNodeWithText("KOTLIN").assertIsDisplayed()
+        composeRule.onNodeWithTag("run_code_button").assertDoesNotExist()
     }
 }

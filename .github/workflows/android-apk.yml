@@ -197,6 +197,7 @@ jobs:
             echo "- **Application ID:** \`com.aistudio.alphaai.phrone\`"
             echo "- **Version:** \`1.0.0\` (\`versionCode 1\`)"
             echo "- **Min / Target SDK:** API 24 (Android 7.0) / API 36 (Compatible with TECNO LE6 Android 11 / API 30)"
+            echo "- **Zero-Configuration Build:** Enabled (Firebase AI Logic, Auth, Firestore, Open-Meteo Weather, and Free Public Web Search require no manual repository secrets)"
             echo "- **Debug Artifact Name:** \`Alpha-AI-APK\` (\`app/build/outputs/apk/debug/app-debug.apk\`)"
             if [ -n "${DEBUG_APK_SIZE_BYTES:-}" ]; then
               echo "- **Debug APK Size:** ${DEBUG_APK_SIZE_BYTES} bytes"
@@ -207,6 +208,6 @@ jobs:
                 echo "- **Release APK Size:** ${RELEASE_APK_SIZE_BYTES} bytes"
               fi
             else
-              echo "- **Release Signing:** Not configured (add \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` repository secrets to enable signed release builds)"
+              echo "- **Release Signing:** Optional (Debug APK \`Alpha-AI-APK\` installs directly on Android devices without extra secrets)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

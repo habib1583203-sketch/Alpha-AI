@@ -226,7 +226,7 @@ fun TaskCenterBottomSheet(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Consequential actions (live web search, sandbox code runs, cloud sync, or full data wipes) appear here with status, approval, and cancellation controls.",
+                            text = "Consequential actions (live web search, cloud memory sync, or full data wipes) appear here with status, approval, and cancellation controls.",
                             color = AlphaGray,
                             fontSize = 12.sp
                         )

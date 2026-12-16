@@ -509,13 +509,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun runCodeInSandbox(language: String, code: String) {
         viewModelScope.launch {
             val trimmed = code.trim()
+            if (!SecureCodeSandboxService.isAvailable()) {
+                val convId = _currentConversationId.value ?: startNewConversation("Code Snippet ($language)")
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "Remote code execution is disabled in this standalone app build because no external execution host is attached. You can copy the snippet to run it in your local IDE or compiler.",
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                return@launch
+            }
+
             val preview = trimmed.lines().take(2).joinToString(" ").take(90)
             val approved = taskManager.requestUserConfirmation(
                 type = AutonomousTaskType.CODE_EXECUTION,
                 title = "Run ${language.uppercase()} Snippet in Sandbox",
-                description = "Sends this code snippet to your configured isolated container sandbox for execution.",
+                description = "Sends this code snippet to the isolated remote sandbox for execution.",
                 targetSummary = preview,
-                permissionOrRiskNote = "Requires HTTPS CODE_SANDBOX_URL configured in Secrets / .env."
+                permissionOrRiskNote = "Uses HTTPS isolated execution without device access."
             ) ?: return@launch
 
             val convId = _currentConversationId.value ?: startNewConversation("Sandbox Run ($language)")
@@ -701,9 +713,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val approvedTask = taskManager.requestUserConfirmation(
                     type = AutonomousTaskType.WEB_SEARCH,
                     title = "Run Live Web Search",
-                    description = "Query your configured web search provider to retrieve current pages, links, and dates.",
+                    description = "Searches free public sources (Google News RSS, Wikipedia & Hacker News) for current articles, links, and dates.",
                     targetSummary = effectivePrompt.take(120),
-                    permissionOrRiskNote = "Sends the search query over HTTPS to your configured search provider."
+                    permissionOrRiskNote = "Sends your search query over HTTPS to public sources. No API key required."
                 )
                 if (approvedTask != null) {
                     val outcomeDeferred = kotlinx.coroutines.CompletableDeferred<WebSearchOutcome>()

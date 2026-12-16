@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: alpha-ai-code-sandbox
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: SANDBOX_AUTH_TOKEN
+        generateValue: true

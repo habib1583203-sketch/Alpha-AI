@@ -1,7 +1,6 @@
 package com.example.data.network
 
 import android.util.Log
-import com.aistudio.alphaai.phrone.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -61,23 +60,10 @@ object SecureCodeSandboxService {
         "sql" to "sql"
     )
 
-    private fun sanitizeSecret(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isBlank() ||
-            trimmed.equals("UNCONFIGURED", ignoreCase = true) ||
-            trimmed.equals("NONE", ignoreCase = true) ||
-            trimmed.startsWith("MY_", ignoreCase = true)
-        ) {
-            return ""
-        }
-        return trimmed
-    }
+    fun currentConfigFromBuild(): SandboxConfig = SandboxConfig()
 
-    fun currentConfigFromBuild(): SandboxConfig {
-        return SandboxConfig(
-            endpointUrl = sanitizeSecret(BuildConfig.CODE_SANDBOX_URL),
-            bearerToken = sanitizeSecret(BuildConfig.CODE_SANDBOX_TOKEN)
-        )
+    fun isAvailable(config: SandboxConfig = currentConfigFromBuild()): Boolean {
+        return config.endpointUrl.trim().isNotBlank()
     }
 
     suspend fun executeCode(language: String, code: String): Result<CodeExecutionResult> {
@@ -119,14 +105,14 @@ object SecureCodeSandboxService {
         val endpoint = config.endpointUrl.trim()
         if (endpoint.isBlank()) {
             return@withContext CodeSandboxOutcome.Unconfigured(
-                "Isolated code sandbox backend is not configured. Deploy the self-hosted container sandbox (see docs/WEB_SEARCH_AND_SANDBOX_SETUP.md) and set CODE_SANDBOX_URL & CODE_SANDBOX_TOKEN in AI Studio Secrets / .env."
+                "Remote code execution is not enabled in this standalone app build. Copy the snippet to run it in your local IDE or compiler."
             )
         }
 
         val parsedUrl = try {
             URL(endpoint)
         } catch (_: Exception) {
-            return@withContext CodeSandboxOutcome.Rejected("Invalid CODE_SANDBOX_URL format.")
+            return@withContext CodeSandboxOutcome.Rejected("Invalid sandbox URL format.")
         }
 
         val isLocalDebugHost = parsedUrl.host in setOf("localhost", "127.0.0.1", "10.0.2.2")

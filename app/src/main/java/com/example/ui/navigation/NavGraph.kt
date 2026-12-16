@@ -25,6 +25,7 @@ import com.example.ui.screens.settings.SettingsScreen
 import com.example.ui.screens.student.*
 import com.example.ui.screens.trash.TrashScreen
 import com.example.ui.screens.voice.LiveVoiceScreen
+import com.example.data.network.SecureCodeSandboxService
 import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.SettingsViewModel
@@ -141,7 +142,9 @@ fun AlphaNavHost(
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
                     onSendMessage = { text -> chatViewModel.sendMessage(text, settings.memoryEnabled, settings) },
                     onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled, settings) },
-                    onRunCode = { lang, code -> chatViewModel.runCodeInSandbox(lang, code) },
+                    onRunCode = if (SecureCodeSandboxService.isAvailable()) {
+                        { lang, code -> chatViewModel.runCodeInSandbox(lang, code) }
+                    } else null,
                     onApproveTask = { id -> chatViewModel.approvePendingTask(id) },
                     onRejectTask = { id -> chatViewModel.rejectPendingTask(id) },
                     onCancelTask = { id -> chatViewModel.cancelTask(id) },
