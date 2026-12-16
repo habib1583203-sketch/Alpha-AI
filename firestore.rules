@@ -1,31 +1,172 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isAuthenticated() {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
       return request.auth != null;
     }
-    
+
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.userId.size() <= 128 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 100 &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('preferredName' in data) || (data.preferredName is string && data.preferredName.size() <= 100)) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemoryRecord(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.userId.size() <= 128 &&
+        data.key is string &&
+        data.key.size() >= 1 &&
+        data.key.size() <= 128 &&
+        data.category is string &&
+        data.category in ['preferred_name', 'preference', 'project', 'learning', 'fact', 'personal'] &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 4000 &&
+        data.isDeleted is bool &&
+        (!('deletedAt' in data) || isValidTimestamp(data.deletedAt)) &&
+        data.clientUpdatedAtMs is int &&
+        data.clientUpdatedAtMs >= 0 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidConversation(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.userId.size() <= 128 &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.isDeleted is bool &&
+        (!('deletedAt' in data) || isValidTimestamp(data.deletedAt)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMessage(data, userId, conversationId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.userId.size() <= 128 &&
+        data.conversationId is string &&
+        data.conversationId == conversationId &&
+        data.conversationId.size() <= 128 &&
+        data.role is string &&
+        data.role in ['user', 'assistant', 'system'] &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 32000 &&
+        data.hasCreatorPhoto is bool &&
+        isValidTimestamp(data.createdAt);
     }
 
     match /users/{userId} {
-      allow read, write: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
 
-      match /conversations/{conversationId} {
-        allow read, write: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'email', 'displayName', 'preferredName', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming(), userId);
 
-        match /messages/{messageId} {
-          allow read, write: if isOwner(userId);
-        }
-      }
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'preferredName', 'photoUrl', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
 
       match /memory/{memoryId} {
-        allow read, write: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(memoryId) &&
+          incoming().keys().hasAll(['userId', 'key', 'category', 'content', 'isDeleted', 'clientUpdatedAtMs', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'key', 'category', 'content', 'isDeleted', 'deletedAt', 'clientUpdatedAtMs', 'createdAt', 'updatedAt']) &&
+          isValidMemoryRecord(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(memoryId) &&
+          isValidMemoryRecord(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['key', 'category', 'content', 'isDeleted', 'deletedAt', 'clientUpdatedAtMs', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(memoryId);
       }
 
-      match /trash/{trashId} {
-        allow read, write: if isOwner(userId);
+      match /conversations/{conversationId} {
+        allow get: if isOwner(userId) && isValidId(conversationId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(conversationId) &&
+          incoming().keys().hasAll(['userId', 'title', 'isDeleted', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'isDeleted', 'deletedAt', 'createdAt', 'updatedAt']) &&
+          isValidConversation(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+          isValidId(conversationId) &&
+          isValidConversation(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'isDeleted', 'deletedAt', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(conversationId);
+
+        match /messages/{messageId} {
+          allow get: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+          allow list: if isOwner(userId) && isValidId(conversationId);
+
+          allow create: if isOwner(userId) &&
+            isValidId(conversationId) &&
+            isValidId(messageId) &&
+            exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)) &&
+            incoming().keys().hasAll(['userId', 'conversationId', 'role', 'content', 'hasCreatorPhoto', 'createdAt']) &&
+            incoming().keys().hasOnly(['userId', 'conversationId', 'role', 'content', 'hasCreatorPhoto', 'createdAt']) &&
+            isValidMessage(incoming(), userId, conversationId);
+
+          allow update: if false;
+
+          allow delete: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+        }
       }
     }
   }

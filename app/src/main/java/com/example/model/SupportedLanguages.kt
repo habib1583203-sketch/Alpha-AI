@@ -198,17 +198,34 @@ object SupportedLanguages {
             return LanguageDetectionProfile("pl", "Polish", "pl-PL")
         }
 
-        // Roman Pashto
-        val pashtoRomanMarkers = setOf(
-            "tsanga", "sanga", "kha", "der", "khair", "zama", "sta", "staso", "jor", "karay",
-            "pukhto", "pakhto", "wrora", "yarana", "manana", "pa", "ye", "yam"
+        // Roman Pashto & Mixed Pashto-English (evaluated before Roman Urdu so Pashto particles like "da", "pa", "ke", "ma rata" aren't misclassified)
+        val pashtoUniqueMarkers = setOf(
+            "tsanga", "sanga", "zama", "staso", "pukhto", "pakhto", "pashto", "wrora", "yarana",
+            "manana", "rata", "mata", "warta", "raka", "warka", "asana", "karray", "karay",
+            "poh", "pohigam", "shaway", "shwa", "munga", "mung", "taso", "tsok", "walay", "wale",
+            "kawa", "kawi", "woko", "wokra", "khair"
         )
-        val pashtoRomanHit = lower.contains("tsanga ye") || lower.contains("sanga ye") ||
+        val pashtoSupportMarkers = setOf(
+            "da", "pa", "ke", "ma", "ta", "ka", "de", "day", "kha", "der", "ye", "yam", "ba", "sta", "jor"
+        )
+        val pashtoPhraseHit = lower.contains("tsanga ye") || lower.contains("sanga ye") ||
             lower.contains("kha yam") || lower.contains("der kha") || lower.contains("pa khair") ||
-            lower.contains("cha jor karay") ||
-            (words.intersect(pashtoRomanMarkers).size >= 2 && ("tsanga" in words || "zama" in words || "pukhto" in words || "manana" in words))
+            lower.contains("cha jor karay") || lower.contains("ma rata") || lower.contains("ta rata") ||
+            lower.contains("pa asana") || lower.contains("pa pashto") || lower.contains("pa pukhto") ||
+            lower.contains("pa pakhto") || Regex("\\bda\\b.+\\bke\\b").containsMatchIn(lower)
+        val uniquePashtoHits = words.count { it in pashtoUniqueMarkers }
+        val totalPashtoHits = uniquePashtoHits + words.count { it in pashtoSupportMarkers }
+        val pashtoRomanHit = pashtoPhraseHit || (uniquePashtoHits >= 1 && totalPashtoHits >= 2)
         if (pashtoRomanHit) {
-            return LanguageDetectionProfile("ps", "Roman Pashto", "ps-AF", isRomanized = true)
+            val englishStrongWords = setOf(
+                "project", "code", "kotlin", "android", "function", "database", "firebase", "error",
+                "debug", "algorithm", "software", "explain", "summary", "schedule", "meeting",
+                "feeling", "today", "actually", "because", "understand", "learning", "weekend",
+                "career", "interview", "presentation", "design", "architecture", "server", "translate"
+            )
+            val isMixed = words.count { it in englishStrongWords } >= 1 && words.size >= 4
+            val label = if (isMixed) "Mixed Roman Pashto & English" else "Roman Pashto"
+            return LanguageDetectionProfile("ps", label, "ps-AF", isRomanized = true, isMixed = isMixed)
         }
 
         // Roman Urdu & Mixed Urdu-English

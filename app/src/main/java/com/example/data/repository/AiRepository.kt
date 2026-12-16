@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.data.network.SearchResult
 import com.example.model.LanguageDetectionProfile
 import com.example.model.SupportedLanguages
 import com.example.model.WeatherInfo
@@ -439,6 +440,8 @@ class AiRepository(context: Context? = null) {
         preferredName: String? = null,
         activeMemories: List<String> = emptyList(),
         weatherContext: WeatherInfo? = null,
+        searchResults: List<SearchResult> = emptyList(),
+        searchStatusNote: String? = null,
         autoDetectLanguage: Boolean = true,
         preferredLanguage: String = SupportedLanguages.AUTO_OPTION
     ): String {
@@ -518,12 +521,13 @@ class AiRepository(context: Context? = null) {
             sb.append("- Automatically reply in the SAME language and script the user used in their latest message (handling language switches seamlessly mid-conversation).\n")
             when {
                 legacyLanguage == ConversationLanguage.URDU_SCRIPT -> sb.append("- User wrote in Urdu script (اردو). Reply naturally in clear, warm Urdu script.\n")
-                legacyLanguage == ConversationLanguage.PASHTO -> sb.append("- User wrote in Pashto (پښتو / Roman Pashto). Reply naturally and warmly in Pashto matching their script.\n")
+                legacyLanguage == ConversationLanguage.PASHTO -> sb.append("- User wrote in Pashto (پښتو / Roman Pashto / mixed Pashto). Reply naturally and warmly in Pashto matching their script and full-message intent (never slip into Urdu/Hindi if the user asked in Pashto or Roman Pashto).\n")
                 legacyLanguage == ConversationLanguage.ROMAN_URDU -> sb.append("- User wrote in Roman Urdu. Reply naturally in everyday Roman Urdu (friendly Pakistani phrasing, never awkward textbook translation).\n")
                 legacyLanguage == ConversationLanguage.MIXED_URDU_ENGLISH -> sb.append("- User mixed Urdu and English. Reply naturally in the same smooth Urdu + English conversational blend.\n")
                 !languageProfile.isSupported -> sb.append("- The script/language may be less common or partially unsupported. Be completely honest if you are unsure of fluency rather than guessing inaccurately.\n")
                 else -> sb.append("- Reply naturally in ${languageProfile.displayName} unless the user explicitly asks to switch languages.\n")
             }
+            sb.append("- IMPORTANT: Treat the local detector above as advisory only — understand the full sentence context, mixed phrasing, or explicit language request (for example mixed Roman Pashto + English) and follow the user's true requested language.\n")
         } else if (!preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true)) {
             if (autoDetectLanguage) {
                 sb.append("- Respect the language of the user's message (${languageProfile.displayName}) when clear; otherwise default to $preferredLanguage.\n")
@@ -581,6 +585,22 @@ class AiRepository(context: Context? = null) {
             sb.append("- Wind Speed: ").append(String.format(Locale.US, "%.1f", weatherContext.windSpeed)).append(" km/h\n\n")
         }
 
+        if (searchResults.isNotEmpty()) {
+            sb.append("VERIFIED LIVE WEB SEARCH RESULTS (use strictly as factual grounding; include exact clickable markdown links [Source](URL) and publication dates when present):\n")
+            searchResults.forEachIndexed { idx, res ->
+                sb.append("${idx + 1}. ${res.title} (${res.source})")
+                if (!res.publishedDate.isNullOrBlank()) {
+                    sb.append(" • Published: ${res.publishedDate}")
+                }
+                sb.append("\n   URL: ${res.link}\n   Snippet: ${res.snippet}\n")
+            }
+            sb.append("- Clearly separate verified facts from those search results vs your own explanation or uncertainty. Never fabricate URLs or dates.\n\n")
+        } else if (!searchStatusNote.isNullOrBlank()) {
+            sb.append("LIVE WEB SEARCH STATUS:\n")
+            sb.append("- ").append(searchStatusNote).append("\n")
+            sb.append("- Do NOT pretend you searched the live web or invent URLs/headlines. Be transparent about what is from general knowledge vs live sources.\n\n")
+        }
+
         sb.append("RESPONSE LENGTH DIRECTIVES:\n")
         sb.append("- If user asks 'in complete detail' or 'in detail', provide an in-depth, comprehensive, structured explanation.\n")
         sb.append("- If user asks 'short answer' or 'concise', provide a direct 1-2 sentence response.\n")
@@ -617,6 +637,8 @@ class AiRepository(context: Context? = null) {
         preferredName: String? = null,
         activeMemories: List<String> = emptyList(),
         weatherContext: WeatherInfo? = null,
+        searchResults: List<SearchResult> = emptyList(),
+        searchStatusNote: String? = null,
         attachmentBitmap: Bitmap? = null,
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null,
@@ -633,6 +655,8 @@ class AiRepository(context: Context? = null) {
             preferredName = preferredName,
             activeMemories = activeMemories,
             weatherContext = weatherContext,
+            searchResults = searchResults,
+            searchStatusNote = searchStatusNote,
             autoDetectLanguage = autoDetectLanguage,
             preferredLanguage = preferredLanguage
         )

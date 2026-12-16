@@ -1,57 +1,177 @@
 {
   "entities": {
     "User": {
-      "path": "/users/{userId}",
+      "title": "User",
+      "description": "Authenticated Alpha AI user profile stored under /users/{userId}.",
+      "type": "object",
       "properties": {
-        "uid": { "type": "string" },
-        "email": { "type": "string" },
-        "displayName": { "type": "string" },
-        "preferredName": { "type": "string" },
-        "updatedAt": { "type": "timestamp" }
-      }
-    },
-    "Conversation": {
-      "path": "/users/{userId}/conversations/{conversationId}",
-      "properties": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "isDeleted": { "type": "boolean" },
-        "deletedAt": { "type": "timestamp" },
-        "createdAt": { "type": "timestamp" },
-        "updatedAt": { "type": "timestamp" }
-      }
-    },
-    "Message": {
-      "path": "/users/{userId}/conversations/{conversationId}/messages/{messageId}",
-      "properties": {
-        "id": { "type": "string" },
-        "conversationId": { "type": "string" },
-        "role": { "type": "string" },
-        "content": { "type": "string" },
-        "hasCreatorPhoto": { "type": "boolean" },
-        "timestamp": { "type": "timestamp" }
-      }
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Authenticated Google account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name."
+        },
+        "preferredName": {
+          "type": "string",
+          "description": "Optional preferred nickname saved in Smart Memory."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional Google profile photo URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
     },
     "MemoryRecord": {
-      "path": "/users/{userId}/memory/{memoryId}",
+      "title": "MemoryRecord",
+      "description": "User-isolated Smart Memory item synchronized between Room and Firestore.",
+      "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "category": { "type": "string" },
-        "content": { "type": "string" },
-        "isDeleted": { "type": "boolean" },
-        "deletedAt": { "type": "timestamp" },
-        "createdAt": { "type": "timestamp" }
-      }
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "key": {
+          "type": "string",
+          "description": "Deterministic lookup key (e.g. preferred_name, ongoing_project)."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["preferred_name", "preference", "project", "learning", "fact", "personal"],
+          "description": "Memory category."
+        },
+        "content": {
+          "type": "string",
+          "description": "Memory text content."
+        },
+        "isDeleted": {
+          "type": "boolean",
+          "description": "Soft-delete flag mirroring local trash."
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when moved to trash."
+        },
+        "clientUpdatedAtMs": {
+          "type": "integer",
+          "description": "Client epoch milliseconds used for offline-first merge reconciliation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "key", "category", "content", "isDeleted", "clientUpdatedAtMs", "createdAt", "updatedAt"]
     },
-    "TrashRecord": {
-      "path": "/users/{userId}/trash/{trashId}",
+    "Conversation": {
+      "title": "Conversation",
+      "description": "User-isolated chat conversation metadata.",
+      "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "type": { "type": "string" },
-        "originalId": { "type": "string" },
-        "payload": { "type": "string" },
-        "deletedAt": { "type": "timestamp" }
-      }
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title."
+        },
+        "isDeleted": {
+          "type": "boolean",
+          "description": "Soft-delete flag."
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional soft-delete server timestamp."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "isDeleted", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Message within a user's conversation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant", "system"],
+          "description": "Message sender role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text."
+        },
+        "hasCreatorPhoto": {
+          "type": "boolean",
+          "description": "Whether creator card is displayed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "conversationId", "role", "content", "hasCreatorPhoto", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Authenticated user's profile document."
+    },
+    "/users/{userId}/memory/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryRecord" },
+      "description": "Authenticated user's synchronized Smart Memory entries."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Authenticated user's conversations."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages inside an authenticated user's conversation."
     }
   }
 }

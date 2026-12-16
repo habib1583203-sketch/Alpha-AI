@@ -33,6 +33,8 @@ fun MemoryScreen(
 ) {
     val memories by chatViewModel.memories.collectAsState()
     val preferredName by chatViewModel.preferredName.collectAsState()
+    val syncState by chatViewModel.memorySyncState.collectAsState()
+    val currentUserId by chatViewModel.userId.collectAsState()
 
     var nameInput by remember(preferredName) { mutableStateOf(preferredName) }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -72,6 +74,55 @@ fun MemoryScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            item {
+                val isSignedIn = currentUserId != "local_user_1"
+                val syncLabel = when (val st = syncState) {
+                    com.example.data.repository.MemorySyncState.LocalOnly ->
+                        if (isSignedIn) "Ready to sync with cloud" else "Local offline storage (Sign in for cloud sync)"
+                    com.example.data.repository.MemorySyncState.Syncing ->
+                        "Syncing authorized memories with Firestore..."
+                    is com.example.data.repository.MemorySyncState.Synced ->
+                        "Cloud Synced (${SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(st.lastSyncedAtMillis))})"
+                    is com.example.data.repository.MemorySyncState.PendingOffline ->
+                        "Offline queued: ${st.reason}"
+                    is com.example.data.repository.MemorySyncState.Error ->
+                        "Sync issue: ${st.message}"
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = AlphaSurfaceVariant
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isSignedIn) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                            contentDescription = "Sync Status",
+                            tint = if (isSignedIn) AlphaGold else AlphaTextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = syncLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaTextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (isSignedIn) {
+                            TextButton(
+                                onClick = { chatViewModel.syncMemoriesNow() },
+                                enabled = syncState !is com.example.data.repository.MemorySyncState.Syncing
+                            ) {
+                                Text("Sync", color = AlphaGold, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
             // Preferred Name Section
             item {
                 Surface(

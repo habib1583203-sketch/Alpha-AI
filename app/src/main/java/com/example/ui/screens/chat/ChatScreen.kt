@@ -1,8 +1,12 @@
 package com.example.ui.screens.chat
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -44,11 +48,17 @@ import coil.compose.AsyncImage
 import com.example.data.local.MessageEntity
 import com.example.model.AppSettings
 import com.example.model.PendingAttachment
+import com.example.ui.components.TaskCenterBottomSheet
+import com.example.ui.components.TaskConfirmationSheet
 import com.example.ui.theme.*
 import com.example.util.AttachmentHelper
 import com.example.util.NetworkMonitor
+import com.example.util.ScreenCaptureCoordinator
+import com.example.util.ScreenCaptureEvent
+import com.example.util.ScreenCaptureService
 import com.example.util.TtsHelper
 import com.example.util.VoiceHelper
+import com.example.viewmodel.AutonomousTask
 import com.example.viewmodel.ChatUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -59,11 +69,20 @@ fun ChatScreen(
     settings: AppSettings,
     chatUiState: ChatUiState = ChatUiState.Idle,
     pendingAttachment: PendingAttachment? = null,
+    pendingTaskConfirmation: AutonomousTask? = null,
+    taskQueue: List<AutonomousTask> = emptyList(),
+    taskHistory: List<AutonomousTask> = emptyList(),
     onAttachUri: (Uri) -> Unit = {},
     onClearAttachment: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onSendMessage: (String) -> Unit,
     onRegenerateResponse: () -> Unit = {},
+    onRunCode: ((String, String) -> Unit)? = null,
+    onApproveTask: (String) -> Unit = {},
+    onRejectTask: (String) -> Unit = {},
+    onCancelTask: (String) -> Unit = {},
+    onClearTaskHistory: () -> Unit = {},
+    onOpenCamera: () -> Unit = {},
     onOpenCreatorInfo: () -> Unit = {},
     onOpenLiveVoice: () -> Unit,
     onNewChat: () -> Unit
@@ -76,6 +95,7 @@ fun ChatScreen(
     val currentSpeakingId by ttsHelper.currentSpeakingId.collectAsState()
     val speakingLanguageLabel by ttsHelper.speakingLanguageLabel.collectAsState()
     val ttsStatusMessage by ttsHelper.ttsStatusMessage.collectAsState()
+    val screenCaptureEvent by ScreenCaptureCoordinator.event.collectAsState()
 
     val networkMonitor = remember { NetworkMonitor(context) }
     val isConnected by networkMonitor.isConnected.collectAsState(initial = true)
@@ -84,6 +104,7 @@ fun ChatScreen(
     var voiceStatusHint by remember { mutableStateOf<String?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
+    var showTaskCenterSheet by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
@@ -93,6 +114,21 @@ fun ChatScreen(
         if (!msg.isNullOrBlank()) {
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             ttsHelper.clearStatusMessage()
+        }
+    }
+
+    LaunchedEffect(screenCaptureEvent) {
+        when (val evt = screenCaptureEvent) {
+            is ScreenCaptureEvent.Captured -> {
+                onAttachUri(evt.uri)
+                ScreenCaptureCoordinator.clear()
+                Toast.makeText(context, "Screen captured & attached", Toast.LENGTH_SHORT).show()
+            }
+            is ScreenCaptureEvent.Error -> {
+                Toast.makeText(context, evt.message, Toast.LENGTH_LONG).show()
+                ScreenCaptureCoordinator.clear()
+            }
+            else -> Unit
         }
     }
 
@@ -129,6 +165,43 @@ fun ChatScreen(
             startVoiceRecognition()
         } else {
             Toast.makeText(context, "Microphone permission is required for voice input", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val screenProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val intent = ScreenCaptureService.createStartIntent(context, result.resultCode, data)
+            ContextCompat.startForegroundService(context, intent)
+        } else {
+            Toast.makeText(context, "Screen share cancelled", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun launchScreenCaptureFlow() {
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (mgr == null) {
+            Toast.makeText(context, "Screen capture service unavailable on this device.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        screenProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    val notificationPermissionForScreenLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        launchScreenCaptureFlow()
+    }
+
+    fun startScreenShareWithConsent() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionForScreenLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchScreenCaptureFlow()
         }
     }
 
@@ -209,6 +282,28 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        if (taskQueue.isNotEmpty()) {
+                            IconButton(
+                                onClick = { showTaskCenterSheet = true },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("active_tasks_button")
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        Badge(containerColor = AlphaGold, contentColor = AlphaDeepBlack) {
+                                            Text("${taskQueue.size}")
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlaylistPlay,
+                                        contentDescription = "Active Autonomous Tasks",
+                                        tint = AlphaGold
+                                    )
+                                }
+                            }
+                        }
                         Box {
                             IconButton(
                                 onClick = { showOverflowMenu = true },
@@ -228,6 +323,21 @@ fun ChatScreen(
                                 onDismissRequest = { showOverflowMenu = false },
                                 containerColor = AlphaCharcoal
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text("Task Queue & History", color = AlphaSoftWhite) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.PlaylistPlay,
+                                            contentDescription = null,
+                                            tint = AlphaGold
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showTaskCenterSheet = true
+                                    },
+                                    modifier = Modifier.testTag("menu_task_center")
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Help", color = AlphaSoftWhite) },
                                     leadingIcon = {
@@ -318,7 +428,6 @@ fun ChatScreen(
                 .padding(innerPadding)
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
         ) {
-            // Main chat / empty state viewport
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -326,7 +435,6 @@ fun ChatScreen(
                 contentAlignment = Alignment.Center
             ) {
                 if (messages.isEmpty() && chatUiState is ChatUiState.Idle) {
-                    // Clean, minimal, spacious Black + Gold homepage
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -362,6 +470,7 @@ fun ChatScreen(
                                 settings = settings,
                                 ttsHelper = ttsHelper,
                                 currentSpeakingId = currentSpeakingId,
+                                onRunCode = onRunCode,
                                 onRegenerate = onRegenerateResponse
                             )
                         }
@@ -414,7 +523,6 @@ fun ChatScreen(
                 }
             }
 
-            // Live Voice / Speaking Status Indicator
             AnimatedVisibility(visible = isListening || currentSpeakingId != null) {
                 Box(
                     modifier = Modifier
@@ -464,7 +572,6 @@ fun ChatScreen(
                 }
             }
 
-            // Responsive Rounded Bottom Message Composer
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -495,7 +602,6 @@ fun ChatScreen(
                             .fillMaxWidth()
                             .padding(horizontal = 6.dp, vertical = 6.dp)
                     ) {
-                        // Pending Attachment Pill
                         if (pendingAttachment != null) {
                             Surface(
                                 modifier = Modifier
@@ -547,6 +653,7 @@ fun ChatScreen(
                                         contentDescription = "Remove attachment",
                                         tint = AlphaGray,
                                         modifier = Modifier
+                                            .minimumInteractiveComponentSize()
                                             .size(18.dp)
                                             .clickable { onClearAttachment() }
                                     )
@@ -558,7 +665,6 @@ fun ChatScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Plus (+) Attachment button
                             IconButton(
                                 onClick = { showAttachmentSheet = true },
                                 modifier = Modifier
@@ -573,7 +679,6 @@ fun ChatScreen(
                                 )
                             }
 
-                            // Clean Text Field inside rounded composer
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -605,7 +710,6 @@ fun ChatScreen(
                                 )
                             }
 
-                            // Microphone button (requests permission on first use)
                             IconButton(
                                 onClick = {
                                     if (isListening) {
@@ -638,7 +742,6 @@ fun ChatScreen(
 
                             Spacer(modifier = Modifier.width(2.dp))
 
-                            // Gold Send button
                             Box(
                                 modifier = Modifier
                                     .padding(end = 4.dp)
@@ -690,7 +793,27 @@ fun ChatScreen(
             onPickFile = {
                 filePickerLauncher.launch(arrayOf("*/*"))
             },
+            onCaptureCamera = onOpenCamera,
+            onShareScreen = { startScreenShareWithConsent() },
             onStartLiveVoice = onOpenLiveVoice
+        )
+    }
+
+    if (showTaskCenterSheet) {
+        TaskCenterBottomSheet(
+            taskQueue = taskQueue,
+            taskHistory = taskHistory,
+            onCancelTask = onCancelTask,
+            onClearHistory = onClearTaskHistory,
+            onDismiss = { showTaskCenterSheet = false }
+        )
+    }
+
+    if (pendingTaskConfirmation != null) {
+        TaskConfirmationSheet(
+            task = pendingTaskConfirmation,
+            onApprove = { onApproveTask(pendingTaskConfirmation.id) },
+            onCancel = { onRejectTask(pendingTaskConfirmation.id) }
         )
     }
 

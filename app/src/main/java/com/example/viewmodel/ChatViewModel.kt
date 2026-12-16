@@ -2,25 +2,40 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AlphaDatabase
 import com.example.data.local.AttachmentEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
+import com.example.data.network.CodeSandboxOutcome
+import com.example.data.network.RealTimeSearchService
+import com.example.data.network.SearchResult
+import com.example.data.network.SecureCodeSandboxService
 import com.example.data.network.WeatherService
+import com.example.data.network.WebSearchOutcome
 import com.example.data.repository.AiRepository
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.IntentType
 import com.example.data.repository.MemoryRepository
+import com.example.data.repository.MemorySyncState
+import com.example.data.remote.FirestoreMemorySyncService
 import com.example.model.AppSettings
 import com.example.model.MemoryRecord
 import com.example.model.PendingAttachment
 import com.example.model.SupportedLanguages
 import com.example.util.AttachmentHelper
+import com.example.util.NetworkMonitor
+import com.example.util.ensureFirebaseInitialized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+
+private const val CHAT_VM_TAG = "ChatViewModel"
 
 sealed interface ChatUiState {
     data object Idle : ChatUiState
@@ -47,14 +62,12 @@ object SmartMemoryExtractor {
         if (trimmed.isBlank()) return emptyList()
         val lower = trimmed.lowercase()
 
-        // Never treat transient emotional or casual personal statements as permanent memory directives
         if (TRANSIENT_FEELING_PREFIXES.any { lower.startsWith(it) }) {
             return emptyList()
         }
 
         val candidates = mutableListOf<ExtractedMemoryCandidate>()
 
-        // 1. Explicit preferred name / nickname commands
         val callMeRegex = Regex(
             "(?:from now on(?:,|\\s+)?\\s*)?(?:please\\s+)?(?:call me|my name is)\\s+([A-Za-z0-9_\\-\\s]{2,30})",
             RegexOption.IGNORE_CASE
@@ -73,7 +86,6 @@ object SmartMemoryExtractor {
             }
         }
 
-        // 2. Explicit ongoing project save commands
         val projectRegex = Regex(
             "(?:remember(?:\\s+that)?\\s+my\\s+(?:ongoing\\s+)?project\\s+is|my\\s+ongoing\\s+project\\s+is|save\\s+project:)\\s*(.+)",
             RegexOption.IGNORE_CASE
@@ -92,7 +104,6 @@ object SmartMemoryExtractor {
             }
         }
 
-        // 3. Explicit language / communication preference commands
         val prefRegex = Regex(
             "(?:from now on(?:,|\\s+)?\\s*)?(?:always\\s+(?:reply|respond|talk|speak)\\s+in|prefer\\s+(?:short|detailed|concise)\\s+(?:replies|answers))\\s*(.*)",
             RegexOption.IGNORE_CASE
@@ -110,7 +121,6 @@ object SmartMemoryExtractor {
             }
         }
 
-        // 4. Explicit "Remember that ..." commands
         val rememberRegex = Regex("(?:please\\s+)?remember(?:\\s+that)?\\s+(.+)", RegexOption.IGNORE_CASE)
         rememberRegex.find(trimmed)?.let { match ->
             val fact = match.groupValues[1].trim().trimEnd('.', '!')
@@ -134,15 +144,39 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatRepository: ChatRepository
     private val memoryRepository: MemoryRepository
     private val aiRepository = AiRepository(application)
+    private val networkMonitor: NetworkMonitor? = try {
+        NetworkMonitor(application)
+    } catch (e: Exception) {
+        Log.w(CHAT_VM_TAG, "NetworkMonitor unavailable: ${e.message}")
+        null
+    }
 
-    private val _userId = MutableStateFlow("local_user_1")
+    val taskManager = AutonomousTaskManager(viewModelScope)
+    val pendingTaskConfirmation: StateFlow<AutonomousTask?> = taskManager.pendingConfirmation
+    val taskQueue: StateFlow<List<AutonomousTask>> = taskManager.taskQueue
+    val taskHistory: StateFlow<List<AutonomousTask>> = taskManager.taskHistory
+
+    private val _userId = MutableStateFlow(MemoryRepository.LOCAL_USER_ID)
     val userId: StateFlow<String> = _userId.asStateFlow()
+
+    private var cloudObserverJob: Job? = null
+    private var reconnectSyncJob: Job? = null
 
     init {
         val db = AlphaDatabase.getDatabase(application)
         chatRepository = ChatRepository(db.alphaDao())
-        memoryRepository = MemoryRepository(db.alphaDao())
+        val cloudSync = try {
+            if (ensureFirebaseInitialized(application)) {
+                FirestoreMemorySyncService(application)
+            } else null
+        } catch (e: Exception) {
+            Log.w(CHAT_VM_TAG, "Cloud sync unavailable at startup: ${e.message}")
+            null
+        }
+        memoryRepository = MemoryRepository(db.alphaDao(), cloudSync)
     }
+
+    val memorySyncState: StateFlow<MemorySyncState> = memoryRepository.syncState
 
     val conversations: StateFlow<List<ConversationEntity>> = _userId
         .flatMapLatest { uid -> chatRepository.getConversations(uid) }
@@ -204,13 +238,106 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun setUserId(uid: String) {
+        val changed = _userId.value != uid
         _userId.value = uid
         _pendingAttachment.value = null
+        if (changed) {
+            _currentConversationId.value = null
+            _messages.value = emptyList()
+        }
+
         viewModelScope.launch {
             val name = memoryRepository.getPreferredName(uid)
             _preferredName.value = name ?: ""
         }
+
+        restartCloudSyncForUser(uid)
     }
+
+    private fun restartCloudSyncForUser(uid: String) {
+        cloudObserverJob?.cancel()
+        reconnectSyncJob?.cancel()
+
+        if (uid == MemoryRepository.LOCAL_USER_ID || uid == "guest_session") {
+            memoryRepository.setLocalOnlyState()
+            return
+        }
+
+        // Initial bidirectional sync on sign-in
+        viewModelScope.launch {
+            memoryRepository.syncWithCloud(uid)
+            refreshPreferredName(uid)
+        }
+
+        // Live Firestore listener for the signed-in user only
+        cloudObserverJob = viewModelScope.launch {
+            memoryRepository.observeCloudMemories(uid)
+                .catch { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(CHAT_VM_TAG, "Cloud memory observer stopped: ${e.message}")
+                }
+                .collect {
+                    refreshPreferredName(uid)
+                }
+        }
+
+        // Auto-sync queued offline edits when internet reconnects
+        if (networkMonitor != null) {
+            reconnectSyncJob = viewModelScope.launch {
+                networkMonitor.isConnected
+                    .distinctUntilChanged()
+                    .filter { it }
+                    .collect {
+                        if (_userId.value == uid) {
+                            memoryRepository.syncWithCloud(uid)
+                            refreshPreferredName(uid)
+                        }
+                    }
+            }
+        }
+    }
+
+    private suspend fun refreshPreferredName(uid: String) {
+        val name = memoryRepository.getPreferredName(uid)
+        if (!name.isNullOrBlank()) {
+            _preferredName.value = name
+        }
+    }
+
+    fun syncMemoriesNow() {
+        val uid = _userId.value
+        if (uid == MemoryRepository.LOCAL_USER_ID) return
+        viewModelScope.launch {
+            val approved = taskManager.requestUserConfirmation(
+                type = AutonomousTaskType.CLOUD_MEMORY_SYNC,
+                title = "Sync Smart Memories with Firestore",
+                description = "Synchronize your local Room memories with your private Firebase Firestore cloud collection.",
+                targetSummary = "/users/$uid/memory",
+                permissionOrRiskNote = "Requires active Google Sign-In & network connection."
+            ) ?: return@launch
+
+            taskManager.launchApprovedTask(
+                task = approved,
+                onComplete = { res ->
+                    res.fold(
+                        onSuccess = { summary ->
+                            "Synced ${summary.pushedCount} pushed / ${summary.pulledRecords.size} pulled."
+                        },
+                        onFailure = { err -> err.localizedMessage ?: "Cloud sync failed." }
+                    )
+                }
+            ) {
+                val res = memoryRepository.syncWithCloud(uid).getOrThrow()
+                refreshPreferredName(uid)
+                res
+            }
+        }
+    }
+
+    fun approvePendingTask(taskId: String) = taskManager.approvePendingTask(taskId)
+    fun rejectPendingTask(taskId: String) = taskManager.rejectPendingTask(taskId)
+    fun cancelTask(taskId: String) = taskManager.cancelTask(taskId)
+    fun clearTaskHistory() = taskManager.clearHistory()
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
@@ -337,15 +464,122 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun requestDeleteAllUserData() {
+        val uid = _userId.value
+        viewModelScope.launch {
+            val approved = taskManager.requestUserConfirmation(
+                type = AutonomousTaskType.DELETE_USER_DATA,
+                title = "Erase All Chats, Memories & Files",
+                description = "Permanently deletes all local Room conversations, attachments, memories, and your private Firestore cloud memories for this account.",
+                targetSummary = "Account: $uid",
+                permissionOrRiskNote = "This action is irreversible."
+            ) ?: return@launch
+
+            taskManager.launchApprovedTask(
+                task = approved,
+                onComplete = { res ->
+                    res.fold(
+                        onSuccess = { "Deleted all local and cloud user data." },
+                        onFailure = { err -> err.localizedMessage ?: "Failed to erase user data." }
+                    )
+                }
+            ) {
+                chatRepository.deleteAllUserData(uid)
+                memoryRepository.deleteAllMemories(uid)
+                _preferredName.value = ""
+                _pendingAttachment.value = null
+                _currentConversationId.value = null
+                _messages.value = emptyList()
+            }
+        }
+    }
+
     fun deleteAllUserData() {
         viewModelScope.launch {
             val uid = _userId.value
             chatRepository.deleteAllUserData(uid)
+            memoryRepository.deleteAllMemories(uid)
             _preferredName.value = ""
             _pendingAttachment.value = null
             _currentConversationId.value = null
             _messages.value = emptyList()
         }
+    }
+
+    fun runCodeInSandbox(language: String, code: String) {
+        viewModelScope.launch {
+            val trimmed = code.trim()
+            val preview = trimmed.lines().take(2).joinToString(" ").take(90)
+            val approved = taskManager.requestUserConfirmation(
+                type = AutonomousTaskType.CODE_EXECUTION,
+                title = "Run ${language.uppercase()} Snippet in Sandbox",
+                description = "Sends this code snippet to your configured isolated container sandbox for execution.",
+                targetSummary = preview,
+                permissionOrRiskNote = "Requires HTTPS CODE_SANDBOX_URL configured in Secrets / .env."
+            ) ?: return@launch
+
+            val convId = _currentConversationId.value ?: startNewConversation("Sandbox Run ($language)")
+
+            taskManager.launchApprovedTask(
+                task = approved,
+                onComplete = { res ->
+                    res.fold(
+                        onSuccess = { outcome ->
+                            when (outcome) {
+                                is CodeSandboxOutcome.Executed -> "Executed (exit code ${outcome.result.exitCode})."
+                                is CodeSandboxOutcome.Unconfigured -> "Sandbox backend not configured."
+                                is CodeSandboxOutcome.Rejected -> "Rejected: ${outcome.reason}"
+                                is CodeSandboxOutcome.Failed -> "Failed: ${outcome.reason}"
+                            }
+                        },
+                        onFailure = { err -> err.localizedMessage ?: "Sandbox execution error." }
+                    )
+                }
+            ) {
+                val outcome = SecureCodeSandboxService.executeCodeDetailed(language, trimmed)
+                val formatted = when (outcome) {
+                    is CodeSandboxOutcome.Executed -> buildString {
+                        append("**Sandbox Execution (${language.uppercase()})** • Exit Code: `${outcome.result.exitCode}`")
+                        if (outcome.result.durationMs != null) {
+                            append(" • ${outcome.result.durationMs} ms")
+                        }
+                        append("\n```text\n")
+                        append(outcome.result.output)
+                        if (!outcome.result.error.isNullOrBlank()) {
+                            append("\n[stderr]\n").append(outcome.result.error)
+                        }
+                        append("\n```")
+                    }
+                    is CodeSandboxOutcome.Unconfigured ->
+                        "Code execution unavailable: ${outcome.reason}"
+                    is CodeSandboxOutcome.Rejected ->
+                        "Code execution rejected: ${outcome.reason}"
+                    is CodeSandboxOutcome.Failed ->
+                        "Code execution failed: ${outcome.reason}"
+                }
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = formatted,
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                outcome
+            }
+        }
+    }
+
+    private fun shouldRunWebSearch(prompt: String, intent: IntentType): Boolean {
+        if (intent == IntentType.RESEARCH) return true
+        val lower = prompt.lowercase()
+        return lower.contains("search web") ||
+            lower.contains("search the web") ||
+            lower.contains("web search") ||
+            lower.contains("look up online") ||
+            lower.contains("latest news") ||
+            lower.contains("breaking news") ||
+            lower.contains("current news") ||
+            lower.contains("today's news")
     }
 
     private fun detectAndProcessMemoryCommand(userText: String, memoryEnabled: Boolean) {
@@ -456,10 +690,51 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _chatUiState.value = ChatUiState.Loading
 
             val intent = aiRepository.detectIntent(effectivePrompt, historyContext)
-            val weatherContext = if (intent == com.example.data.repository.IntentType.WEATHER) {
+            val weatherContext = if (intent == IntentType.WEATHER) {
                 val city = extractCityForWeather(effectivePrompt)
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
+
+            var liveSearchResults: List<SearchResult> = emptyList()
+            var liveSearchStatusNote: String? = null
+            if (shouldRunWebSearch(effectivePrompt, intent)) {
+                val approvedTask = taskManager.requestUserConfirmation(
+                    type = AutonomousTaskType.WEB_SEARCH,
+                    title = "Run Live Web Search",
+                    description = "Query your configured web search provider to retrieve current pages, links, and dates.",
+                    targetSummary = effectivePrompt.take(120),
+                    permissionOrRiskNote = "Sends the search query over HTTPS to your configured search provider."
+                )
+                if (approvedTask != null) {
+                    val outcomeDeferred = kotlinx.coroutines.CompletableDeferred<WebSearchOutcome>()
+                    taskManager.launchApprovedTask(
+                        task = approvedTask,
+                        onComplete = { res ->
+                            val out = res.getOrNull()
+                            when (out) {
+                                is WebSearchOutcome.Success ->
+                                    "Retrieved ${out.results.size} sources via ${out.providerLabel}."
+                                is WebSearchOutcome.Unconfigured -> out.reason
+                                is WebSearchOutcome.Empty -> out.reason
+                                is WebSearchOutcome.Failed -> out.reason
+                                null -> res.exceptionOrNull()?.localizedMessage ?: "Search failed."
+                            }
+                        }
+                    ) {
+                        val out = RealTimeSearchService.searchWebDetailed(effectivePrompt, count = 5)
+                        outcomeDeferred.complete(out)
+                        out
+                    }
+                    when (val outcome = outcomeDeferred.await()) {
+                        is WebSearchOutcome.Success -> liveSearchResults = outcome.results
+                        is WebSearchOutcome.Unconfigured -> liveSearchStatusNote = outcome.reason
+                        is WebSearchOutcome.Empty -> liveSearchStatusNote = outcome.reason
+                        is WebSearchOutcome.Failed -> liveSearchStatusNote = outcome.reason
+                    }
+                } else {
+                    liveSearchStatusNote = "Live web search was cancelled by the user; answer without claiming live web lookup."
+                }
+            }
 
             val activeMemoryStrings = if (effectiveMemoryEnabled) memories.value.map { it.content } else emptyList()
             val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
@@ -472,6 +747,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     preferredName = activePreferredName,
                     activeMemories = activeMemoryStrings,
                     weatherContext = weatherContext,
+                    searchResults = liveSearchResults,
+                    searchStatusNote = liveSearchStatusNote,
                     attachmentBitmap = prepared?.bitmap,
                     attachmentBytes = prepared?.inlineBytes,
                     attachmentMimeType = prepared?.mimeType,
@@ -486,7 +763,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (assistantReply.isNotBlank()) {
                     val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
-                        intent == com.example.data.repository.IntentType.CREATOR_PHOTO
+                        intent == IntentType.CREATOR_PHOTO
                     val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
 
                     var translatedText: String? = null
@@ -542,7 +819,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _chatUiState.value = ChatUiState.Loading
 
             val intent = aiRepository.detectIntent(lastUserMessage.content, historyContext)
-            val weatherContext = if (intent == com.example.data.repository.IntentType.WEATHER) {
+            val weatherContext = if (intent == IntentType.WEATHER) {
                 val city = extractCityForWeather(lastUserMessage.content)
                 WeatherService.fetchWeather(city).getOrNull()
             } else null
@@ -567,7 +844,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (assistantReply.isNotBlank()) {
                     val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
-                        intent == com.example.data.repository.IntentType.CREATOR_PHOTO
+                        intent == IntentType.CREATOR_PHOTO
                     val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
 
                     var translatedText: String? = null

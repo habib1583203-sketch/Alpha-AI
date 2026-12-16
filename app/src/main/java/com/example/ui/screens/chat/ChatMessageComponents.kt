@@ -26,9 +26,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -172,6 +179,7 @@ fun MessageItem(
     settings: AppSettings,
     ttsHelper: TtsHelper? = null,
     currentSpeakingId: String? = null,
+    onRunCode: ((String, String) -> Unit)? = null,
     onRegenerate: () -> Unit
 ) {
     val isUser = message.role == "user"
@@ -279,7 +287,7 @@ fun MessageItem(
                     }
 
                     if (displayContent.isNotBlank()) {
-                        RenderFormattedContent(displayContent, isUser)
+                        RenderFormattedContent(displayContent, isUser, onRunCode)
                     }
 
                     // Render official Creator Photo Card only when requested
@@ -490,9 +498,16 @@ fun parseTableRow(line: String): List<String> {
 }
 
 @Composable
-fun RenderFormattedContent(content: String, isUser: Boolean) {
+fun RenderFormattedContent(
+    content: String,
+    isUser: Boolean,
+    onRunCode: ((String, String) -> Unit)? = null
+) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     val context = LocalContext.current
+    val runnableLanguages = remember {
+        setOf("python", "py", "javascript", "js", "node", "typescript", "ts", "java", "kotlin", "kt", "cpp", "c", "go", "rust", "ruby", "php", "sql")
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         blocks.forEach { block ->
@@ -519,21 +534,41 @@ fun RenderFormattedContent(content: String, isUser: Boolean) {
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp
                                 )
-                                IconButton(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        val clip = ClipData.newPlainText("Code", block.code)
-                                        clipboard.setPrimaryClip(clip)
-                                        Toast.makeText(context, "Code copied", Toast.LENGTH_SHORT).show()
-                                    },
-                                    modifier = Modifier.size(26.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ContentCopy,
-                                        contentDescription = "Copy Code",
-                                        tint = AlphaGray,
-                                        modifier = Modifier.size(14.dp)
-                                    )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!isUser && onRunCode != null && block.lang.lowercase() in runnableLanguages) {
+                                        TextButton(
+                                            onClick = { onRunCode(block.lang, block.code) },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("run_code_button"),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.PlayArrow,
+                                                contentDescription = "Run in Sandbox",
+                                                tint = AlphaGold,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Run", color = AlphaGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            val clip = ClipData.newPlainText("Code", block.code)
+                                            clipboard.setPrimaryClip(clip)
+                                            Toast.makeText(context, "Code copied", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ContentCopy,
+                                            contentDescription = "Copy Code",
+                                            tint = AlphaGray,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.height(4.dp))
@@ -864,7 +899,7 @@ fun RenderTextBlock(text: String) {
                             modifier = Modifier.padding(end = 6.dp)
                         )
                         Text(
-                            text = trimmed.replaceFirst(Regex("^[-*•]\\s+"), ""),
+                            text = rememberLinkedText(trimmed.replaceFirst(Regex("^[-*•]\\s+"), "")),
                             style = MaterialTheme.typography.bodyMedium,
                             color = AlphaSoftWhite,
                             lineHeight = 22.sp,
@@ -875,7 +910,7 @@ fun RenderTextBlock(text: String) {
                 }
                 trimmed.isNotBlank() -> {
                     Text(
-                        text = trimmed,
+                        text = rememberLinkedText(trimmed),
                         style = MaterialTheme.typography.bodyMedium,
                         color = AlphaSoftWhite,
                         lineHeight = 22.sp,
@@ -883,6 +918,41 @@ fun RenderTextBlock(text: String) {
                         modifier = Modifier.padding(vertical = 2.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberLinkedText(raw: String): androidx.compose.ui.text.AnnotatedString {
+    return remember(raw) {
+        val linkRegex = Regex("\\[([^\\]]+)]\\((https?://[^)\\s]+)\\)|(https?://[^\\s)]+)")
+        buildAnnotatedString {
+            var lastIdx = 0
+            for (match in linkRegex.findAll(raw)) {
+                if (match.range.first > lastIdx) {
+                    append(raw.substring(lastIdx, match.range.first))
+                }
+                val label = match.groupValues[1].ifBlank { match.groupValues[3] }
+                val url = match.groupValues[2].ifBlank { match.groupValues[3] }
+                withLink(
+                    LinkAnnotation.Url(
+                        url = url,
+                        styles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = AlphaGold,
+                                textDecoration = TextDecoration.Underline,
+                                fontWeight = FontWeight.Medium
+                            )
+                        )
+                    )
+                ) {
+                    append(label)
+                }
+                lastIdx = match.range.last + 1
+            }
+            if (lastIdx < raw.length) {
+                append(raw.substring(lastIdx))
             }
         }
     }

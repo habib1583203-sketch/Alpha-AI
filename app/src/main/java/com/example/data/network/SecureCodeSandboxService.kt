@@ -1,6 +1,8 @@
 package com.example.data.network
 
 import android.util.Log
+import com.aistudio.alphaai.phrone.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -13,100 +15,187 @@ data class CodeExecutionResult(
     val output: String,
     val error: String?,
     val exitCode: Int,
-    val isExecuted: Boolean
+    val isExecuted: Boolean,
+    val durationMs: Long? = null,
+    val timedOut: Boolean = false
 )
+
+data class SandboxConfig(
+    val endpointUrl: String = "",
+    val bearerToken: String = "",
+    val timeoutMs: Int = 5000
+)
+
+sealed interface CodeSandboxOutcome {
+    data class Executed(val result: CodeExecutionResult) : CodeSandboxOutcome
+    data class Unconfigured(val reason: String) : CodeSandboxOutcome
+    data class Rejected(val reason: String) : CodeSandboxOutcome
+    data class Failed(val reason: String) : CodeSandboxOutcome
+}
 
 object SecureCodeSandboxService {
     private const val TAG = "SecureCodeSandbox"
+    private const val MAX_CODE_CHARS = 32_768
+    private const val CONNECT_TIMEOUT_MS = 8000
+    private const val READ_TIMEOUT_MS = 12000
 
-    suspend fun executeCode(language: String, code: String): Result<CodeExecutionResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanLang = language.trim().lowercase()
-            val cleanCode = code.trim()
-            if (cleanCode.isBlank()) {
-                return@runCatching CodeExecutionResult("", "Code is empty.", -1, false)
-            }
+    private val SUPPORTED_LANGUAGES = mapOf(
+        "python" to "python",
+        "py" to "python",
+        "javascript" to "javascript",
+        "js" to "javascript",
+        "node" to "javascript",
+        "typescript" to "typescript",
+        "ts" to "typescript",
+        "java" to "java",
+        "kotlin" to "kotlin",
+        "kt" to "kotlin",
+        "c++" to "cpp",
+        "cpp" to "cpp",
+        "c" to "c",
+        "go" to "go",
+        "golang" to "go",
+        "rust" to "rust",
+        "ruby" to "ruby",
+        "php" to "php",
+        "sql" to "sql"
+    )
 
-            // Using Piston API (public open sandboxed code execution engine)
-            val url = URL("https://emkc.org/api/v2/piston/execute")
-            val connection = url.openConnection() as HttpURLConnection
-            connection.requestMethod = "POST"
-            connection.setRequestProperty("Content-Type", "application/json")
-            connection.connectTimeout = 8000
-            connection.readTimeout = 10000
-            connection.doOutput = true
+    private fun sanitizeSecret(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank() ||
+            trimmed.equals("UNCONFIGURED", ignoreCase = true) ||
+            trimmed.equals("NONE", ignoreCase = true) ||
+            trimmed.startsWith("MY_", ignoreCase = true)
+        ) {
+            return ""
+        }
+        return trimmed
+    }
 
-            val langMap = mapOf(
-                "python" to "python",
-                "py" to "python",
-                "javascript" to "javascript",
-                "js" to "javascript",
-                "node" to "javascript",
-                "typescript" to "typescript",
-                "ts" to "typescript",
-                "java" to "java",
-                "kotlin" to "kotlin",
-                "kt" to "kotlin",
-                "c++" to "cpp",
-                "cpp" to "cpp",
-                "c" to "c",
-                "php" to "php",
-                "sql" to "sqlite3",
-                "ruby" to "ruby",
-                "rust" to "rust"
+    fun currentConfigFromBuild(): SandboxConfig {
+        return SandboxConfig(
+            endpointUrl = sanitizeSecret(BuildConfig.CODE_SANDBOX_URL),
+            bearerToken = sanitizeSecret(BuildConfig.CODE_SANDBOX_TOKEN)
+        )
+    }
+
+    suspend fun executeCode(language: String, code: String): Result<CodeExecutionResult> {
+        val cleanCode = code.trim()
+        if (cleanCode.isBlank()) {
+            return Result.success(CodeExecutionResult("", "Code is empty.", -1, false))
+        }
+
+        return when (val outcome = executeCodeDetailed(language, cleanCode, currentConfigFromBuild())) {
+            is CodeSandboxOutcome.Executed -> Result.success(outcome.result)
+            is CodeSandboxOutcome.Rejected -> Result.success(
+                CodeExecutionResult("", outcome.reason, -1, false)
+            )
+            is CodeSandboxOutcome.Unconfigured -> Result.failure(IllegalStateException(outcome.reason))
+            is CodeSandboxOutcome.Failed -> Result.failure(IllegalStateException(outcome.reason))
+        }
+    }
+
+    suspend fun executeCodeDetailed(
+        language: String,
+        code: String,
+        config: SandboxConfig = currentConfigFromBuild()
+    ): CodeSandboxOutcome = withContext(Dispatchers.IO) {
+        val cleanCode = code.trim()
+        if (cleanCode.isBlank()) {
+            return@withContext CodeSandboxOutcome.Rejected("Code is empty.")
+        }
+        if (cleanCode.length > MAX_CODE_CHARS) {
+            return@withContext CodeSandboxOutcome.Rejected(
+                "Code exceeds sandbox limit of $MAX_CODE_CHARS characters."
+            )
+        }
+
+        val normalizedLang = SUPPORTED_LANGUAGES[language.trim().lowercase()]
+            ?: return@withContext CodeSandboxOutcome.Rejected(
+                "Unsupported sandbox language '$language'. Supported: ${SUPPORTED_LANGUAGES.values.distinct().sorted().joinToString(", ")}."
             )
 
-            val pistonLang = langMap[cleanLang] ?: cleanLang
-            val pistonVersion = when (pistonLang) {
-                "python" -> "3.10.0"
-                "javascript" -> "18.15.0"
-                "typescript" -> "5.0.3"
-                "java" -> "15.0.2"
-                "kotlin" -> "1.8.20"
-                "cpp" -> "10.2.0"
-                "c" -> "10.2.0"
-                "php" -> "8.2.3"
-                "sqlite3" -> "3.36.0"
-                "ruby" -> "3.2.0"
-                "rust" -> "1.68.2"
-                else -> "*"
-            }
+        val endpoint = config.endpointUrl.trim()
+        if (endpoint.isBlank()) {
+            return@withContext CodeSandboxOutcome.Unconfigured(
+                "Isolated code sandbox backend is not configured. Deploy the self-hosted container sandbox (see docs/WEB_SEARCH_AND_SANDBOX_SETUP.md) and set CODE_SANDBOX_URL & CODE_SANDBOX_TOKEN in AI Studio Secrets / .env."
+            )
+        }
 
-            val jsonBody = JSONObject().apply {
-                put("language", pistonLang)
-                put("version", pistonVersion)
-                put("files", org.json.JSONArray().put(JSONObject().put("content", cleanCode)))
-            }
+        val parsedUrl = try {
+            URL(endpoint)
+        } catch (_: Exception) {
+            return@withContext CodeSandboxOutcome.Rejected("Invalid CODE_SANDBOX_URL format.")
+        }
 
-            OutputStreamWriter(connection.outputStream).use { it.write(jsonBody.toString()) }
+        val isLocalDebugHost = parsedUrl.host in setOf("localhost", "127.0.0.1", "10.0.2.2")
+        if (!parsedUrl.protocol.equals("https", ignoreCase = true) && !isLocalDebugHost) {
+            return@withContext CodeSandboxOutcome.Rejected(
+                "Refusing insecure remote sandbox URL '${parsedUrl.protocol}'. Remote sandbox endpoints must use HTTPS."
+            )
+        }
+
+        try {
+            val connection = parsedUrl.openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("Accept", "application/json")
+            if (config.bearerToken.isNotBlank()) {
+                connection.setRequestProperty("Authorization", "Bearer ${config.bearerToken}")
+            }
+            connection.connectTimeout = CONNECT_TIMEOUT_MS
+            connection.readTimeout = READ_TIMEOUT_MS
+            connection.doOutput = true
+
+            val payload = JSONObject().apply {
+                put("language", normalizedLang)
+                put("code", cleanCode)
+                put("timeoutMs", config.timeoutMs.coerceIn(500, 10000))
+            }.toString()
+
+            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { it.write(payload) }
 
             val responseCode = connection.responseCode
-            if (responseCode != HttpURLConnection.HTTP_OK) {
-                return@runCatching CodeExecutionResult(
-                    output = "",
-                    error = "Sandbox HTTP error code $responseCode. Ensure internet is enabled.",
-                    exitCode = responseCode,
-                    isExecuted = false
+            val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+
+            if (responseCode !in 200..299) {
+                return@withContext CodeSandboxOutcome.Failed(
+                    "Sandbox HTTP $responseCode: ${body.take(220).ifBlank { "Execution service returned an error." }}"
                 )
             }
 
-            val responseStr = connection.inputStream.bufferedReader().use(BufferedReader::readText)
-            val resObj = JSONObject(responseStr)
-            val runObj = resObj.optJSONObject("run") ?: resObj
-
-            val stdout = runObj.optString("stdout", "")
-            val stderr = runObj.optString("stderr", "")
-            val codeOut = runObj.optInt("code", 0)
-            val outputCombined = runObj.optString("output", stdout.ifBlank { stderr })
-
-            CodeExecutionResult(
-                output = outputCombined.ifBlank { stdout },
-                error = stderr.takeIf { it.isNotBlank() },
-                exitCode = codeOut,
-                isExecuted = true
-            )
-        }.onFailure { e ->
-            Log.e(TAG, "Secure code sandbox execution failed", e)
+            CodeSandboxOutcome.Executed(parseExecutionResponse(body))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Sandbox execution failed", e)
+            CodeSandboxOutcome.Failed(e.localizedMessage ?: "Code sandbox request failed.")
         }
+    }
+
+    internal fun parseExecutionResponse(responseStr: String): CodeExecutionResult {
+        val obj = JSONObject(responseStr)
+        val stdout = obj.optString("stdout", "")
+        val stderr = obj.optString("stderr", "")
+        val exitCode = obj.optInt("exitCode", 0)
+        val timedOut = obj.optBoolean("timedOut", false)
+        val durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null
+
+        val combinedError = when {
+            timedOut -> stderr.ifBlank { "Execution timed out inside sandbox container." }
+            stderr.isNotBlank() -> stderr
+            else -> null
+        }
+
+        return CodeExecutionResult(
+            output = stdout.ifBlank { if (combinedError == null) "(no output)" else "" },
+            error = combinedError,
+            exitCode = exitCode,
+            isExecuted = true,
+            durationMs = durationMs,
+            timedOut = timedOut
+        )
     }
 }

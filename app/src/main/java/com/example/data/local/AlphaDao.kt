@@ -67,6 +67,12 @@ interface AlphaDao {
     @Query("SELECT * FROM memories WHERE isDeleted = 0 AND userId = :userId AND `key` = :key LIMIT 1")
     suspend fun getMemoryByKey(key: String, userId: String = "local_user_1"): MemoryEntity?
 
+    @Query("SELECT * FROM memories WHERE id = :memoryId LIMIT 1")
+    suspend fun getMemoryById(memoryId: String): MemoryEntity?
+
+    @Query("SELECT * FROM memories WHERE userId = :userId ORDER BY updatedAt DESC")
+    suspend fun getAllMemoriesIncludingDeletedOnce(userId: String = "local_user_1"): List<MemoryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMemory(memory: MemoryEntity)
 

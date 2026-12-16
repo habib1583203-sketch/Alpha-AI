@@ -1,70 +1,109 @@
 package com.example.ui.screens.profile
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.example.data.repository.MemorySyncState
 import com.example.model.UserProfile
 import com.example.ui.theme.*
+import com.example.viewmodel.AuthUiState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     userProfile: UserProfile,
+    authUiState: AuthUiState = AuthUiState.Idle,
+    memorySyncState: MemorySyncState = MemorySyncState.LocalOnly,
     onSignIn: () -> Unit,
-    onSwitchAccount: (String, String, String) -> Unit = { _, _, _ -> },
+    onSyncMemories: () -> Unit = {},
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
+    val isSigningIn = authUiState is AuthUiState.SigningIn
+    val isSyncing = memorySyncState is MemorySyncState.Syncing
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Profile & Account", fontWeight = FontWeight.Bold, color = AlphaTextPrimary) },
+                title = { Text("Profile & Cloud Account", fontWeight = FontWeight.Bold, color = AlphaSoftWhite) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Back", tint = AlphaTextPrimary)
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("profile_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = AlphaSoftWhite
+                        )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = AlphaSurface)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = AlphaCharcoal)
             )
         },
-        containerColor = AlphaBlack
+        containerColor = AlphaDeepBlack
     ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            // Avatar placeholder
+            // User avatar (Google photo when authenticated, icon placeholder otherwise)
             Box(
                 modifier = Modifier
-                    .size(96.dp)
+                    .size(92.dp)
                     .clip(CircleShape)
-                    .background(AlphaSurfaceVariant),
+                    .background(AlphaCharcoalElevated),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Default.Person,
-                    contentDescription = "User Avatar",
-                    tint = AlphaElectricBlue,
-                    modifier = Modifier.size(56.dp)
-                )
+                if (!userProfile.photoUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = userProfile.photoUrl,
+                        contentDescription = "Google Profile Photo",
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(CircleShape),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = "User Avatar",
+                        tint = AlphaGold,
+                        modifier = Modifier.size(50.dp)
+                    )
+                }
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -72,132 +111,219 @@ fun ProfileScreen(
                     text = userProfile.displayName,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = AlphaTextPrimary
+                    color = AlphaSoftWhite
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = userProfile.email,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = AlphaTextSecondary
+                    color = AlphaGray
                 )
             }
 
-            // Account status card
+            if (authUiState is AuthUiState.Error) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = AlphaError.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AlphaError.copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = "Authentication Error",
+                            tint = AlphaError
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = authUiState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaSoftWhite
+                        )
+                    }
+                }
+            } else if (authUiState is AuthUiState.Info) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = AlphaGold.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.4f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.VerifiedUser,
+                            contentDescription = "Account Info",
+                            tint = AlphaGold
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = authUiState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaChampagneGold
+                        )
+                    }
+                }
+            }
+
+            // Account status & strict data isolation card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = AlphaSurface
+                shape = RoundedCornerShape(14.dp),
+                color = AlphaCharcoal,
+                border = BorderStroke(1.dp, AlphaHairline)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "ACCOUNT STATUS",
+                        text = "FIREBASE AUTHENTICATION & ISOLATION",
                         style = MaterialTheme.typography.labelMedium,
-                        color = AlphaElectricBlue,
+                        color = AlphaGold,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = userProfile.accountStatus,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = AlphaTextPrimary
+                        color = AlphaSoftWhite
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "User ID: ${userProfile.id} • Data isolated in private subcollection",
+                        text = if (userProfile.isAuthenticated) {
+                            "Firebase UID: ${userProfile.id} • Cloud memory scoped strictly to /users/${userProfile.id}/memory."
+                        } else {
+                            "Local Storage ID: ${userProfile.id} • Offline Room storage active. Cloud sync starts after Google Sign-In."
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = AlphaTextSecondary,
-                        fontSize = 11.sp
+                        color = AlphaGray,
+                        fontSize = 12.sp
                     )
                 }
             }
 
-            // Multi-account verification section for testing data isolation
+            // Cloud Memory Sync card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = AlphaSurfaceVariant
+                shape = RoundedCornerShape(14.dp),
+                color = AlphaCharcoalElevated,
+                border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.28f))
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(imageVector = Icons.Default.Security, contentDescription = null, tint = AlphaElectricBlueLight, modifier = Modifier.size(20.dp))
+                        Icon(
+                            imageVector = Icons.Default.CloudSync,
+                            contentDescription = "Cloud Memory Sync",
+                            tint = AlphaGold,
+                            modifier = Modifier.size(20.dp)
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Account Isolation Switcher (QA)",
+                            text = "Cloud Memory Synchronization",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = AlphaTextPrimary
+                            color = AlphaSoftWhite
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
+                    val syncStatusText = when (memorySyncState) {
+                        MemorySyncState.LocalOnly -> "Local-only mode (memories saved on device in Room)."
+                        MemorySyncState.Syncing -> "Synchronizing memories with Firebase Firestore..."
+                        is MemorySyncState.Synced -> {
+                            val timeStr = SimpleDateFormat("hh:mm a", Locale.getDefault())
+                                .format(Date(memorySyncState.lastSyncedAtMillis))
+                            "Synced with Firestore at $timeStr."
+                        }
+                        is MemorySyncState.PendingOffline -> memorySyncState.reason
+                        is MemorySyncState.Error -> "Sync error: ${memorySyncState.message}"
+                    }
                     Text(
-                        text = "Switch between separate accounts to verify that chat history, preferred name, and smart memory remain strictly isolated.",
+                        text = syncStatusText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = AlphaTextSecondary,
+                        color = AlphaGray,
                         fontSize = 12.sp
                     )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    if (userProfile.isAuthenticated) {
+                        Spacer(modifier = Modifier.height(12.dp))
                         OutlinedButton(
-                            onClick = {
-                                onSwitchAccount("user_account_1", "habib1583203@gmail.com", "Habibullah")
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = if (userProfile.id == "user_account_1") AlphaElectricBlueLight else AlphaTextSecondary
-                            )
+                            onClick = onSyncMemories,
+                            enabled = !isSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("sync_memories_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.55f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlphaChampagneGold)
                         ) {
-                            Text("Account 1 (Habib)", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                onSwitchAccount("user_account_2", "tester.farhan@gmail.com", "Farhan Khan")
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = if (userProfile.id == "user_account_2") AlphaElectricBlueLight else AlphaTextSecondary
-                            )
-                        ) {
-                            Text("Account 2 (Farhan)", fontSize = 12.sp)
+                            if (isSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = AlphaGold,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Syncing...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Sync,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Sync Memories with Cloud Now", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.weight(1f))
+            Spacer(modifier = Modifier.height(8.dp))
 
             if (userProfile.isAuthenticated) {
                 Button(
                     onClick = onLogout,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp),
+                        .heightIn(min = 52.dp)
+                        .testTag("profile_sign_out_button"),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = AlphaError)
                 ) {
-                    Icon(imageVector = Icons.Default.Logout, contentDescription = null)
+                    Icon(imageVector = Icons.AutoMirrored.Filled.Logout, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(text = "Sign Out", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
             } else {
                 Button(
                     onClick = onSignIn,
+                    enabled = !isSigningIn,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp),
+                        .heightIn(min = 52.dp)
+                        .testTag("profile_google_sign_in_button"),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AlphaGold,
                         contentColor = AlphaDeepBlack
                     )
                 ) {
-                    Icon(imageVector = Icons.Default.Login, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(text = "Sign In with Google", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    if (isSigningIn) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            color = AlphaDeepBlack,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(text = "Signing in...", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(imageVector = Icons.AutoMirrored.Filled.Login, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "Sign In with Google", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

@@ -5,7 +5,9 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -27,10 +29,14 @@ fun AttachmentOptionsBottomSheet(
     onDismiss: () -> Unit,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
+    onCaptureCamera: () -> Unit = {},
+    onShareScreen: () -> Unit = {},
     onStartLiveVoice: () -> Unit
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = AlphaCharcoal,
         contentColor = AlphaSoftWhite,
         dragHandle = {
@@ -40,7 +46,8 @@ fun AttachmentOptionsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 4.dp)
                 .navigationBarsPadding()
         ) {
             Text(
@@ -49,7 +56,7 @@ fun AttachmentOptionsBottomSheet(
                 fontWeight = FontWeight.SemiBold,
                 color = AlphaSoftWhite
             )
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             AttachmentSheetRow(
                 icon = Icons.Default.Image,
@@ -61,7 +68,7 @@ fun AttachmentOptionsBottomSheet(
                     onPickImage()
                 }
             )
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             AttachmentSheetRow(
                 icon = Icons.Default.AttachFile,
@@ -73,7 +80,31 @@ fun AttachmentOptionsBottomSheet(
                     onPickFile()
                 }
             )
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            AttachmentSheetRow(
+                icon = Icons.Default.CameraAlt,
+                title = "Camera Photo",
+                subtitle = "Take a photo with CameraX for Alpha AI vision",
+                tag = "attach_camera_option",
+                onClick = {
+                    onDismiss()
+                    onCaptureCamera()
+                }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            AttachmentSheetRow(
+                icon = Icons.Default.ScreenShare,
+                title = "Share Screen",
+                subtitle = "Capture your current screen (with OS consent)",
+                tag = "attach_screen_option",
+                onClick = {
+                    onDismiss()
+                    onShareScreen()
+                }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
 
             AttachmentSheetRow(
                 icon = Icons.Default.GraphicEq,
@@ -86,7 +117,7 @@ fun AttachmentOptionsBottomSheet(
                 }
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }

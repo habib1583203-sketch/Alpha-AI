@@ -30,15 +30,23 @@ object AttachmentHelper {
 
     fun inspectUri(context: Context, uri: Uri): PendingAttachment {
         val resolver = context.contentResolver
-        var fileName = "attachment"
+        var fileName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "attachment"
         var sizeBytes = 0L
 
-        resolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst()) {
-                if (nameIdx >= 0) fileName = cursor.getString(nameIdx) ?: fileName
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            val file = File(uri.path!!)
+            if (file.exists()) {
+                fileName = file.name
+                sizeBytes = file.length()
+            }
+        } else {
+            resolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (cursor.moveToFirst()) {
+                    if (nameIdx >= 0) fileName = cursor.getString(nameIdx) ?: fileName
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
+                }
             }
         }
 
@@ -46,7 +54,12 @@ object AttachmentHelper {
             ?: MimeTypeMap.getFileExtensionFromUrl(fileName)
                 ?.lowercase()
                 ?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
-            ?: "application/octet-stream"
+            ?: when (fileName.substringAfterLast('.', "").lowercase()) {
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                else -> "application/octet-stream"
+            }
 
         val isImage = detectedMime.startsWith("image/")
         return PendingAttachment(

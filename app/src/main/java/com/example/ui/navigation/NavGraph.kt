@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
@@ -12,6 +13,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.components.AppDrawer
 import com.example.ui.screens.auth.AuthScreen
+import com.example.ui.screens.camera.CameraCaptureScreen
 import com.example.ui.screens.chat.ChatScreen
 import com.example.ui.screens.creator.CreatorInfoScreen
 import com.example.ui.screens.files.ImagesFilesScreen
@@ -40,6 +42,7 @@ fun AlphaNavHost(
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     val conversations by chatViewModel.conversations.collectAsStateWithLifecycle()
     val currentConversationId by chatViewModel.currentConversationId.collectAsStateWithLifecycle()
@@ -47,7 +50,12 @@ fun AlphaNavHost(
     val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
     val pendingAttachment by chatViewModel.pendingAttachment.collectAsStateWithLifecycle()
     val attachments by chatViewModel.attachments.collectAsStateWithLifecycle()
+    val pendingTaskConfirmation by chatViewModel.pendingTaskConfirmation.collectAsStateWithLifecycle()
+    val taskQueue by chatViewModel.taskQueue.collectAsStateWithLifecycle()
+    val taskHistory by chatViewModel.taskHistory.collectAsStateWithLifecycle()
+    val memorySyncState by chatViewModel.memorySyncState.collectAsStateWithLifecycle()
     val userProfile by authViewModel.userProfile.collectAsStateWithLifecycle()
+    val authUiState by authViewModel.authUiState.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val preferredName by chatViewModel.preferredName.collectAsStateWithLifecycle()
     val searchQuery by chatViewModel.searchQuery.collectAsStateWithLifecycle()
@@ -56,6 +64,10 @@ fun AlphaNavHost(
     LaunchedEffect(userProfile.id) {
         chatViewModel.setUserId(userProfile.id)
         studentViewModel.setUserId(userProfile.id)
+    }
+
+    LaunchedEffect(Unit) {
+        authViewModel.attemptSilentSignIn(context)
     }
 
     val startDestination = Screen.Chat.route
@@ -87,7 +99,7 @@ fun AlphaNavHost(
                 onOpenSettings = { navController.navigate(Screen.Settings.route) },
                 onOpenProfile = { navController.navigate(Screen.Profile.route) },
                 onOpenStudentMode = { navController.navigate(Screen.StudentDashboard.route) },
-                onLogout = { authViewModel.logout() },
+                onLogout = { authViewModel.signOut(context) },
                 onCloseDrawer = { coroutineScope.launch { drawerState.close() } }
             )
         }
@@ -99,10 +111,12 @@ fun AlphaNavHost(
         ) {
             composable(Screen.Auth.route) {
                 AuthScreen(
-                    onSignInSuccess = {
-                        authViewModel.signInWithGoogleDev()
-                        navController.navigate(Screen.Chat.route) {
-                            popUpTo(Screen.Auth.route) { inclusive = true }
+                    authUiState = authUiState,
+                    onSignInWithGoogle = {
+                        authViewModel.signInWithGoogle(context) {
+                            navController.navigate(Screen.Chat.route) {
+                                popUpTo(Screen.Auth.route) { inclusive = true }
+                            }
                         }
                     },
                     onContinueAsGuest = {
@@ -119,11 +133,20 @@ fun AlphaNavHost(
                     settings = settings,
                     chatUiState = chatUiState,
                     pendingAttachment = pendingAttachment,
+                    pendingTaskConfirmation = pendingTaskConfirmation,
+                    taskQueue = taskQueue,
+                    taskHistory = taskHistory,
                     onAttachUri = { uri -> chatViewModel.attachUri(uri) },
                     onClearAttachment = { chatViewModel.clearPendingAttachment() },
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
                     onSendMessage = { text -> chatViewModel.sendMessage(text, settings.memoryEnabled, settings) },
                     onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled, settings) },
+                    onRunCode = { lang, code -> chatViewModel.runCodeInSandbox(lang, code) },
+                    onApproveTask = { id -> chatViewModel.approvePendingTask(id) },
+                    onRejectTask = { id -> chatViewModel.rejectPendingTask(id) },
+                    onCancelTask = { id -> chatViewModel.cancelTask(id) },
+                    onClearTaskHistory = { chatViewModel.clearTaskHistory() },
+                    onOpenCamera = { navController.navigate(Screen.CameraCapture.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onNewChat = {
@@ -131,6 +154,15 @@ fun AlphaNavHost(
                             chatViewModel.startNewConversation()
                         }
                     }
+                )
+            }
+            composable(Screen.CameraCapture.route) {
+                CameraCaptureScreen(
+                    onPhotoCaptured = { uri ->
+                        chatViewModel.attachUri(uri)
+                        navController.popBackStack()
+                    },
+                    onBack = { navController.popBackStack() }
                 )
             }
             composable(Screen.Search.route) {
@@ -193,21 +225,23 @@ fun AlphaNavHost(
                     onOpenMemory = { navController.navigate(Screen.Memory.route) },
                     onOpenTrash = { navController.navigate(Screen.Trash.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
-                    onDeleteAllUserData = { chatViewModel.deleteAllUserData() },
+                    onDeleteAllUserData = { chatViewModel.requestDeleteAllUserData() },
                     onBack = { navController.popBackStack() }
                 )
             }
             composable(Screen.Profile.route) {
                 ProfileScreen(
                     userProfile = userProfile,
+                    authUiState = authUiState,
+                    memorySyncState = memorySyncState,
                     onSignIn = {
-                        authViewModel.signInWithGoogleDev()
+                        authViewModel.signInWithGoogle(context)
                     },
-                    onSwitchAccount = { id, email, name ->
-                        authViewModel.switchAccount(id, email, name)
+                    onSyncMemories = {
+                        chatViewModel.syncMemoriesNow()
                     },
                     onLogout = {
-                        authViewModel.logout()
+                        authViewModel.signOut(context)
                     },
                     onBack = { navController.popBackStack() }
                 )
