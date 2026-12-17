@@ -111,7 +111,7 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Verify Debug APK output
+      - name: Verify, Package & Test Debug APK & ZIP Integrity
         shell: bash
         run: |
           set -euo pipefail
@@ -129,10 +129,50 @@ jobs:
           echo "DEBUG_APK_SIZE_BYTES=$APK_SIZE_BYTES" >> "$GITHUB_ENV"
           ls -lh "$APK_PATH"
 
-      - name: Upload Debug APK artifact
+          # Calculate APK SHA-256 checksum
+          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          echo "DEBUG_APK_SHA256=$APK_SHA256"
+          echo "DEBUG_APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
+
+          # Package APK into a clean, verified local ZIP archive
+          ZIP_NAME="Alpha-AI-Debug-APK.zip"
+          zip -9 "$ZIP_NAME" "$APK_PATH"
+
+          # Verify ZIP archive integrity using unzip -t
+          unzip -t "$ZIP_NAME"
+
+          # Calculate ZIP SHA-256 checksum
+          ZIP_SHA256=$(sha256sum "$ZIP_NAME" | awk '{print $1}')
+          echo "DEBUG_ZIP_SHA256=$ZIP_SHA256"
+          echo "DEBUG_ZIP_SHA256=$ZIP_SHA256" >> "$GITHUB_ENV"
+
+          ZIP_SIZE_BYTES=$(wc -c < "$ZIP_NAME")
+          echo "DEBUG_ZIP_SIZE_BYTES=$ZIP_SIZE_BYTES" >> "$GITHUB_ENV"
+
+          # Write checksums manifest
+          {
+            echo "Alpha AI Debug Build Checksums"
+            echo "=============================="
+            echo "APK: app-debug.apk ($APK_SIZE_BYTES bytes)"
+            echo "SHA-256: $APK_SHA256"
+            echo ""
+            echo "ZIP: Alpha-AI-Debug-APK.zip ($ZIP_SIZE_BYTES bytes)"
+            echo "SHA-256: $ZIP_SHA256"
+          } > checksums.txt
+          cat checksums.txt
+
+      - name: Upload Verified Debug ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Alpha-AI-APK
+          name: Alpha-AI-Debug-ZIP
+          path: Alpha-AI-Debug-APK.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Raw Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Alpha-AI-Raw-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
@@ -198,9 +238,19 @@ jobs:
             echo "- **Version:** \`1.0.0\` (\`versionCode 1\`)"
             echo "- **Min / Target SDK:** API 24 (Android 7.0) / API 36 (Compatible with TECNO LE6 Android 11 / API 30)"
             echo "- **Zero-Configuration Build:** Enabled (Firebase AI Logic, Auth, Firestore, Open-Meteo Weather, and Free Public Web Search require no manual repository secrets)"
-            echo "- **Debug Artifact Name:** \`Alpha-AI-APK\` (\`app/build/outputs/apk/debug/app-debug.apk\`)"
+            echo "- **Debug ZIP Artifact:** \`Alpha-AI-Debug-ZIP\` (\`Alpha-AI-Debug-APK.zip\`, integrity-tested with \`unzip -t\`)"
+            if [ -n "${DEBUG_ZIP_SIZE_BYTES:-}" ]; then
+              echo "- **Debug ZIP Size:** ${DEBUG_ZIP_SIZE_BYTES} bytes"
+            fi
+            if [ -n "${DEBUG_ZIP_SHA256:-}" ]; then
+              echo "- **ZIP SHA-256:** \`${DEBUG_ZIP_SHA256}\`"
+            fi
+            echo "- **Debug Raw APK Artifact:** \`Alpha-AI-Raw-APK\` (\`app/build/outputs/apk/debug/app-debug.apk\`)"
             if [ -n "${DEBUG_APK_SIZE_BYTES:-}" ]; then
               echo "- **Debug APK Size:** ${DEBUG_APK_SIZE_BYTES} bytes"
+            fi
+            if [ -n "${DEBUG_APK_SHA256:-}" ]; then
+              echo "- **APK SHA-256:** \`${DEBUG_APK_SHA256}\`"
             fi
             if [ "${RELEASE_SIGNING_CONFIGURED:-false}" = "true" ]; then
               echo "- **Release Signing:** Configured via GitHub Secrets (\`Alpha-AI-Release-APK\`)"
@@ -208,6 +258,6 @@ jobs:
                 echo "- **Release APK Size:** ${RELEASE_APK_SIZE_BYTES} bytes"
               fi
             else
-              echo "- **Release Signing:** Optional (Debug APK \`Alpha-AI-APK\` installs directly on Android devices without extra secrets)"
+              echo "- **Release Signing:** Optional (Debug APK installs directly on Android devices without extra secrets)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
