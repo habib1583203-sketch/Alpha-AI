@@ -21,9 +21,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         QuizResultEntity::class,
         LessonProgressEntity::class,
         StudentFileEntity::class,
-        PendingSyncOpEntity::class
+        PendingSyncOpEntity::class,
+        WorkspaceFileEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class AlphaDatabase : RoomDatabase() {
@@ -216,6 +217,35 @@ abstract class AlphaDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN personalityLabel TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN generatedImagePath TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN generatedImagePrompt TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN isAiGeneratedImage INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN structuredPayloadJson TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `workspace_files` (
+                        `id` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `projectName` TEXT NOT NULL,
+                        `fileName` TEXT NOT NULL,
+                        `relativePath` TEXT NOT NULL,
+                        `language` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `localPath` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AlphaDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -223,7 +253,14 @@ abstract class AlphaDatabase : RoomDatabase() {
                     AlphaDatabase::class.java,
                     "alpha_ai_database"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .fallbackToDestructiveMigration(true)
                     .build()
                 INSTANCE = instance

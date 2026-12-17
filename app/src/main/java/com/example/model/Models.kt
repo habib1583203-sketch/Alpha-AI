@@ -21,8 +21,11 @@ data class AppSettings(
     val notificationsEnabled: Boolean = true,
     val memoryEnabled: Boolean = true,
     val preferredName: String = "",
-    val defaultWeatherCity: String = "Islamabad"
-)
+    val defaultWeatherCity: String = "Islamabad",
+    val preferredPersonalityId: String = SmartPersonality.AUTO.id
+) {
+    fun resolvedPreferredPersonality(): SmartPersonality = SmartPersonality.fromId(preferredPersonalityId)
+}
 
 data class MemoryRecord(
     val id: String,

@@ -112,7 +112,8 @@ class RoomAndServiceVerificationTest {
                 AlphaDatabase.MIGRATION_3_4,
                 AlphaDatabase.MIGRATION_4_5,
                 AlphaDatabase.MIGRATION_5_6,
-                AlphaDatabase.MIGRATION_6_7
+                AlphaDatabase.MIGRATION_6_7,
+                AlphaDatabase.MIGRATION_7_8
             )
             .allowMainThreadQueries()
             .build()
@@ -128,6 +129,9 @@ class RoomAndServiceVerificationTest {
 
             val syncOps = migratedDb.alphaDao().getPendingSyncOpsOnce("local_user_1")
             assertTrue(syncOps.isEmpty())
+
+            val workspaceFiles = migratedDb.alphaDao().getWorkspaceFilesOnce("local_user_1")
+            assertTrue(workspaceFiles.isEmpty())
         } finally {
             migratedDb.close()
         }

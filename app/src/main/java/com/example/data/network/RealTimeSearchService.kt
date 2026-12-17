@@ -13,6 +13,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+import com.example.model.RealPhotoSearchResult
+
 data class SearchResult(
     val title: String,
     val snippet: String,
@@ -25,7 +27,9 @@ data class SearchBackendConfig(
     val enablePublicSources: Boolean = true,
     val googleNewsRssBaseUrl: String = "https://news.google.com/rss/search",
     val wikipediaApiBaseUrl: String = "https://en.wikipedia.org/w/api.php",
-    val hackerNewsApiBaseUrl: String = "https://hn.algolia.com/api/v1/search"
+    val hackerNewsApiBaseUrl: String = "https://hn.algolia.com/api/v1/search",
+    val mdnSearchApiBaseUrl: String = "https://developer.mozilla.org/api/v1/search",
+    val wikimediaCommonsApiBaseUrl: String = "https://commons.wikimedia.org/w/api.php"
 )
 
 sealed interface WebSearchOutcome {
@@ -37,6 +41,16 @@ sealed interface WebSearchOutcome {
     data class Unconfigured(val reason: String) : WebSearchOutcome
     data class Empty(val reason: String, val providerLabel: String) : WebSearchOutcome
     data class Failed(val reason: String, val providerLabel: String? = null) : WebSearchOutcome
+}
+
+sealed interface RealPhotoSearchOutcome {
+    data class Success(
+        val photos: List<RealPhotoSearchResult>,
+        val providerLabel: String = "Wikimedia Commons"
+    ) : RealPhotoSearchOutcome
+
+    data class Empty(val reason: String) : RealPhotoSearchOutcome
+    data class Failed(val reason: String) : RealPhotoSearchOutcome
 }
 
 data class WebPageContent(
@@ -69,7 +83,14 @@ object RealTimeSearchService {
     private val TECH_QUERY_KEYWORDS = listOf(
         "android", "kotlin", "java", "python", "javascript", "typescript", "compose",
         "firebase", "github", "programming", "software", "developer", "api", "linux",
-        "open source", "ai model", "llm", "framework", "sdk", "bug", "error", "release"
+        "open source", "ai model", "llm", "framework", "sdk", "bug", "error", "release",
+        "html", "css", "rust", "dart", "swift", "php", "golang", "sql", "csharp", "c#",
+        "docs", "documentation", "reference", "jetpack", "gradle", "mdn", "web api"
+    )
+
+    private val DOCS_QUERY_KEYWORDS = listOf(
+        "docs", "documentation", "reference", "api guide", "manual", "specification",
+        "mdn", "kotlinlang", "developer.android", "docs.python", "changelog", "migration guide"
     )
 
     private val NEWS_QUERY_KEYWORDS = listOf(
@@ -113,6 +134,7 @@ object RealTimeSearchService {
         val lower = trimmed.lowercase()
         val isNewsFocused = NEWS_QUERY_KEYWORDS.any { lower.contains(it) }
         val isTechFocused = TECH_QUERY_KEYWORDS.any { lower.contains(it) }
+        val isDocsFocused = DOCS_QUERY_KEYWORDS.any { lower.contains(it) }
 
         val merged = mutableListOf<SearchResult>()
         val usedSources = mutableListOf<String>()
@@ -138,6 +160,19 @@ object RealTimeSearchService {
         // Order free keyless sources by query intent
         val newsTargetCount = if (isNewsFocused) safeCount else (safeCount / 2).coerceAtLeast(2)
         val wikiTargetCount = if (isNewsFocused) (safeCount / 2).coerceAtLeast(2) else safeCount
+
+        if (isDocsFocused || isTechFocused) {
+            try {
+                val mdn = executeMdnDocsSearch(trimmed, (safeCount / 2).coerceAtLeast(2), config.mdnSearchApiBaseUrl)
+                succeededSources++
+                addUnique(mdn, "MDN Web Docs")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "MDN docs lookup failed: ${e.message}")
+            }
+        }
 
         if (isNewsFocused) {
             try {
@@ -207,6 +242,46 @@ object RealTimeSearchService {
         }
     }
 
+    suspend fun searchRealPhotographs(
+        query: String,
+        limit: Int = 4,
+        config: SearchBackendConfig = currentConfigFromBuild()
+    ): RealPhotoSearchOutcome = withContext(Dispatchers.IO) {
+        val cleaned = cleanPhotoQuery(query)
+        if (cleaned.isBlank()) {
+            return@withContext RealPhotoSearchOutcome.Empty("Please describe what real photograph you want to search for.")
+        }
+        val safeLimit = limit.coerceIn(1, 8)
+        return@withContext try {
+            val encodedQ = URLEncoder.encode(cleaned, "UTF-8")
+            val url = "${config.wikimediaCommonsApiBaseUrl.trimEnd('/')}?action=query&generator=search&gsrnamespace=6&gsrlimit=${safeLimit * 2}&gsrsearch=$encodedQ&prop=imageinfo&iiprop=url|extmetadata|mime&iiurlwidth=720&format=json&origin=*"
+            val json = httpGet(urlString = url, accept = "application/json")
+            val parsed = parseWikimediaCommonsPhotosResponse(json, safeLimit)
+            if (parsed.isEmpty()) {
+                RealPhotoSearchOutcome.Empty("No open-licensed authentic photographs were found on Wikimedia Commons for \"$cleaned\".")
+            } else {
+                RealPhotoSearchOutcome.Success(photos = parsed, providerLabel = "Wikimedia Commons")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Wikimedia photo search failed: ${e.message}")
+            RealPhotoSearchOutcome.Failed(
+                "Authentic photograph search could not reach Wikimedia Commons (${e.localizedMessage ?: "network unavailable"})."
+            )
+        }
+    }
+
+    internal fun cleanPhotoQuery(raw: String): String {
+        return raw.trim()
+            .replace(
+                Regex("^(?:find|search|show|get|give me|send me|look up)\\s+(?:a\\s+|some\\s+|me\\s+)?(?:real\\s+|authentic\\s+|actual\\s+)?(?:photo|photos|photograph|photographs|picture|pictures|image|images)\\s+(?:of|for|showing|about)?\\s*", RegexOption.IGNORE_CASE),
+                ""
+            )
+            .trim()
+            .ifBlank { raw.trim() }
+    }
+
     private fun executeGoogleNewsRss(
         query: String,
         limit: Int,
@@ -238,6 +313,82 @@ object RealTimeSearchService {
         val url = "${baseUrl.trimEnd('/')}?query=$encodedQ&tags=story&hitsPerPage=$limit"
         val json = httpGet(urlString = url, accept = "application/json")
         return parseHackerNewsResponse(json, limit)
+    }
+
+    private fun executeMdnDocsSearch(
+        query: String,
+        limit: Int,
+        baseUrl: String
+    ): List<SearchResult> {
+        val encodedQ = URLEncoder.encode(query, "UTF-8")
+        val url = "${baseUrl.trimEnd('/')}?q=$encodedQ&locale=en-US"
+        val json = httpGet(urlString = url, accept = "application/json")
+        return parseMdnDocsResponse(json, limit)
+    }
+
+    internal fun parseMdnDocsResponse(jsonStr: String, limit: Int): List<SearchResult> {
+        val obj = JSONObject(jsonStr)
+        val docs = obj.optJSONArray("documents") ?: return emptyList()
+        val results = mutableListOf<SearchResult>()
+        for (i in 0 until docs.length()) {
+            if (results.size >= limit) break
+            val doc = docs.optJSONObject(i) ?: continue
+            val title = doc.optString("title").trim()
+            val mdnUrl = doc.optString("mdn_url").trim()
+            val summary = cleanHtmlText(doc.optString("summary"))
+            if (title.isNotBlank() && mdnUrl.startsWith("/")) {
+                results.add(
+                    SearchResult(
+                        title = title,
+                        snippet = summary.ifBlank { "MDN Web Docs reference for $title." }.take(260),
+                        link = "https://developer.mozilla.org$mdnUrl",
+                        source = "MDN Web Docs",
+                        publishedDate = null
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    internal fun parseWikimediaCommonsPhotosResponse(jsonStr: String, limit: Int): List<RealPhotoSearchResult> {
+        val obj = JSONObject(jsonStr)
+        val pagesObj = obj.optJSONObject("query")?.optJSONObject("pages") ?: return emptyList()
+        val photos = mutableListOf<RealPhotoSearchResult>()
+        val keys = pagesObj.keys()
+        while (keys.hasNext() && photos.size < limit) {
+            val key = keys.next()
+            val page = pagesObj.optJSONObject(key) ?: continue
+            val rawTitle = page.optString("title").removePrefix("File:").substringBeforeLast('.').trim()
+            val imageInfoArr = page.optJSONArray("imageinfo") ?: continue
+            val info = imageInfoArr.optJSONObject(0) ?: continue
+            val mime = info.optString("mime").lowercase()
+            if (mime !in setOf("image/jpeg", "image/jpg", "image/png", "image/webp")) continue
+
+            val fullUrl = info.optString("url").trim()
+            val thumbUrl = info.optString("thumburl").trim().ifBlank { fullUrl }
+            val pageUrl = info.optString("descriptionurl").trim().ifBlank { fullUrl }
+            if (!thumbUrl.startsWith("https://") && !fullUrl.startsWith("https://")) continue
+
+            val meta = info.optJSONObject("extmetadata")
+            val artistRaw = meta?.optJSONObject("Artist")?.optString("value").orEmpty()
+            val licenseRaw = meta?.optJSONObject("LicenseShortName")?.optString("value").orEmpty()
+            val artist = cleanHtmlText(artistRaw).ifBlank { "Wikimedia Commons Contributor" }.take(80)
+            val license = cleanHtmlText(licenseRaw).ifBlank { "Open License" }.take(50)
+
+            photos.add(
+                RealPhotoSearchResult(
+                    title = rawTitle.ifBlank { "Wikimedia Photograph" }.take(90),
+                    imageUrl = fullUrl.ifBlank { thumbUrl },
+                    thumbnailUrl = thumbUrl,
+                    pageUrl = pageUrl,
+                    artist = artist,
+                    license = license,
+                    source = "Wikimedia Commons"
+                )
+            )
+        }
+        return photos
     }
 
     internal fun parseGoogleNewsRss(xmlStr: String, limit: Int): List<SearchResult> {

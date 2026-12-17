@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.AppSettings
+import com.example.model.SmartPersonality
 import com.example.model.SupportedLanguages
 import com.example.ui.theme.*
 import com.example.util.DeviceCompatibilityChecker
@@ -46,6 +47,7 @@ fun SettingsScreen(
     showAdminPanelEntry: Boolean = false,
     onOpenAdminPanel: () -> Unit = {},
     onDeleteAllUserData: () -> Unit = {},
+    onUpdatePreferredPersonality: (String) -> Unit = {},
     isNetworkOnline: Boolean = true,
     onBack: () -> Unit
 ) {
@@ -55,6 +57,7 @@ fun SettingsScreen(
 
     var showPreferredLanguageDialog by remember { mutableStateOf(false) }
     var showSecondaryLanguageDialog by remember { mutableStateOf(false) }
+    var showPersonalityDialog by remember { mutableStateOf(false) }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -108,6 +111,15 @@ fun SettingsScreen(
                     title = "Smart Memory & Preferred Name",
                     subtitle = if (preferredName.isNotBlank()) "Preferred Name: $preferredName • View, edit & delete memories" else "View, edit, or delete saved memories",
                     onClick = onOpenMemory
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                val currentPersonality = settings.resolvedPreferredPersonality()
+                SettingsItem(
+                    icon = Icons.Default.Face,
+                    title = "AI Personality Mode",
+                    subtitle = "${currentPersonality.displayName} • ${currentPersonality.description}",
+                    onClick = { showPersonalityDialog = true },
+                    modifier = Modifier.testTag("item_ai_personality")
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 SettingsItem(
@@ -450,6 +462,50 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showSecondaryLanguageDialog = false }) {
+                    Text("Close", color = AlphaGold)
+                }
+            },
+            containerColor = AlphaSurface
+        )
+    }
+
+    if (showPersonalityDialog) {
+        AlertDialog(
+            onDismissRequest = { showPersonalityDialog = false },
+            title = { Text("AI Personality Mode", color = AlphaTextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
+                    items(SmartPersonality.selectableList, key = { it.id }) { personality ->
+                        val isSelected = settings.resolvedPreferredPersonality() == personality
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onUpdatePreferredPersonality(personality.id)
+                                    showPersonalityDialog = false
+                                },
+                            color = if (isSelected) AlphaSurfaceVariant else Color.Transparent
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = personality.displayName,
+                                    color = if (isSelected) AlphaGold else AlphaTextPrimary,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                    fontSize = 15.sp
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = personality.description,
+                                    color = AlphaTextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPersonalityDialog = false }) {
                     Text("Close", color = AlphaGold)
                 }
             },

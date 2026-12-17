@@ -61,4 +61,9 @@ class SettingsViewModel : ViewModel() {
     fun toggleMemoryEnabled(enabled: Boolean) {
         _settings.update { it.copy(memoryEnabled = enabled) }
     }
+
+    fun updatePreferredPersonality(personalityId: String) {
+        val resolved = com.example.model.SmartPersonality.fromId(personalityId)
+        _settings.update { it.copy(preferredPersonalityId = resolved.id) }
+    }
 }

@@ -41,6 +41,8 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.data.local.MessageEntity
 import com.example.model.AppSettings
+import com.example.model.AssistantRichPayload
+import com.example.model.EmailDraftPayload
 import com.example.ui.components.CreatorPhotoCard
 import com.example.ui.theme.*
 import com.example.util.TtsHelper
@@ -180,11 +182,19 @@ fun MessageItem(
     ttsHelper: TtsHelper? = null,
     currentSpeakingId: String? = null,
     onRunCode: ((String, String) -> Unit)? = null,
+    onCheckSyntax: ((String, String) -> Unit)? = null,
+    onSaveCodeFile: ((String, String) -> Unit)? = null,
+    onLaunchEmailDraft: ((EmailDraftPayload) -> Unit)? = null,
+    onShareLocalArtifact: ((String, String) -> Unit)? = null,
+    onPrefillEditPrompt: ((String) -> Unit)? = null,
     onRegenerate: () -> Unit
 ) {
     val isUser = message.role == "user"
     val context = LocalContext.current
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val richPayload = remember(message.structuredPayloadJson) {
+        AssistantRichPayload.fromJsonString(message.structuredPayloadJson)
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -271,6 +281,13 @@ fun MessageItem(
                         message.content
                     }
 
+                    val personalityTag = message.personalityLabel?.takeIf { it.isNotBlank() }
+                        ?: richPayload?.activePersonalityBadge?.takeIf { it.isNotBlank() }
+                    if (!isUser && !personalityTag.isNullOrBlank()) {
+                        PersonalityBadgeChip(label = personalityTag)
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+
                     val showTranslationSection = !isUser &&
                         !message.translatedContent.isNullOrBlank() &&
                         !message.translationTargetLanguage.isNullOrBlank()
@@ -287,7 +304,59 @@ fun MessageItem(
                     }
 
                     if (displayContent.isNotBlank()) {
-                        RenderFormattedContent(displayContent, isUser, onRunCode)
+                        RenderFormattedContent(
+                            content = displayContent,
+                            isUser = isUser,
+                            onRunCode = onRunCode,
+                            onCheckSyntax = onCheckSyntax,
+                            onSaveCodeFile = onSaveCodeFile
+                        )
+                    }
+
+                    if (!isUser && !message.generatedImagePath.isNullOrBlank()) {
+                        AiGeneratedImageCard(
+                            imagePath = message.generatedImagePath,
+                            promptNote = message.generatedImagePrompt,
+                            onEditImage = {
+                                onPrefillEditPrompt?.invoke("Edit this image: ")
+                            },
+                            onShareImage = {
+                                onShareLocalArtifact?.invoke(message.generatedImagePath, "image/png")
+                            }
+                        )
+                    }
+
+                    if (!isUser && richPayload != null) {
+                        if (richPayload.realPhotos.isNotEmpty()) {
+                            AuthenticPhotoResultsSection(photos = richPayload.realPhotos)
+                        }
+                        richPayload.emailDraft?.let { draft ->
+                            EmailDraftCard(
+                                draft = draft,
+                                onOpenEmailClient = { selectedDraft ->
+                                    onLaunchEmailDraft?.invoke(selectedDraft)
+                                }
+                            )
+                        }
+                        richPayload.documentArtifact?.let { doc ->
+                            DocumentArtifactCard(
+                                doc = doc,
+                                onShareFile = { path, mime ->
+                                    onShareLocalArtifact?.invoke(path, mime)
+                                }
+                            )
+                        }
+                        richPayload.projectWorkspace?.let { workspace ->
+                            ProjectWorkspaceCard(
+                                workspace = workspace,
+                                onShareFile = { path, mime ->
+                                    onShareLocalArtifact?.invoke(path, mime)
+                                }
+                            )
+                        }
+                        richPayload.htmlPreview?.let { html ->
+                            HtmlPreviewActionCard(preview = html)
+                        }
                     }
 
                     // Render official Creator Photo Card only when requested
@@ -501,12 +570,19 @@ fun parseTableRow(line: String): List<String> {
 fun RenderFormattedContent(
     content: String,
     isUser: Boolean,
-    onRunCode: ((String, String) -> Unit)? = null
+    onRunCode: ((String, String) -> Unit)? = null,
+    onCheckSyntax: ((String, String) -> Unit)? = null,
+    onSaveCodeFile: ((String, String) -> Unit)? = null
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     val context = LocalContext.current
     val runnableLanguages = remember {
-        setOf("python", "py", "javascript", "js", "node", "typescript", "ts", "java", "kotlin", "kt", "cpp", "c", "go", "rust", "ruby", "php", "sql")
+        setOf(
+            "python", "py", "javascript", "js", "node", "typescript", "ts", "tsx",
+            "java", "kotlin", "kt", "kts", "html", "htm", "css",
+            "c", "cpp", "csharp", "cs", "php", "go", "golang", "rust", "rs",
+            "sql", "dart", "swift"
+        )
     }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -535,6 +611,42 @@ fun RenderFormattedContent(
                                     fontSize = 11.sp
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!isUser && onCheckSyntax != null && block.lang.lowercase() in runnableLanguages) {
+                                        TextButton(
+                                            onClick = { onCheckSyntax(block.lang, block.code) },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("syntax_check_button"),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.FactCheck,
+                                                contentDescription = "Check Syntax",
+                                                tint = AlphaChampagneGold,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text("Syntax", color = AlphaChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                    if (!isUser && onSaveCodeFile != null && block.lang.lowercase() in runnableLanguages) {
+                                        TextButton(
+                                            onClick = { onSaveCodeFile(block.lang, block.code) },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("save_code_button"),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.SaveAlt,
+                                                contentDescription = "Save to Workspace",
+                                                tint = AlphaSoftWhite,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text("Save", color = AlphaSoftWhite, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                        }
+                                    }
                                     if (!isUser && onRunCode != null && block.lang.lowercase() in runnableLanguages) {
                                         TextButton(
                                             onClick = { onRunCode(block.lang, block.code) },

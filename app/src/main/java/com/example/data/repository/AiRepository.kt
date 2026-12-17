@@ -8,11 +8,13 @@ import com.example.data.network.WebPageContent
 import com.example.model.AdminKnowledgeRecord
 import com.example.model.AdminMediaRecord
 import com.example.model.LanguageDetectionProfile
+import com.example.model.SmartPersonality
 import com.example.model.SupportedLanguages
 import com.example.model.VisibilityLevel
 import com.example.model.WeatherInfo
 import com.example.util.CreatorKnowledgeManager
 import com.example.util.TimeService
+import com.example.util.UniversalCodingEngine
 import com.example.util.ensureFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -326,6 +328,82 @@ class AiRepository(context: Context? = null) {
         return AdaptiveStyle.FRIENDLY_CASUAL
     }
 
+    fun resolveSmartPersonality(
+        prompt: String,
+        intent: IntentType,
+        emotion: EmotionalCue = if (prompt.isNotBlank()) detectEmotion(prompt) else EmotionalCue.NEUTRAL,
+        preferredPersonality: SmartPersonality = SmartPersonality.AUTO
+    ): SmartPersonality {
+        val explicitInPrompt = SmartPersonality.detectExplicitOverrideInPrompt(prompt)
+        if (explicitInPrompt != null) return explicitInPrompt
+
+        if (preferredPersonality != SmartPersonality.AUTO) {
+            return preferredPersonality
+        }
+
+        val lower = prompt.lowercase()
+        val codingTask = UniversalCodingEngine.detectCodingTaskKind(prompt)
+        if (intent == IntentType.CODING || intent == IntentType.DEBUGGING || codingTask != null) {
+            return SmartPersonality.CODING_EXPERT
+        }
+
+        if (lower.contains("strict") ||
+            lower.contains("quiz me") ||
+            lower.contains("test my knowledge") ||
+            lower.contains("grade my") ||
+            lower.contains("exam prep") ||
+            lower.contains("prove step by step") ||
+            intent == IntentType.ENGLISH_LEARNING
+        ) {
+            return SmartPersonality.STRICT_TEACHER
+        }
+
+        if (lower.contains("story") ||
+            lower.contains("poem") ||
+            lower.contains("creative") ||
+            lower.contains("brainstorm") ||
+            lower.contains("poster") ||
+            lower.contains("slogan") ||
+            lower.contains("tagline") ||
+            lower.contains("fiction") ||
+            lower.contains("novel") ||
+            lower.contains("kahani") ||
+            lower.contains("shayari")
+        ) {
+            return SmartPersonality.CREATIVE_WRITER
+        }
+
+        if (intent == IntentType.RESEARCH ||
+            intent == IntentType.APP_PLANNING ||
+            lower.contains("legal") ||
+            lower.contains("medical") ||
+            lower.contains("finance") ||
+            lower.contains("business") ||
+            lower.contains("documentation") ||
+            lower.contains("report") ||
+            lower.contains("email") ||
+            lower.contains("architecture") ||
+            lower.contains("contract") ||
+            lower.contains("resume")
+        ) {
+            return SmartPersonality.PROFESSIONAL_EXPERT
+        }
+
+        if (emotion in setOf(
+                EmotionalCue.SAD_DOWN,
+                EmotionalCue.FRUSTRATED_ANGRY,
+                EmotionalCue.STRESSED_ANXIOUS,
+                EmotionalCue.DISAPPOINTED,
+                EmotionalCue.HAPPY_EXCITED,
+                EmotionalCue.PLAYFUL_HUMOR
+            )
+        ) {
+            return SmartPersonality.FRIENDLY_ASSISTANT
+        }
+
+        return SmartPersonality.FRIENDLY_ASSISTANT
+    }
+
     fun detectIntent(
         prompt: String,
         recentHistory: List<Pair<String, String>> = emptyList()
@@ -406,12 +484,12 @@ class AiRepository(context: Context? = null) {
             detectTranslationRequest(prompt) != null || lower.contains("translate") || lower.contains("translation") || lower.contains("tarjuma") || lower.contains("ژباړه") -> IntentType.TRANSLATION
             lower.contains("dictionary") || lower.contains("meaning of") || lower.contains("define ") || lower.contains("matlab") || lower.contains("lughat") -> IntentType.DICTIONARY
             lower.contains("learn english") || lower.contains("english practice") || lower.contains("correct my english") || lower.contains("grammar check") -> IntentType.ENGLISH_LEARNING
-            lower.contains("debug") || lower.contains("error") || lower.contains("bug") || lower.contains("fix code") -> IntentType.DEBUGGING
-            lower.contains("code") || lower.contains("kotlin") || lower.contains("java") || lower.contains("python") || lower.contains("javascript") || lower.contains("html") || lower.contains("sql") -> IntentType.CODING
+            lower.contains("debug") || lower.contains("error") || lower.contains("bug") || lower.contains("fix code") || lower.contains("exception") || lower.contains("traceback") -> IntentType.DEBUGGING
+            lower.contains("code") || UniversalCodingEngine.detectLanguagesInPrompt(prompt).isNotEmpty() || lower.contains("syntax") || lower.contains("convert ") -> IntentType.CODING
             lower.contains("plan") || lower.contains("app idea") || lower.contains("architecture") || lower.contains("startup") || lower.contains("website") -> IntentType.APP_PLANNING
-            lower.contains("search web") || lower.contains("research") || lower.contains("latest news") -> IntentType.RESEARCH
+            lower.contains("search web") || lower.contains("research") || lower.contains("latest news") || lower.contains("documentation") -> IntentType.RESEARCH
             lower.contains("app search") || lower.contains("find app") || lower.contains("play store") -> IntentType.APP_SEARCH
-            lower.contains("image search") || lower.contains("find image") || lower.contains("picture of") || lower.contains("visual search") -> IntentType.IMAGE_SEARCH
+            lower.contains("image search") || lower.contains("find image") || lower.contains("real photo") || lower.contains("real photograph") || lower.contains("picture of") || lower.contains("visual search") -> IntentType.IMAGE_SEARCH
             else -> IntentType.GENERAL
         }
     }
@@ -457,7 +535,9 @@ class AiRepository(context: Context? = null) {
         preferredLanguage: String = SupportedLanguages.AUTO_OPTION,
         publicCreatorRecords: List<AdminKnowledgeRecord> = emptyList(),
         publicCreatorMedia: List<AdminMediaRecord> = emptyList(),
-        recentHistory: List<Pair<String, String>> = emptyList()
+        recentHistory: List<Pair<String, String>> = emptyList(),
+        preferredPersonality: SmartPersonality = SmartPersonality.AUTO,
+        automationContextNote: String? = null
     ): String {
         val now = Date()
         val timeFormat = SimpleDateFormat("hh:mm:ss a", Locale.ENGLISH)
@@ -482,6 +562,7 @@ class AiRepository(context: Context? = null) {
         }
         val translationRequest = if (userPrompt.isNotBlank()) detectTranslationRequest(userPrompt) else null
         val style = if (userPrompt.isNotBlank()) selectAdaptiveStyle(userPrompt, intent, emotion) else AdaptiveStyle.FRIENDLY_CASUAL
+        val activePersonality = resolveSmartPersonality(userPrompt, intent, emotion, preferredPersonality)
 
         val sb = StringBuilder()
         sb.append("You are Alpha AI, a smart, warm, emotionally intelligent, and natural conversational AI assistant created and developed by Habibullah.\n\n")
@@ -516,7 +597,8 @@ class AiRepository(context: Context? = null) {
         }
         sb.append("\n")
 
-        sb.append("ADAPTIVE PERSONALITY MODE (Active: ").append(style.name).append("):\n")
+        sb.append("ADAPTIVE PERSONALITY MODE (Active Style: ").append(style.name)
+            .append(" | Smart Personality: ").append(activePersonality.displayName).append("):\n")
         when (style) {
             AdaptiveStyle.SUPPORTIVE_EMPATHETIC -> sb.append("- Style: Warm, calm, attentive, and empathetic.\n")
             AdaptiveStyle.FRIENDLY_CASUAL -> sb.append("- Style: Relaxed, friendly, witty when fitting, everyday conversational flow (great for life, hobbies, ideas, jokes, and gap-shap).\n")
@@ -525,7 +607,10 @@ class AiRepository(context: Context? = null) {
             AdaptiveStyle.CREATIVE_BRAINSTORMING -> sb.append("- Style: Imaginative, collaborative idea partner offering fresh angles.\n")
             AdaptiveStyle.PROFESSIONAL_SERIOUS -> sb.append("- Style: Respectful, composed, thorough, and objective.\n")
         }
-        sb.append("\n")
+        if (activePersonality.promptDirective.isNotBlank()) {
+            sb.append("- ").append(activePersonality.promptDirective).append("\n")
+        }
+        sb.append("- Always preserve factual accuracy, safety, confidentiality guards, and earlier conversation context regardless of active personality.\n\n")
 
         sb.append("MULTILINGUAL & TRANSLATION INTELLIGENCE (Detected: ")
             .append(languageProfile.displayName)
@@ -701,7 +786,17 @@ class AiRepository(context: Context? = null) {
             IntentType.GENERAL -> "Respond naturally, thoughtfully, and helpfully to whatever the user is sharing or asking."
         }
 
-        sb.append(domainInstruction)
+        if (intent == IntentType.CODING || intent == IntentType.DEBUGGING ||
+            UniversalCodingEngine.detectCodingTaskKind(userPrompt) != null
+        ) {
+            sb.append("\n").append(UniversalCodingEngine.buildCapabilitiesSummaryPromptNote()).append("\n")
+        }
+
+        if (!automationContextNote.isNullOrBlank()) {
+            sb.append("\nSMART TASK AUTOMATION CONTEXT:\n").append(automationContextNote).append("\n")
+        }
+
+        sb.append("\n").append(domainInstruction)
         return sb.toString()
     }
 
@@ -723,6 +818,8 @@ class AiRepository(context: Context? = null) {
         preferredLanguage: String = SupportedLanguages.AUTO_OPTION,
         publicCreatorRecords: List<AdminKnowledgeRecord> = emptyList(),
         publicCreatorMedia: List<AdminMediaRecord> = emptyList(),
+        preferredPersonality: SmartPersonality = SmartPersonality.AUTO,
+        automationContextNote: String? = null,
         onChunk: (String) -> Unit
     ): String {
         val intent = detectIntent(prompt, recentHistory)
@@ -739,7 +836,9 @@ class AiRepository(context: Context? = null) {
             preferredLanguage = preferredLanguage,
             publicCreatorRecords = publicCreatorRecords,
             publicCreatorMedia = publicCreatorMedia,
-            recentHistory = recentHistory
+            recentHistory = recentHistory,
+            preferredPersonality = preferredPersonality,
+            automationContextNote = automationContextNote
         )
 
         val userInputText = buildString {

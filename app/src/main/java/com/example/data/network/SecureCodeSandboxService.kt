@@ -61,15 +61,23 @@ object SecureCodeSandboxService {
         "java" to "java",
         "kotlin" to "kotlin",
         "kt" to "kotlin",
+        "html" to "html",
+        "htm" to "html",
+        "css" to "css",
         "c++" to "cpp",
         "cpp" to "cpp",
         "c" to "c",
+        "c#" to "csharp",
+        "csharp" to "csharp",
+        "cs" to "csharp",
         "go" to "go",
         "golang" to "go",
         "rust" to "rust",
-        "ruby" to "ruby",
+        "rs" to "rust",
         "php" to "php",
-        "sql" to "sql"
+        "sql" to "sql",
+        "dart" to "dart",
+        "swift" to "swift"
     )
 
     fun currentConfigFromBuild(): SandboxConfig = SandboxConfig()

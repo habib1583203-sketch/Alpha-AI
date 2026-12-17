@@ -315,8 +315,9 @@ object AttachmentHelper {
         if (mimeType in setOf("application/json", "application/xml", "application/javascript")) return true
         val ext = fileName.substringAfterLast('.', "").lowercase()
         return ext in setOf(
-            "txt", "md", "csv", "json", "xml", "kt", "java", "py", "js", "ts",
-            "html", "css", "yml", "yaml", "gradle", "kts", "log", "sql", "sh"
+            "txt", "md", "csv", "json", "xml", "kt", "java", "py", "js", "ts", "tsx",
+            "html", "htm", "css", "yml", "yaml", "gradle", "kts", "log", "sql", "sh",
+            "c", "h", "cpp", "cc", "hpp", "cs", "php", "go", "rs", "dart", "swift"
         )
     }
 

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="workspace_files" path="workspace/" />
+    <files-path name="creative_studio" path="creative_studio/" />
+    <files-path name="attachments" path="attachments/" />
+    <cache-path name="cache_files" path="." />
+</paths>

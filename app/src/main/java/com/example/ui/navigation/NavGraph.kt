@@ -53,6 +53,7 @@ fun AlphaNavHost(
     val chatUiState by chatViewModel.chatUiState.collectAsStateWithLifecycle()
     val pendingAttachment by chatViewModel.pendingAttachment.collectAsStateWithLifecycle()
     val attachments by chatViewModel.attachments.collectAsStateWithLifecycle()
+    val workspaceFiles by chatViewModel.workspaceFiles.collectAsStateWithLifecycle()
     val pendingTaskConfirmation by chatViewModel.pendingTaskConfirmation.collectAsStateWithLifecycle()
     val taskQueue by chatViewModel.taskQueue.collectAsStateWithLifecycle()
     val taskHistory by chatViewModel.taskHistory.collectAsStateWithLifecycle()
@@ -149,6 +150,8 @@ fun AlphaNavHost(
                     pendingTaskConfirmation = pendingTaskConfirmation,
                     taskQueue = taskQueue,
                     taskHistory = taskHistory,
+                    statusBannerEvent = chatViewModel.statusBannerEvent,
+                    openVoiceConversationEvent = chatViewModel.openVoiceConversationEvent,
                     onAttachUri = { uri -> chatViewModel.attachUri(uri) },
                     onClearAttachment = { chatViewModel.clearPendingAttachment() },
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
@@ -157,6 +160,10 @@ fun AlphaNavHost(
                     onRunCode = if (SecureCodeSandboxService.isAvailable()) {
                         { lang, code -> chatViewModel.runCodeInSandbox(lang, code) }
                     } else null,
+                    onCheckSyntax = { lang, code -> chatViewModel.checkCodeSyntax(lang, code) },
+                    onSaveCodeFile = { lang, code -> chatViewModel.saveCodeSnippetToWorkspace(lang, code) },
+                    onLaunchEmailDraft = { draft -> chatViewModel.launchDraftedEmail(draft) },
+                    onShareLocalArtifact = { path, mime -> chatViewModel.shareLocalArtifact(path, mime) },
                     onApproveTask = { id -> chatViewModel.approvePendingTask(id) },
                     onRejectTask = { id -> chatViewModel.rejectPendingTask(id) },
                     onCancelTask = { id -> chatViewModel.cancelTask(id) },
@@ -226,7 +233,11 @@ fun AlphaNavHost(
                     onDeleteAttachment = { attachmentId ->
                         chatViewModel.deleteAttachment(attachmentId)
                     },
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popBackStack() },
+                    workspaceFiles = workspaceFiles,
+                    onShareLocalArtifact = { path, mime -> chatViewModel.shareLocalArtifact(path, mime) },
+                    onDeleteWorkspaceFile = { fileId -> chatViewModel.deleteWorkspaceFile(fileId) },
+                    onOrganizeFiles = { chatViewModel.requestFileOrganizationAutomation() }
                 )
             }
             composable(Screen.Settings.route) {
@@ -252,6 +263,9 @@ fun AlphaNavHost(
                         }
                     },
                     onDeleteAllUserData = { chatViewModel.requestDeleteAllUserData() },
+                    onUpdatePreferredPersonality = { personalityId ->
+                        settingsViewModel.updatePreferredPersonality(personalityId)
+                    },
                     isNetworkOnline = isNetworkOnline,
                     onBack = { navController.popBackStack() }
                 )

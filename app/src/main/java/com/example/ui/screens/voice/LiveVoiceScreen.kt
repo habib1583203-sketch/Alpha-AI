@@ -59,6 +59,10 @@ fun LiveVoiceScreen(
     var awaitingReplyToSpeak by remember { mutableStateOf(false) }
     var lastMessageCountBeforeSend by remember { mutableIntStateOf(messages.size) }
 
+    val latestUserLanguageHint = remember(messages) {
+        messages.lastOrNull { it.role == "user" }?.detectedLanguage
+    }
+
     BackHandler {
         isListening = false
         awaitingReplyToSpeak = false
@@ -87,7 +91,7 @@ fun LiveVoiceScreen(
                 val spokenOk = ttsHelper.speak(
                     text = latestAssistant.content,
                     id = latestAssistant.id,
-                    languageCode = latestAssistant.detectedLanguage ?: settings.speechLanguageCode
+                    languageCode = latestAssistant.detectedLanguage ?: latestUserLanguageHint ?: settings.speechLanguageCode
                 )
                 if (spokenOk) {
                     statusText = "Speaking in ${latestAssistant.detectedLanguage ?: "Detected Language"}..."
@@ -109,19 +113,24 @@ fun LiveVoiceScreen(
 
     fun beginListening() {
         ttsHelper.stop()
-        val localeTag = VoiceHelper.resolveSpeechLocaleTag(settings)
+        val localeTag = VoiceHelper.resolveSpeechLocaleTag(settings, latestUserLanguageHint)
         isListening = true
         statusText = if (localeTag == null) {
             "Listening (Auto-Detect)..."
         } else {
-            "Listening (${settings.preferredLanguage})..."
+            val label = latestUserLanguageHint ?: settings.preferredLanguage
+            "Listening ($label)..."
         }
 
         voiceHelper.startListening(
             languageCode = localeTag ?: "auto",
             autoDetect = settings.autoDetectLanguage,
             onReady = {
-                statusText = if (localeTag == null) "Speak now (Auto-Detect)..." else "Speak now (${settings.preferredLanguage})..."
+                statusText = if (localeTag == null) {
+                    "Speak now (Auto-Detect)..."
+                } else {
+                    "Speak now (${latestUserLanguageHint ?: settings.preferredLanguage})..."
+                }
             },
             onPartialResult = { partial ->
                 statusText = "\"$partial\""

@@ -16,6 +16,12 @@ import java.util.UUID
 enum class AutonomousTaskType(val label: String) {
     WEB_SEARCH("Live Web Search"),
     CODE_EXECUTION("Code Sandbox Run"),
+    IMAGE_GENERATION("Creative Studio Image"),
+    EMAIL_DRAFT("Draft & Send Email"),
+    DOCUMENT_AUTOMATION("Document Creation & Edit"),
+    FILE_ORGANIZATION("Organize User Files"),
+    PROJECT_SCAFFOLD("Multi-File Coding Project"),
+    SCHEDULED_REMINDER("Schedule Background Reminder"),
     STUDY_REMINDER("Schedule Study Reminder"),
     CLOUD_MEMORY_SYNC("Cloud Memory Sync"),
     DELETE_USER_DATA("Delete User Data")

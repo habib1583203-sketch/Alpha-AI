@@ -8,16 +8,37 @@ import com.example.model.AdminKnowledgeRecord
 import com.example.model.AdminMediaRecord
 import com.example.model.AppSettings
 import com.example.model.MemoryRecord
+import com.example.model.SmartPersonality
 import com.example.model.SupportedLanguages
 import com.example.model.VisibilityLevel
+import com.example.util.AutomationActionKind
+import com.example.util.CodingLanguageSpec
+import com.example.util.CodingTaskKind
 import com.example.util.CreatorKnowledgeManager
+import com.example.util.CreativeStudioMode
+import com.example.util.CreativeStudioService
+import com.example.util.SmartTaskAutomationService
+import com.example.util.UniversalCodingEngine
+import com.example.util.VoiceHelper
 import com.example.viewmodel.ExtractedMemoryCandidate
 import kotlin.math.abs
 
+data class OrchestrationPlan(
+    val intent: IntentType,
+    val activePersonality: SmartPersonality,
+    val shouldRunWebLookup: Boolean,
+    val shouldSearchRealPhotos: Boolean,
+    val creativeMode: CreativeStudioMode?,
+    val automationAction: AutomationActionKind?,
+    val codingTaskKind: CodingTaskKind?,
+    val detectedCodingLanguages: List<CodingLanguageSpec>,
+    val voiceConversationIntent: VoiceHelper.VoiceConversationIntent?
+)
+
 /**
- * Coordinates memory retrieval ranking, session summary extraction, URL/search gating,
- * weather city parsing, PUBLIC creator knowledge routing, secret/prompt-injection guards,
- * and online-vs-offline routing across Alpha AI tools.
+ * Coordinates unified task routing across Smart Personalities, Live Web Intelligence,
+ * Multilingual Voice, Creative Studio, Smart Task Automation, Universal Coding Engine,
+ * Memory Retrieval, Creator Knowledge, Security Guards, and Offline Local Mode.
  */
 class CentralAiOrchestrator(
     private val aiRepository: AiRepository,
@@ -28,6 +49,43 @@ class CentralAiOrchestrator(
 
     fun detectIntent(prompt: String, recentHistory: List<Pair<String, String>>): IntentType {
         return aiRepository.detectIntent(prompt, recentHistory)
+    }
+
+    fun planRequest(
+        prompt: String,
+        recentHistory: List<Pair<String, String>>,
+        settings: AppSettings = AppSettings(),
+        hasSourceImageInTurnOrHistory: Boolean = false
+    ): OrchestrationPlan {
+        val intent = aiRepository.detectIntent(prompt, recentHistory)
+        val emotion = aiRepository.detectEmotion(prompt)
+        val activePersonality = aiRepository.resolveSmartPersonality(
+            prompt = prompt,
+            intent = intent,
+            emotion = emotion,
+            preferredPersonality = settings.resolvedPreferredPersonality()
+        )
+        val shouldSearchRealPhotos = CreativeStudioService.isRealPhotoSearchRequest(prompt)
+        val creativeMode = if (!shouldSearchRealPhotos && intent != IntentType.CREATOR_PHOTO) {
+            CreativeStudioService.detectCreativeMode(prompt, hasSourceImageInTurnOrHistory)
+        } else null
+        val automationAction = SmartTaskAutomationService.detectAutomationAction(prompt)
+        val codingTaskKind = UniversalCodingEngine.detectCodingTaskKind(prompt)
+        val detectedCodingLanguages = UniversalCodingEngine.detectLanguagesInPrompt(prompt)
+        val voiceIntent = VoiceHelper.detectVoiceConversationRequest(prompt)
+        val shouldRunWebLookup = !shouldSearchRealPhotos && creativeMode == null && shouldRunWebOrUrlLookup(prompt, intent)
+
+        return OrchestrationPlan(
+            intent = intent,
+            activePersonality = activePersonality,
+            shouldRunWebLookup = shouldRunWebLookup,
+            shouldSearchRealPhotos = shouldSearchRealPhotos,
+            creativeMode = creativeMode,
+            automationAction = automationAction,
+            codingTaskKind = codingTaskKind,
+            detectedCodingLanguages = detectedCodingLanguages,
+            voiceConversationIntent = voiceIntent
+        )
     }
 
     /**
@@ -75,6 +133,7 @@ class CentralAiOrchestrator(
 
     fun shouldRunWebOrUrlLookup(prompt: String, intent: IntentType): Boolean {
         if (RealTimeSearchService.extractUrls(prompt).isNotEmpty()) return true
+        if (CreativeStudioService.isRealPhotoSearchRequest(prompt)) return false
         if (intent == IntentType.RESEARCH) return true
         val lower = prompt.lowercase()
         return lower.contains("search web") ||
@@ -85,7 +144,14 @@ class CentralAiOrchestrator(
             lower.contains("latest news") ||
             lower.contains("breaking news") ||
             lower.contains("current news") ||
-            lower.contains("today's news")
+            lower.contains("today's news") ||
+            lower.contains("documentation") ||
+            lower.contains("official docs") ||
+            lower.contains("check docs") ||
+            lower.contains("api docs") ||
+            lower.contains("search docs") ||
+            lower.contains("latest release") ||
+            lower.contains("recent news")
     }
 
     fun extractCityForWeather(prompt: String): String {

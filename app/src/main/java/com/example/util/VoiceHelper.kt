@@ -21,6 +21,12 @@ class VoiceHelper(private val context: Context) {
         val multilingualCaveat: String
     )
 
+    data class VoiceConversationIntent(
+        val wantsVoiceConversation: Boolean,
+        val targetLanguageDisplayName: String?,
+        val speechTag: String?
+    )
+
     companion object {
         fun getVoiceCapabilities(context: Context): VoiceCapabilities {
             val sttReady = try {
@@ -36,7 +42,17 @@ class VoiceHelper(private val context: Context) {
             )
         }
 
-        fun resolveSpeechLocaleTag(settings: AppSettings): String? {
+        fun resolveSpeechLocaleTag(
+            settings: AppSettings,
+            latestDetectedLanguageHint: String? = null
+        ): String? {
+            if (!latestDetectedLanguageHint.isNullOrBlank() &&
+                !latestDetectedLanguageHint.equals("auto", ignoreCase = true)
+            ) {
+                SupportedLanguages.findByNameOrCode(latestDetectedLanguageHint)?.let {
+                    return it.speechTag
+                }
+            }
             if (settings.autoDetectLanguage &&
                 settings.preferredLanguage.equals(SupportedLanguages.AUTO_OPTION, ignoreCase = true)
             ) {
@@ -48,6 +64,35 @@ class VoiceHelper(private val context: Context) {
                 return settings.speechLanguageCode
             }
             return SupportedLanguages.findByNameOrCode(settings.preferredLanguage)?.speechTag
+        }
+
+        fun detectVoiceConversationRequest(prompt: String): VoiceConversationIntent? {
+            val lower = prompt.lowercase().trim()
+            if (lower.isBlank()) return null
+            val mentionsVoiceVerb = lower.contains("speak with me") ||
+                lower.contains("talk to me") ||
+                lower.contains("talk with me") ||
+                lower.contains("start voice") ||
+                lower.contains("voice chat") ||
+                lower.contains("voice conversation") ||
+                lower.contains("live voice") ||
+                lower.contains("baat karo") ||
+                lower.contains("khabari oka") ||
+                lower.contains("خبرې وکړه") ||
+                lower.contains("بات کرو")
+            if (!mentionsVoiceVerb) return null
+
+            val words = lower.split(Regex("[\\s,.!?؛،:]+")).filter { it.isNotBlank() }
+            val matchedLang = words.firstNotNullOfOrNull { SupportedLanguages.findByNameOrCode(it) }
+                ?: SupportedLanguages.detectLanguageProfile(prompt).let { profile ->
+                    SupportedLanguages.findByNameOrCode(profile.languageId)
+                }
+
+            return VoiceConversationIntent(
+                wantsVoiceConversation = true,
+                targetLanguageDisplayName = matchedLang?.displayName,
+                speechTag = matchedLang?.speechTag
+            )
         }
     }
 

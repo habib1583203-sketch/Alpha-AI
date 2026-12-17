@@ -44,6 +44,18 @@ class ChatRepository(private val dao: AlphaDao) {
         dao.renameConversation(conversationId, newTitle)
     }
 
+    fun getWorkspaceFiles(userId: String = "local_user_1") = dao.getWorkspaceFiles(userId)
+
+    suspend fun getWorkspaceFilesOnce(userId: String = "local_user_1") = dao.getWorkspaceFilesOnce(userId)
+
+    suspend fun saveWorkspaceFile(file: com.example.data.local.WorkspaceFileEntity) {
+        dao.insertWorkspaceFile(file)
+    }
+
+    suspend fun deleteWorkspaceFile(fileId: String, userId: String) {
+        dao.deleteWorkspaceFile(fileId, userId)
+    }
+
     suspend fun addMessage(
         conversationId: String,
         role: String,
@@ -55,7 +67,12 @@ class ChatRepository(private val dao: AlphaDao) {
         attachmentPath: String? = null,
         detectedLanguage: String? = null,
         translatedContent: String? = null,
-        translationTargetLanguage: String? = null
+        translationTargetLanguage: String? = null,
+        personalityLabel: String? = null,
+        generatedImagePath: String? = null,
+        generatedImagePrompt: String? = null,
+        isAiGeneratedImage: Boolean = false,
+        structuredPayloadJson: String? = null
     ) {
         val message = MessageEntity(
             conversationId = conversationId,
@@ -69,6 +86,11 @@ class ChatRepository(private val dao: AlphaDao) {
             detectedLanguage = detectedLanguage,
             translatedContent = translatedContent,
             translationTargetLanguage = translationTargetLanguage,
+            personalityLabel = personalityLabel,
+            generatedImagePath = generatedImagePath,
+            generatedImagePrompt = generatedImagePrompt,
+            isAiGeneratedImage = isAiGeneratedImage,
+            structuredPayloadJson = structuredPayloadJson,
             timestamp = System.currentTimeMillis()
         )
         dao.insertMessage(message)
@@ -109,5 +131,6 @@ class ChatRepository(private val dao: AlphaDao) {
         dao.deleteAllMessagesForUser(userId)
         dao.deleteAllMemoriesForUser(userId)
         dao.deleteAllAttachmentsForUser(userId)
+        dao.deleteAllWorkspaceFilesForUser(userId)
     }
 }

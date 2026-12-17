@@ -47,6 +47,7 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.data.local.MessageEntity
 import com.example.model.AppSettings
+import com.example.model.EmailDraftPayload
 import com.example.model.PendingAttachment
 import com.example.ui.components.TaskCenterBottomSheet
 import com.example.ui.components.TaskConfirmationSheet
@@ -60,6 +61,8 @@ import com.example.util.TtsHelper
 import com.example.util.VoiceHelper
 import com.example.viewmodel.AutonomousTask
 import com.example.viewmodel.ChatUiState
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,12 +75,18 @@ fun ChatScreen(
     pendingTaskConfirmation: AutonomousTask? = null,
     taskQueue: List<AutonomousTask> = emptyList(),
     taskHistory: List<AutonomousTask> = emptyList(),
+    statusBannerEvent: Flow<String> = emptyFlow(),
+    openVoiceConversationEvent: Flow<String?> = emptyFlow(),
     onAttachUri: (Uri) -> Unit = {},
     onClearAttachment: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onSendMessage: (String) -> Unit,
     onRegenerateResponse: () -> Unit = {},
     onRunCode: ((String, String) -> Unit)? = null,
+    onCheckSyntax: ((String, String) -> Unit)? = null,
+    onSaveCodeFile: ((String, String) -> Unit)? = null,
+    onLaunchEmailDraft: ((EmailDraftPayload) -> Unit)? = null,
+    onShareLocalArtifact: ((String, String) -> Unit)? = null,
     onApproveTask: (String) -> Unit = {},
     onRejectTask: (String) -> Unit = {},
     onCancelTask: (String) -> Unit = {},
@@ -103,12 +112,29 @@ fun ChatScreen(
 
     var isListening by remember { mutableStateOf(false) }
     var voiceStatusHint by remember { mutableStateOf<String?>(null) }
+    var suggestedVoiceLanguage by remember { mutableStateOf<String?>(null) }
+    var showVoiceLaunchBanner by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showTaskCenterSheet by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(statusBannerEvent) {
+        statusBannerEvent.collect { bannerMsg ->
+            if (bannerMsg.isNotBlank()) {
+                Toast.makeText(context, bannerMsg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    LaunchedEffect(openVoiceConversationEvent) {
+        openVoiceConversationEvent.collect { langHint ->
+            suggestedVoiceLanguage = langHint
+            showVoiceLaunchBanner = true
+        }
+    }
 
     LaunchedEffect(ttsStatusMessage) {
         val msg = ttsStatusMessage
@@ -134,9 +160,17 @@ fun ChatScreen(
     }
 
     fun startVoiceRecognition() {
-        val localeTag = VoiceHelper.resolveSpeechLocaleTag(settings)
+        val latestDetectedHint = messages.lastOrNull {
+            !it.detectedLanguage.isNullOrBlank() && it.detectedLanguage != "Offline Local Mode"
+        }?.detectedLanguage
+        val localeTag = VoiceHelper.resolveSpeechLocaleTag(settings, latestDetectedHint)
         isListening = true
-        voiceStatusHint = if (localeTag == null) "Listening (Auto-Detect)..." else "Listening (${settings.preferredLanguage})..."
+        voiceStatusHint = if (localeTag == null) {
+            "Listening (Auto-Detect)..."
+        } else {
+            val label = latestDetectedHint?.takeIf { settings.autoDetectLanguage } ?: settings.preferredLanguage
+            "Listening ($label)..."
+        }
         voiceHelper.startListening(
             languageCode = localeTag ?: "auto",
             autoDetect = settings.autoDetectLanguage,
@@ -416,6 +450,61 @@ fun ChatScreen(
                     )
                 )
 
+                AnimatedVisibility(visible = showVoiceLaunchBanner) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                showVoiceLaunchBanner = false
+                                onOpenLiveVoice()
+                            }
+                            .testTag("voice_handoff_banner"),
+                        color = AlphaGold.copy(alpha = 0.14f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RecordVoiceOver,
+                                    contentDescription = null,
+                                    tint = AlphaGold,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (!suggestedVoiceLanguage.isNullOrBlank()) {
+                                        "Tap to start Live Voice in $suggestedVoiceLanguage"
+                                    } else {
+                                        "Tap to start Live Voice conversation"
+                                    },
+                                    color = AlphaChampagneGold,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            IconButton(
+                                onClick = { showVoiceLaunchBanner = false },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss voice banner",
+                                    tint = AlphaGray,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 AnimatedVisibility(visible = !isConnected) {
                     Surface(
                         modifier = Modifier
@@ -497,6 +586,13 @@ fun ChatScreen(
                                 ttsHelper = ttsHelper,
                                 currentSpeakingId = currentSpeakingId,
                                 onRunCode = onRunCode,
+                                onCheckSyntax = onCheckSyntax,
+                                onSaveCodeFile = onSaveCodeFile,
+                                onLaunchEmailDraft = onLaunchEmailDraft,
+                                onShareLocalArtifact = onShareLocalArtifact,
+                                onPrefillEditPrompt = { prefix ->
+                                    textInput = prefix
+                                },
                                 onRegenerate = onRegenerateResponse
                             )
                         }

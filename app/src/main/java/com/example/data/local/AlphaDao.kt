@@ -142,6 +142,22 @@ interface AlphaDao {
     @Query("DELETE FROM pending_sync_ops WHERE userId = :userId")
     suspend fun deletePendingSyncOpsForUser(userId: String)
 
+    // --- Workspace Documents & Multi-File Projects (User Isolated) ---
+    @Query("SELECT * FROM workspace_files WHERE userId = :userId ORDER BY updatedAt DESC")
+    fun getWorkspaceFiles(userId: String = "local_user_1"): Flow<List<WorkspaceFileEntity>>
+
+    @Query("SELECT * FROM workspace_files WHERE userId = :userId ORDER BY updatedAt DESC")
+    suspend fun getWorkspaceFilesOnce(userId: String = "local_user_1"): List<WorkspaceFileEntity>
+
+    @Query("SELECT * FROM workspace_files WHERE userId = :userId AND projectName = :projectName ORDER BY relativePath ASC")
+    suspend fun getProjectFilesOnce(userId: String, projectName: String): List<WorkspaceFileEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertWorkspaceFile(file: WorkspaceFileEntity)
+
+    @Query("DELETE FROM workspace_files WHERE id = :fileId AND userId = :userId")
+    suspend fun deleteWorkspaceFile(fileId: String, userId: String)
+
     // --- Delete My Data (Total User Wipe) ---
     @Query("DELETE FROM conversations WHERE userId = :userId")
     suspend fun deleteAllConversationsForUser(userId: String)
@@ -154,4 +170,7 @@ interface AlphaDao {
 
     @Query("DELETE FROM attachments WHERE userId = :userId")
     suspend fun deleteAllAttachmentsForUser(userId: String)
+
+    @Query("DELETE FROM workspace_files WHERE userId = :userId")
+    suspend fun deleteAllWorkspaceFilesForUser(userId: String)
 }

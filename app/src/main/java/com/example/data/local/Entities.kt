@@ -29,6 +29,11 @@ data class MessageEntity(
     val detectedLanguage: String? = null,
     val translatedContent: String? = null,
     val translationTargetLanguage: String? = null,
+    val personalityLabel: String? = null,
+    val generatedImagePath: String? = null,
+    val generatedImagePrompt: String? = null,
+    val isAiGeneratedImage: Boolean = false,
+    val structuredPayloadJson: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -169,4 +174,18 @@ data class PendingSyncOpEntity(
     val createdAt: Long = System.currentTimeMillis()
 )
 
-
+@Entity(tableName = "workspace_files")
+data class WorkspaceFileEntity(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val userId: String = "local_user_1",
+    val projectName: String = "Default Workspace",
+    val fileName: String,
+    val relativePath: String,
+    val language: String = "markdown",
+    val category: String = "Documents", // Documents, Code, Projects, Images, Archives
+    val content: String,
+    val localPath: String,
+    val sizeBytes: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
