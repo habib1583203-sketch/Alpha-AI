@@ -26,10 +26,12 @@ import com.example.ui.screens.student.*
 import com.example.ui.screens.trash.TrashScreen
 import com.example.ui.screens.voice.LiveVoiceScreen
 import com.example.data.network.SecureCodeSandboxService
+import com.example.viewmodel.AdminViewModel
 import com.example.viewmodel.AuthViewModel
 import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.SettingsViewModel
 import com.example.viewmodel.StudentViewModel
+import com.example.ui.screens.admin.AdminPanelScreen
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,9 +67,16 @@ fun AlphaNavHost(
     val matchingNotesForSearch by chatViewModel.matchingNotesForSearch.collectAsStateWithLifecycle()
     val isNetworkOnline by chatViewModel.isNetworkOnline.collectAsStateWithLifecycle()
 
-    LaunchedEffect(userProfile.id) {
+    val studentViewModelLocal = studentViewModel
+    val adminViewModel: AdminViewModel = viewModel()
+
+    LaunchedEffect(userProfile.id, userProfile.isAuthenticated) {
         chatViewModel.setUserId(userProfile.id)
-        studentViewModel.setUserId(userProfile.id)
+        studentViewModelLocal.setUserId(userProfile.id)
+        adminViewModel.refreshRoleAndAccountState(userProfile.isAuthenticated, userProfile.id)
+        if (userProfile.isAuthenticated) {
+            chatViewModel.refreshPublicCreatorData()
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -154,6 +163,7 @@ fun AlphaNavHost(
                     onClearTaskHistory = { chatViewModel.clearTaskHistory() },
                     onOpenCamera = { navController.navigate(Screen.CameraCapture.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
+                    onOpenSettings = { navController.navigate(Screen.Settings.route) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
                     onNewChat = {
                         coroutineScope.launch {
@@ -235,10 +245,40 @@ fun AlphaNavHost(
                     onOpenMemory = { navController.navigate(Screen.Memory.route) },
                     onOpenTrash = { navController.navigate(Screen.Trash.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
+                    showAdminPanelEntry = adminViewModel.isAuthorizedForAdminPanel(userProfile.isAuthenticated, userProfile.id),
+                    onOpenAdminPanel = {
+                        if (adminViewModel.isAuthorizedForAdminPanel(userProfile.isAuthenticated, userProfile.id)) {
+                            navController.navigate(Screen.AdminPanel.route)
+                        }
+                    },
                     onDeleteAllUserData = { chatViewModel.requestDeleteAllUserData() },
                     isNetworkOnline = isNetworkOnline,
                     onBack = { navController.popBackStack() }
                 )
+            }
+            composable(Screen.AdminPanel.route) {
+                val isAuthorized = adminViewModel.isAuthorizedForAdminPanel(
+                    isUserSignedIn = userProfile.isAuthenticated,
+                    currentUserId = userProfile.id
+                )
+                LaunchedEffect(userProfile.isAuthenticated, userProfile.id, adminViewModel.isCheckingRole, isAuthorized) {
+                    if (!userProfile.isAuthenticated || (!adminViewModel.isCheckingRole && !isAuthorized)) {
+                        navController.navigate(Screen.Chat.route) {
+                            popUpTo(Screen.AdminPanel.route) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                }
+                if (isAuthorized || adminViewModel.isCheckingRole) {
+                    AdminPanelScreen(
+                        viewModel = adminViewModel,
+                        isUserSignedIn = userProfile.isAuthenticated,
+                        currentUserId = userProfile.id,
+                        userEmail = userProfile.email,
+                        onOpenProfile = { navController.navigate(Screen.Profile.route) },
+                        onBack = { navController.popBackStack() }
+                    )
+                }
             }
             composable(Screen.Profile.route) {
                 ProfileScreen(

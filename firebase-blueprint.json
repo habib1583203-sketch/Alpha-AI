@@ -53,7 +53,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["preferred_name", "preference", "project", "learning", "fact", "personal"],
+          "enum": ["preferred_name", "preference", "project", "learning", "fact", "summary", "personal"],
           "description": "Memory category."
         },
         "content": {
@@ -154,6 +154,157 @@
         }
       },
       "required": ["userId", "conversationId", "role", "content", "hasCreatorPhoto", "createdAt"]
+    },
+    "AdminOwnerLock": {
+      "title": "AdminOwnerLock",
+      "description": "Immutable single-owner UID lock document stored at /admin_owner/primary.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Immutable Firebase Auth UID of the single authorized owner."
+        },
+        "ownerEmail": {
+          "type": "string",
+          "description": "Verified administrator email."
+        },
+        "isOwnerLocked": {
+          "type": "boolean",
+          "description": "Lock flag preventing secondary owner registration."
+        },
+        "boundAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "ownerEmail", "isOwnerLocked", "boundAt"]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Verified administrator credential metadata and security settings stored under /admins/{adminUid}. Never stores plaintext passwords or setup PIN.",
+      "type": "object",
+      "properties": {
+        "adminUid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "adminEmail": {
+          "type": "string",
+          "description": "Verified administrator Google email."
+        },
+        "isAdmin": {
+          "type": "boolean",
+          "description": "Server-verified administrator role flag."
+        },
+        "passwordHash": {
+          "type": "string",
+          "description": "Base64 salted PBKDF2WithHmacSHA256 digest of the strong administrator password."
+        },
+        "passwordSalt": {
+          "type": "string",
+          "description": "Base64 16-byte cryptographic salt."
+        },
+        "hashAlgorithm": {
+          "type": "string",
+          "enum": ["PBKDF2WithHmacSHA256"],
+          "description": "Key derivation algorithm identifier."
+        },
+        "mustChangeInitialPin": {
+          "type": "boolean",
+          "description": "True only until the temporary initial setup PIN is replaced with a strong password."
+        },
+        "sessionTimeoutMinutes": {
+          "type": "integer",
+          "description": "Admin session timeout duration in minutes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["adminUid", "adminEmail", "isAdmin", "passwordHash", "passwordSalt", "hashAlgorithm", "mustChangeInitialPin", "sessionTimeoutMinutes", "createdAt", "updatedAt"]
+    },
+    "AdminActivityLog": {
+      "title": "AdminActivityLog",
+      "description": "Immutable admin security and content audit trail stored under /admins/{adminUid}/activity/{activityId}.",
+      "type": "object",
+      "properties": {
+        "adminUid": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "details": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["adminUid", "action", "details", "createdAt"]
+    },
+    "CreatorKnowledge": {
+      "title": "CreatorKnowledge",
+      "description": "Creator biography, history, education, projects, achievements, FAQs, and documents with strict PUBLIC/PRIVATE/ADMIN_ONLY visibility.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["Biography", "Personal History", "Education", "Projects", "Achievements", "FAQs", "Notes & Documents"]
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["PUBLIC", "PRIVATE", "ADMIN_ONLY"]
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "eventDate": { "type": "string" },
+        "linkedMediaIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "documentName": { "type": "string" },
+        "documentText": { "type": "string" },
+        "authorUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "content", "category", "visibility", "tags", "linkedMediaIds", "authorUid", "createdAt", "updatedAt"]
+    },
+    "CreatorMedia": {
+      "title": "CreatorMedia",
+      "description": "Creator photos and visual media stored in Firebase Storage with metadata under /creator_media/{mediaId}.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "caption": { "type": "string" },
+        "category": { "type": "string" },
+        "visibility": {
+          "type": "string",
+          "enum": ["PUBLIC", "PRIVATE", "ADMIN_ONLY"]
+        },
+        "storagePath": { "type": "string" },
+        "downloadUrl": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "linkedKnowledgeIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "authorUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "caption", "category", "visibility", "downloadUrl", "mimeType", "linkedKnowledgeIds", "authorUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -172,6 +323,26 @@
     "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },
       "description": "Messages inside an authenticated user's conversation."
+    },
+    "/admin_owner/primary": {
+      "schema": { "$ref": "#/entities/AdminOwnerLock" },
+      "description": "Immutable single-owner UID lock document."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Verified administrator account & salted password hash."
+    },
+    "/admins/{adminUid}/activity/{activityId}": {
+      "schema": { "$ref": "#/entities/AdminActivityLog" },
+      "description": "Administrator audit log entries."
+    },
+    "/creator_knowledge/{recordId}": {
+      "schema": { "$ref": "#/entities/CreatorKnowledge" },
+      "description": "Creator knowledge base entries with visibility enforcement."
+    },
+    "/creator_media/{mediaId}": {
+      "schema": { "$ref": "#/entities/CreatorMedia" },
+      "description": "Creator media metadata linked to Firebase Storage."
     }
   }
 }

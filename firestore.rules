@@ -14,6 +14,40 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function hasBoundOwner() {
+      return exists(/databases/$(database)/documents/admin_owner/primary);
+    }
+
+    function isBoundOwnerUid() {
+      return isSignedIn() &&
+        hasBoundOwner() &&
+        request.auth.uid == get(/databases/$(database)/documents/admin_owner/primary).data.ownerUid &&
+        get(/databases/$(database)/documents/admin_owner/primary).data.isOwnerLocked == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'habib1583203@gmail.com';
+    }
+
+    function isAuthorizedOwnerAccount() {
+      return isBootstrapAdmin() && (!hasBoundOwner() || isBoundOwnerUid());
+    }
+
+    function isVerifiedAdminDoc() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isAdmin == true &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.adminUid == request.auth.uid;
+    }
+
+    function isAdmin() {
+      return isAuthorizedOwnerAccount() && (
+        isVerifiedAdminDoc() || !hasBoundOwner() || isBoundOwnerUid()
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -93,9 +127,216 @@ service cloud.firestore {
         isValidTimestamp(data.createdAt);
     }
 
+    function isValidAdminAccount(data, adminUid) {
+      return data.adminUid is string &&
+        data.adminUid == adminUid &&
+        data.adminUid.size() <= 128 &&
+        data.adminEmail is string &&
+        data.adminEmail.size() >= 3 &&
+        data.adminEmail.size() <= 200 &&
+        data.isAdmin is bool &&
+        data.isAdmin == true &&
+        data.passwordHash is string &&
+        data.passwordHash.size() >= 32 &&
+        data.passwordHash.size() <= 256 &&
+        data.passwordSalt is string &&
+        data.passwordSalt.size() >= 16 &&
+        data.passwordSalt.size() <= 128 &&
+        data.hashAlgorithm is string &&
+        data.hashAlgorithm == 'PBKDF2WithHmacSHA256' &&
+        data.mustChangeInitialPin is bool &&
+        data.sessionTimeoutMinutes is int &&
+        data.sessionTimeoutMinutes >= 1 &&
+        data.sessionTimeoutMinutes <= 120 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminActivity(data, adminUid) {
+      return data.adminUid is string &&
+        data.adminUid == adminUid &&
+        data.adminUid.size() <= 128 &&
+        data.action is string &&
+        data.action.size() >= 1 &&
+        data.action.size() <= 80 &&
+        data.details is string &&
+        data.details.size() >= 1 &&
+        data.details.size() <= 500 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidVisibility(v) {
+      return v is string && v in ['PUBLIC', 'PRIVATE', 'ADMIN_ONLY'];
+    }
+
+    function isValidCreatorKnowledge(data) {
+      return data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 20000 &&
+        data.category is string &&
+        data.category in ['Biography', 'Personal History', 'Education', 'Projects', 'Achievements', 'FAQs', 'Notes & Documents'] &&
+        isValidVisibility(data.visibility) &&
+        data.tags is list &&
+        data.tags.size() <= 10 &&
+        (!('eventDate' in data) || (data.eventDate is string && data.eventDate.size() <= 100)) &&
+        data.linkedMediaIds is list &&
+        data.linkedMediaIds.size() <= 10 &&
+        (!('documentName' in data) || (data.documentName is string && data.documentName.size() <= 255)) &&
+        (!('documentText' in data) || (data.documentText is string && data.documentText.size() <= 20000)) &&
+        data.authorUid is string &&
+        data.authorUid.size() >= 1 &&
+        data.authorUid.size() <= 128 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCreatorMedia(data) {
+      return data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.caption is string &&
+        data.caption.size() <= 1000 &&
+        data.category is string &&
+        data.category.size() >= 1 &&
+        data.category.size() <= 80 &&
+        isValidVisibility(data.visibility) &&
+        (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 500)) &&
+        data.downloadUrl is string &&
+        data.downloadUrl.size() >= 1 &&
+        data.downloadUrl.size() <= 2000 &&
+        data.mimeType is string &&
+        data.mimeType.size() >= 1 &&
+        data.mimeType.size() <= 100 &&
+        data.linkedKnowledgeIds is list &&
+        data.linkedKnowledgeIds.size() <= 10 &&
+        data.authorUid is string &&
+        data.authorUid.size() >= 1 &&
+        data.authorUid.size() <= 128 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // Immutable single-owner UID lock binding (created once on owner setup, never updated or deleted)
+    match /admin_owner/{slotId} {
+      allow get: if slotId == 'primary' && isBootstrapAdmin() && (!hasBoundOwner() || isBoundOwnerUid());
+      allow list: if false;
+
+      allow create: if slotId == 'primary' &&
+        !hasBoundOwner() &&
+        isBootstrapAdmin() &&
+        incoming().keys().hasAll(['ownerUid', 'ownerEmail', 'isOwnerLocked', 'boundAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'ownerEmail', 'isOwnerLocked', 'boundAt']) &&
+        incoming().ownerUid is string &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().ownerUid.size() >= 1 &&
+        incoming().ownerUid.size() <= 128 &&
+        incoming().ownerEmail is string &&
+        incoming().ownerEmail == 'habib1583203@gmail.com' &&
+        incoming().isOwnerLocked is bool &&
+        incoming().isOwnerLocked == true &&
+        isValidTimestamp(incoming().boundAt);
+
+      allow update, delete: if false;
+    }
+
+    // Administrator role & salted password credentials (strictly invisible to ordinary users)
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) && isAdmin() && isValidId(adminUid);
+      allow list: if false;
+
+      allow create: if isOwner(adminUid) &&
+        isAuthorizedOwnerAccount() &&
+        isValidId(adminUid) &&
+        incoming().keys().hasAll(['adminUid', 'adminEmail', 'isAdmin', 'passwordHash', 'passwordSalt', 'hashAlgorithm', 'mustChangeInitialPin', 'sessionTimeoutMinutes', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['adminUid', 'adminEmail', 'isAdmin', 'passwordHash', 'passwordSalt', 'hashAlgorithm', 'mustChangeInitialPin', 'sessionTimeoutMinutes', 'createdAt', 'updatedAt']) &&
+        isValidAdminAccount(incoming(), adminUid);
+
+      allow update: if isOwner(adminUid) &&
+        isAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminAccount(incoming(), adminUid) &&
+        incoming().adminUid == existing().adminUid &&
+        incoming().isAdmin == existing().isAdmin &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['passwordHash', 'passwordSalt', 'hashAlgorithm', 'mustChangeInitialPin', 'sessionTimeoutMinutes', 'adminEmail', 'updatedAt']);
+
+      allow delete: if false;
+
+      match /activity/{activityId} {
+        allow get: if isOwner(adminUid) && isAdmin() && isValidId(activityId);
+        allow list: if isOwner(adminUid) && isAdmin();
+
+        allow create: if isOwner(adminUid) &&
+          isAdmin() &&
+          isValidId(activityId) &&
+          incoming().keys().hasAll(['adminUid', 'action', 'details', 'createdAt']) &&
+          incoming().keys().hasOnly(['adminUid', 'action', 'details', 'createdAt']) &&
+          isValidAdminActivity(incoming(), adminUid);
+
+        allow update, delete: if false;
+      }
+    }
+
+    // Creator Knowledge Base (PUBLIC readable by signed-in users via visibility == 'PUBLIC';
+    // PRIVATE & ADMIN_ONLY strictly restricted to verified admins; all mutations admin-only)
+    match /creator_knowledge/{recordId} {
+      allow get: if isValidId(recordId) && (
+        isAdmin() || (isSignedIn() && existing().visibility == 'PUBLIC')
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && resource.data.visibility == 'PUBLIC'
+      );
+
+      allow create: if isAdmin() &&
+        isValidId(recordId) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().keys().hasAll(['title', 'content', 'category', 'visibility', 'tags', 'linkedMediaIds', 'authorUid', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['title', 'content', 'category', 'visibility', 'tags', 'eventDate', 'linkedMediaIds', 'documentName', 'documentText', 'authorUid', 'createdAt', 'updatedAt']) &&
+        isValidCreatorKnowledge(incoming());
+
+      allow update: if isAdmin() &&
+        isValidId(recordId) &&
+        isValidCreatorKnowledge(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'visibility', 'tags', 'eventDate', 'linkedMediaIds', 'documentName', 'documentText', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(recordId);
+    }
+
+    // Creator Media Metadata (PUBLIC readable by signed-in users via visibility == 'PUBLIC';
+    // PRIVATE & ADMIN_ONLY strictly restricted to verified admins; all mutations admin-only)
+    match /creator_media/{mediaId} {
+      allow get: if isValidId(mediaId) && (
+        isAdmin() || (isSignedIn() && existing().visibility == 'PUBLIC')
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && resource.data.visibility == 'PUBLIC'
+      );
+
+      allow create: if isAdmin() &&
+        isValidId(mediaId) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().keys().hasAll(['title', 'caption', 'category', 'visibility', 'downloadUrl', 'mimeType', 'linkedKnowledgeIds', 'authorUid', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['title', 'caption', 'category', 'visibility', 'storagePath', 'downloadUrl', 'mimeType', 'linkedKnowledgeIds', 'authorUid', 'createdAt', 'updatedAt']) &&
+        isValidCreatorMedia(incoming());
+
+      allow update: if isAdmin() &&
+        isValidId(mediaId) &&
+        isValidCreatorMedia(incoming()) &&
+        incoming().authorUid == existing().authorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'caption', 'category', 'visibility', 'storagePath', 'downloadUrl', 'mimeType', 'linkedKnowledgeIds', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(mediaId);
+    }
+
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
-      allow list: if isOwner(userId);
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
 
       allow create: if isOwner(userId) &&
         isValidId(userId) &&

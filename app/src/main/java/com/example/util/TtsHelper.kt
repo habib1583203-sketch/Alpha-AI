@@ -34,7 +34,7 @@ class TtsHelper(context: Context) {
                 !cleanHint.equals("auto", ignoreCase = true) &&
                 !cleanHint.equals("Roman Urdu", ignoreCase = true) &&
                 !cleanHint.equals("Roman Pashto", ignoreCase = true) &&
-                !cleanHint.equals("Mixed Urdu & English", ignoreCase = true)
+                !cleanHint.startsWith("Mixed", ignoreCase = true)
             ) {
                 val matched = SupportedLanguages.findByNameOrCode(cleanHint)
                 if (matched != null) {

@@ -84,6 +84,7 @@ fun ChatScreen(
     onClearTaskHistory: () -> Unit = {},
     onOpenCamera: () -> Unit = {},
     onOpenCreatorInfo: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
     onOpenLiveVoice: () -> Unit,
     onNewChat: () -> Unit
 ) {
@@ -390,6 +391,21 @@ fun ChatScreen(
                                         showFeedbackDialog = true
                                     },
                                     modifier = Modifier.testTag("menu_feedback")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Settings", color = AlphaSoftWhite) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = null,
+                                            tint = AlphaGold
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenSettings()
+                                    },
+                                    modifier = Modifier.testTag("menu_settings")
                                 )
                             }
                         }

@@ -43,6 +43,8 @@ fun SettingsScreen(
     onOpenMemory: () -> Unit = {},
     onOpenTrash: () -> Unit = {},
     onOpenCreatorInfo: () -> Unit = {},
+    showAdminPanelEntry: Boolean = false,
+    onOpenAdminPanel: () -> Unit = {},
     onDeleteAllUserData: () -> Unit = {},
     isNetworkOnline: Boolean = true,
     onBack: () -> Unit
@@ -257,8 +259,18 @@ fun SettingsScreen(
             }
 
             item {
-                SettingsCategoryHeader(title = "Developer & Debug Tools")
+                SettingsCategoryHeader(title = "Developer & Security")
                 ShowDebugTokenCard()
+                if (showAdminPanelEntry) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingsItem(
+                        icon = Icons.Default.AdminPanelSettings,
+                        title = "Admin Panel",
+                        subtitle = "Manage creator knowledge, media library, and security",
+                        onClick = onOpenAdminPanel,
+                        modifier = Modifier.testTag("admin_panel_settings_entry")
+                    )
+                }
             }
 
             item {

@@ -1,0 +1,96 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasBoundOwner() {
+      return firestore.exists(/databases/ai-studio-android-alphaai-9a97a866-c9e8-4d5d-bc92-a0b5b0b065d0/documents/admin_owner/primary);
+    }
+
+    function isBoundOwnerUid() {
+      return isSignedIn() &&
+        hasBoundOwner() &&
+        request.auth.uid == firestore.get(/databases/ai-studio-android-alphaai-9a97a866-c9e8-4d5d-bc92-a0b5b0b065d0/documents/admin_owner/primary).data.ownerUid &&
+        firestore.get(/databases/ai-studio-android-alphaai-9a97a866-c9e8-4d5d-bc92-a0b5b0b065d0/documents/admin_owner/primary).data.isOwnerLocked == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'habib1583203@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() && (
+        !hasBoundOwner() || isBoundOwnerUid()
+      );
+    }
+
+    function isValidStorageFileName(fileName) {
+      return fileName is string &&
+        fileName.size() >= 1 &&
+        fileName.size() <= 180 &&
+        fileName.matches('^[a-zA-Z0-9._\\-]+$') &&
+        !fileName.matches('.*\\.\\..*');
+    }
+
+    function isAllowedCreatorMimeType(contentType) {
+      return contentType is string && (
+        contentType == 'image/jpeg' ||
+        contentType == 'image/jpg' ||
+        contentType == 'image/png' ||
+        contentType == 'image/webp' ||
+        contentType == 'application/pdf' ||
+        contentType == 'text/plain' ||
+        contentType == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+    }
+
+    function isValidCreatorUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 15 * 1024 * 1024 &&
+        isAllowedCreatorMimeType(request.resource.contentType);
+    }
+
+    // Public creator media: readable by signed-in users, writable/deletable only by verified admin
+    match /creator_media/public/{fileName} {
+      allow read: if isSignedIn() && isValidStorageFileName(fileName);
+      allow create, update: if isAdmin() && isValidStorageFileName(fileName) && isValidCreatorUpload();
+      allow delete: if isAdmin() && isValidStorageFileName(fileName);
+    }
+
+    // Private & admin-only creator media: strictly inaccessible to ordinary & unauthenticated users
+    match /creator_media/private/{fileName} {
+      allow read: if isAdmin() && isValidStorageFileName(fileName);
+      allow create, update: if isAdmin() && isValidStorageFileName(fileName) && isValidCreatorUpload();
+      allow delete: if isAdmin() && isValidStorageFileName(fileName);
+    }
+
+    match /creator_media/admin_only/{fileName} {
+      allow read: if isAdmin() && isValidStorageFileName(fileName);
+      allow create, update: if isAdmin() && isValidStorageFileName(fileName) && isValidCreatorUpload();
+      allow delete: if isAdmin() && isValidStorageFileName(fileName);
+    }
+
+    // Per-user isolated uploads
+    match /users/{userId}/uploads/{fileName} {
+      allow read: if isSignedIn() && request.auth.uid == userId && isValidStorageFileName(fileName);
+      allow create, update: if isSignedIn() &&
+        request.auth.uid == userId &&
+        isValidStorageFileName(fileName) &&
+        request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 15 * 1024 * 1024 &&
+        isAllowedCreatorMimeType(request.resource.contentType);
+      allow delete: if isSignedIn() && request.auth.uid == userId && isValidStorageFileName(fileName);
+    }
+  }
+}

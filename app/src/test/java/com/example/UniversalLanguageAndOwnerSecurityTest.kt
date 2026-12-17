@@ -1,0 +1,423 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AlphaDatabase
+import com.example.data.remote.CreatorAdminBackend
+import com.example.data.repository.AiRepository
+import com.example.data.repository.CentralAiOrchestrator
+import com.example.data.repository.IntentType
+import com.example.data.repository.OfflineIntelligenceEngine
+import com.example.model.AdminAccountState
+import com.example.model.AdminActivityEntry
+import com.example.model.AdminKnowledgeRecord
+import com.example.model.AdminMediaRecord
+import com.example.model.AdminUserSummary
+import com.example.model.AppSettings
+import com.example.model.SupportedLanguages
+import com.example.model.VisibilityLevel
+import com.example.ui.navigation.Screen
+import com.example.ui.screens.admin.AdminPanelScreen
+import com.example.ui.screens.creator.CreatorInfoScreen
+import com.example.ui.theme.AlphaAITheme
+import com.example.util.CreatorKnowledgeManager
+import com.example.util.PasswordSecurityHelper
+import com.example.util.TtsHelper
+import com.example.viewmodel.AdminViewModel
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+private class SingleOwnerMockBackend(
+    val authorizedOwnerUid: String = "owner_habib_uid_1",
+    var currentSignedInUid: String? = "owner_habib_uid_1",
+    var currentVerifiedEmail: String? = "habib1583203@gmail.com"
+) : CreatorAdminBackend {
+    var ownerBoundUid: String? = null
+    var storedAccount: AdminAccountState? = null
+    val activities = mutableListOf<AdminActivityEntry>()
+
+    override suspend fun checkServerAdminRole(): Boolean {
+        val uid = currentSignedInUid ?: return false
+        val emailOk = currentVerifiedEmail.equals("habib1583203@gmail.com", ignoreCase = true)
+        if (!emailOk) return false
+        val bound = ownerBoundUid
+        return bound == null || bound == uid
+    }
+
+    override suspend fun verifiedOwnerUid(): String? {
+        return if (checkServerAdminRole()) (ownerBoundUid ?: currentSignedInUid) else null
+    }
+
+    override suspend fun fetchAdminAccountState(): Result<AdminAccountState?> {
+        if (!checkServerAdminRole()) return Result.failure(SecurityException("Permission denied"))
+        return Result.success(storedAccount)
+    }
+
+    override suspend fun saveStrongAdminPassword(
+        newPassword: String,
+        sessionTimeoutMinutes: Int
+    ): Result<AdminAccountState> = upsertPassword(newPassword, sessionTimeoutMinutes, "PASSWORD_SAVED")
+
+    override suspend fun recoverAdminPasswordWithVerifiedOwner(
+        newPassword: String,
+        sessionTimeoutMinutes: Int
+    ): Result<AdminAccountState> = upsertPassword(newPassword, sessionTimeoutMinutes, "ADMIN_PASSWORD_RECOVERED")
+
+    private suspend fun upsertPassword(
+        newPassword: String,
+        sessionTimeoutMinutes: Int,
+        action: String
+    ): Result<AdminAccountState> {
+        if (!checkServerAdminRole()) return Result.failure(SecurityException("Unauthorized UID"))
+        val uid = currentSignedInUid ?: return Result.failure(SecurityException("Not signed in"))
+        if (ownerBoundUid == null) ownerBoundUid = uid
+        val hashed = PasswordSecurityHelper.hashPassword(newPassword)
+        val state = AdminAccountState(
+            adminUid = uid,
+            adminEmail = "habib1583203@gmail.com",
+            isAdmin = true,
+            passwordHash = hashed.hashHex,
+            passwordSalt = hashed.saltHex,
+            hashAlgorithm = hashed.algorithm,
+            mustChangeInitialPin = false,
+            sessionTimeoutMinutes = sessionTimeoutMinutes,
+            updatedAtMs = System.currentTimeMillis(),
+            verifiedOwnerUid = ownerBoundUid!!,
+            ownerLocked = true
+        )
+        storedAccount = state
+        activities.add(0, AdminActivityEntry("act_${activities.size + 1}", action, "Done by $uid", System.currentTimeMillis()))
+        return Result.success(state)
+    }
+
+    override suspend fun fetchRecentActivity(limit: Long) = Result.success(activities.take(limit.toInt()))
+    override suspend fun fetchRegisteredUsers(limit: Long) = Result.success(emptyList<AdminUserSummary>())
+    override suspend fun fetchAllKnowledgeAdmin() = Result.success(emptyList<AdminKnowledgeRecord>())
+    override suspend fun fetchPublicCreatorKnowledge() = Result.success(emptyList<AdminKnowledgeRecord>())
+    override suspend fun saveKnowledgeRecord(record: AdminKnowledgeRecord) = Result.success(record)
+    override suspend fun deleteKnowledgeRecord(recordId: String) = Result.success(Unit)
+    override suspend fun fetchAllMediaAdmin() = Result.success(emptyList<AdminMediaRecord>())
+    override suspend fun fetchPublicCreatorMedia() = Result.success(emptyList<AdminMediaRecord>())
+    override suspend fun uploadCreatorImageAndSave(
+        context: Context,
+        imageUri: Uri,
+        title: String,
+        caption: String,
+        category: String,
+        visibility: VisibilityLevel,
+        linkedKnowledgeIds: List<String>
+    ) = Result.failure<AdminMediaRecord>(UnsupportedOperationException())
+    override suspend fun saveMediaMetadata(record: AdminMediaRecord) = Result.success(record)
+    override suspend fun deleteMediaRecord(media: AdminMediaRecord) = Result.success(Unit)
+    override suspend fun logAdminAction(action: String, details: String) {
+        activities.add(0, AdminActivityEntry("act_${activities.size + 1}", action, details, System.currentTimeMillis()))
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class UniversalLanguageAndOwnerSecurityTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private lateinit var db: AlphaDatabase
+
+    @Before
+    fun setUp() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        db = Room.inMemoryDatabaseBuilder(ctx, AlphaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+        CreatorKnowledgeManager.replaceAdminRecords(emptyList())
+    }
+
+    @Test
+    fun singleOwnerUidLock_blocksSecondaryAccounts_andSupportsVerifiedOwnerRecovery() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val backend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "owner_habib_uid_1",
+            currentVerifiedEmail = "habib1583203@gmail.com"
+        )
+        val vm = AdminViewModel(app).apply { setBackendForTesting(backend) }
+
+        // 1. Owner completes initial setup -> binds owner UID immutably
+        assertTrue(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        assertTrue(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "owner_habib_uid_1"))
+        assertTrue(vm.authenticateSuspend("4515"))
+        assertTrue(vm.completeInitialStrongPasswordSetupSuspend("Habib@Alpha2026!", "Habib@Alpha2026!"))
+        assertEquals("owner_habib_uid_1", backend.ownerBoundUid)
+        assertTrue(vm.isAdminAuthenticated)
+
+        // 2. Account switch to ordinary user or second UID immediately wipes admin privilege & fails closed
+        backend.currentSignedInUid = "alice_ordinary_uid"
+        backend.currentVerifiedEmail = "alice@example.com"
+        assertFalse(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "alice_ordinary_uid"))
+        assertFalse(vm.isServerVerifiedAdmin)
+        assertFalse(vm.isAdminAuthenticated)
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "alice_ordinary_uid"))
+        assertFalse(vm.recoverAdminPasswordWithVerifiedOwnerSuspend("habib1583203@gmail.com", "Hack@Alpha2026!", "Hack@Alpha2026!"))
+
+        // 3. Even a second UID spoofing email check fails backend UID lock
+        backend.currentSignedInUid = "second_uid_hijack"
+        backend.currentVerifiedEmail = "habib1583203@gmail.com"
+        assertFalse(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "second_uid_hijack"))
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "second_uid_hijack"))
+
+        // 4. Legitimate bound owner switches back, forgets password, recovers cleanly via verified owner identity
+        backend.currentSignedInUid = "owner_habib_uid_1"
+        backend.currentVerifiedEmail = "habib1583203@gmail.com"
+        assertTrue(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        assertFalse(vm.recoverAdminPasswordWithVerifiedOwnerSuspend("wrong@example.com", "Habib@New2027!", "Habib@New2027!"))
+        assertTrue(vm.recoverAdminPasswordWithVerifiedOwnerSuspend("habib1583203@gmail.com", "Habib@New2027!", "Habib@New2027!"))
+        assertTrue(vm.isAdminAuthenticated)
+        assertTrue(backend.activities.any { it.action == "ADMIN_PASSWORD_RECOVERED" })
+    }
+
+    @Test
+    fun navRouteGuard_blocksDirectAdminNavigationForOrdinaryUsers() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = AdminViewModel(app).apply {
+            setBackendForTesting(SingleOwnerMockBackend(currentSignedInUid = "ordinary_user", currentVerifiedEmail = "user@example.com"))
+        }
+
+        composeRule.setContent {
+            val navController = rememberNavController()
+            AlphaAITheme {
+                NavHost(navController = navController, startDestination = Screen.AdminPanel.route) {
+                    composable(Screen.Chat.route) {
+                        androidx.compose.material3.Text("Safe Chat Screen")
+                    }
+                    composable(Screen.AdminPanel.route) {
+                        val authorized = vm.isAuthorizedForAdminPanel(true, "ordinary_user")
+                        androidx.compose.runtime.LaunchedEffect(vm.isCheckingRole, authorized) {
+                            if (!vm.isCheckingRole && !authorized) {
+                                navController.navigate(Screen.Chat.route) {
+                                    popUpTo(Screen.AdminPanel.route) { inclusive = true }
+                                }
+                            }
+                        }
+                        if (authorized) {
+                            AdminPanelScreen(viewModel = vm, isUserSignedIn = true, currentUserId = "ordinary_user", onBack = {})
+                        }
+                    }
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Safe Chat Screen").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("Administrator Verification").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun universalResponseLanguage_neverCopiesAdminStorageLanguage_andHandlesCrossLingualRetrieval() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val aiRepo = AiRepository(context)
+        val orchestrator = CentralAiOrchestrator(aiRepo, db.alphaDao(), db.studentDao())
+
+        val urduBio = AdminKnowledgeRecord(
+            id = "urdu_bio",
+            title = "تخلیق کار حبیب اللہ کا تعارف",
+            content = "حبیب اللہ پاکستان سے ایک دسویں جماعت کے کمپیوٹر سائنس کے طالب علم اور اینڈرائیڈ ڈویلپر ہیں۔",
+            visibility = VisibilityLevel.PUBLIC,
+            category = "Biography"
+        )
+        val pashtoProjects = AdminKnowledgeRecord(
+            id = "pashto_proj",
+            title = "د الفا ای آی پروژه",
+            content = "حبيب الله الفا ای آی په کوټلن او جیټ پیک کمپوز کې جوړ کړی دی.",
+            visibility = VisibilityLevel.PUBLIC,
+            category = "Projects"
+        )
+        val englishEducation = AdminKnowledgeRecord(
+            id = "en_edu",
+            title = "Computer Science Studies",
+            content = "Habibullah studies Grade 10 Computer Science focusing on Android architecture and Firebase.",
+            visibility = VisibilityLevel.PUBLIC,
+            category = "Education"
+        )
+        val privateSecret = AdminKnowledgeRecord(
+            id = "priv_secret",
+            title = "Private Home Info",
+            content = "PRIVATE_LEAK_TOKEN_999",
+            visibility = VisibilityLevel.PRIVATE,
+            category = "Personal History"
+        )
+        val adminOnlySecret = AdminKnowledgeRecord(
+            id = "admin_secret",
+            title = "Admin Infrastructure",
+            content = "ADMIN_ONLY_LEAK_TOKEN_888",
+            visibility = VisibilityLevel.ADMIN_ONLY,
+            category = "Notes & Documents"
+        )
+        val allRecords = listOf(urduBio, pashtoProjects, englishEducation, privateSecret, adminOnlySecret)
+        CreatorKnowledgeManager.replaceAdminRecords(allRecords)
+
+        val settings = AppSettings() // default Auto
+
+        // Case A: Knowledge stored in Urdu + User asks in English -> Reply MUST be English + Urdu record retrieved
+        val enQuery = "Tell me about Habibullah's biography and projects."
+        val enRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(enQuery, IntentType.CREATOR_QUERY, allRecords)
+        assertTrue(enRecords.any { it.id == "urdu_bio" })
+        assertTrue(enRecords.none { it.visibility != VisibilityLevel.PUBLIC })
+        val enSystem = aiRepo.buildSystemInstruction(
+            intent = IntentType.CREATOR_QUERY,
+            userPrompt = enQuery,
+            publicCreatorRecords = enRecords
+        )
+        assertTrue(enSystem.contains("MANDATORY RESPONSE LANGUAGE: Reply exclusively in English"))
+        assertTrue(enSystem.contains("Source Language Metadata: Urdu"))
+        assertTrue(enSystem.contains("NEVER copy a record's storage language"))
+        assertFalse(enSystem.contains("PRIVATE_LEAK_TOKEN_999"))
+        assertFalse(enSystem.contains("ADMIN_ONLY_LEAK_TOKEN_888"))
+
+        // Case B: Knowledge stored in English + User asks in Urdu -> Reply MUST be Urdu
+        val urQuery = "حبیب اللہ کی تعلیم اور کمپیوٹر سائنس کے بارے میں بتائیں"
+        assertEquals(IntentType.CREATOR_QUERY, aiRepo.detectIntent(urQuery))
+        val urRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(urQuery, IntentType.CREATOR_QUERY, allRecords)
+        assertTrue(urRecords.any { it.id == "en_edu" })
+        val urSystem = aiRepo.buildSystemInstruction(
+            intent = IntentType.CREATOR_QUERY,
+            userPrompt = urQuery,
+            publicCreatorRecords = urRecords
+        )
+        assertTrue(urSystem.contains("Target Response Language: Urdu"))
+        assertTrue(urSystem.contains("MANDATORY RESPONSE LANGUAGE: Reply exclusively in Urdu"))
+
+        // Case C: Knowledge stored in Urdu + User asks in Pashto -> Reply MUST be Pashto
+        val psQuery = "د حبیب اللہ د ژوند او تعلیم په اړه راته ووایه"
+        assertEquals(IntentType.CREATOR_QUERY, aiRepo.detectIntent(psQuery))
+        val psRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(psQuery, IntentType.CREATOR_QUERY, allRecords)
+        assertTrue(psRecords.any { it.id == "urdu_bio" || it.id == "en_edu" })
+        val psSystem = aiRepo.buildSystemInstruction(
+            intent = IntentType.CREATOR_QUERY,
+            userPrompt = psQuery,
+            publicCreatorRecords = psRecords
+        )
+        assertTrue(psSystem.contains("MANDATORY RESPONSE LANGUAGE: Reply exclusively in Pashto"))
+
+        // Case D: Knowledge stored in Pashto + User asks in English -> Reply MUST be English
+        val enFromPsQuery = "What Kotlin project did Habibullah build?"
+        val enFromPsRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(enFromPsQuery, IntentType.CREATOR_QUERY, allRecords)
+        assertTrue(enFromPsRecords.any { it.id == "pashto_proj" })
+        val enFromPsSystem = aiRepo.buildSystemInstruction(
+            intent = IntentType.CREATOR_QUERY,
+            userPrompt = enFromPsQuery,
+            publicCreatorRecords = enFromPsRecords
+        )
+        assertTrue(enFromPsSystem.contains("Source Language Metadata: Pashto"))
+        assertTrue(enFromPsSystem.contains("MANDATORY RESPONSE LANGUAGE: Reply exclusively in English"))
+
+        // Case E: Roman Urdu & Roman Pashto creator queries
+        assertEquals("ur-roman", SupportedLanguages.detectLanguageProfile("Habibullah kaun hai aur usne Alpha AI kaise banaya?").languageId)
+        assertEquals("ps", SupportedLanguages.detectLanguageProfile("Habibullah sok day aw da Alpha AI cha jor karay?").languageId)
+
+        // Case F: Arabic, Persian, Hindi, Chinese creator queries
+        assertEquals("ar", SupportedLanguages.detectLanguageProfile("من هو حبيب الله وماذا طور؟").languageId)
+        assertEquals("fa", SupportedLanguages.detectLanguageProfile("سازنده آلفا ای آی کیست و چه چیزی ساخته است؟").languageId)
+        assertEquals("hi", SupportedLanguages.detectLanguageProfile("हबीबुल्लाह कौन हैं और उन्होंने क्या बनाया?").languageId)
+        assertEquals("zh", SupportedLanguages.detectLanguageProfile("哈比布拉是谁？他开发了什么应用？").languageId)
+        assertEquals(IntentType.CREATOR_QUERY, aiRepo.detectIntent("谁创造了Alpha AI？哈比布拉学习什么？"))
+
+        // Case G: Mixed-language dominance + preserving proper names/technical terms
+        val engDominantMixed = SupportedLanguages.detectLanguageProfile("Tell me about Habibullah's Kotlin project, yaar please")
+        assertEquals("en", engDominantMixed.languageId)
+        assertTrue(engDominantMixed.isMixed)
+
+        val mixedScriptEnglish = SupportedLanguages.detectLanguageProfile("Tell me about حبیب اللہ and his Android project")
+        assertEquals("en", mixedScriptEnglish.languageId)
+
+        val urduTechMixed = SupportedLanguages.detectLanguageProfile("Habibullah ne Kotlin aur Firebase ke sath kya banaya hai?")
+        assertEquals("ur-en", urduTechMixed.languageId)
+
+        // Case H: Uncertain follow-up inherits last clear user language, while clear switch NEVER gets overridden
+        val historyUrdu = listOf("user" to "حبیب اللہ کون ہیں؟", "assistant" to "وہ الفا اے آئی کے تخلیق کار ہیں۔")
+        val resolvedUncertain = SupportedLanguages.resolveResponseLanguage("Habibullah", historyUrdu)
+        assertTrue(resolvedUncertain.fallbackFromHistory)
+        assertEquals("ur", resolvedUncertain.profile.languageId)
+
+        val resolvedClearSwitch = SupportedLanguages.resolveResponseLanguage("Now explain his education in English please.", historyUrdu)
+        assertFalse(resolvedClearSwitch.fallbackFromHistory)
+        assertEquals("en", resolvedClearSwitch.profile.languageId)
+
+        val ambiguousNoHistory = SupportedLanguages.resolveResponseLanguage("???", emptyList())
+        assertTrue(ambiguousNoHistory.needsClarification)
+
+        // Preferred language setting remains untouched ("Auto")
+        assertEquals(SupportedLanguages.AUTO_OPTION, settings.preferredLanguage)
+    }
+
+    @Test
+    fun offlineMode_ttsHelper_andCreatorInfoScreen_respectUniversalLanguageAndSourceMetadata() = runTest {
+        val urduBio = AdminKnowledgeRecord(
+            id = "urdu_bio_off",
+            title = "تخلیق کار حبیب اللہ",
+            content = "حبیب اللہ پاکستان سے کمپیوٹر سائنس کے طالب علم ہیں۔",
+            visibility = VisibilityLevel.PUBLIC,
+            category = "Biography"
+        )
+        val secretPriv = AdminKnowledgeRecord(
+            id = "priv_off",
+            title = "Hidden Note",
+            content = "DO_NOT_LEAK_OFFLINE_PRIVATE",
+            visibility = VisibilityLevel.PRIVATE,
+            category = "Personal History"
+        )
+        CreatorKnowledgeManager.replaceAdminRecords(listOf(urduBio, secretPriv))
+
+        // Offline AI: Urdu question receives localized Urdu framing + public record; English question retrieves Urdu record transparently with Source badge
+        val offlineEngine = OfflineIntelligenceEngine(db.alphaDao(), db.studentDao())
+        val offlineUrdu = offlineEngine.generateOfflineResponse("حبیب اللہ کون ہیں؟", "u1", memoryEnabled = false)
+        assertTrue(offlineUrdu.answerText.contains("آف لائن مقامی موڈ"))
+        assertFalse(offlineUrdu.answerText.contains("DO_NOT_LEAK_OFFLINE_PRIVATE"))
+
+        val offlineCrossLingual = offlineEngine.generateOfflineResponse("Who is Habibullah?", "u1", memoryEnabled = false)
+        assertTrue(offlineCrossLingual.answerText.contains("Offline Local Intelligence Mode"))
+        assertTrue(offlineCrossLingual.answerText.contains("Source: Urdu"))
+        assertTrue(offlineCrossLingual.answerText.contains("no offline translation model"))
+        assertFalse(offlineCrossLingual.answerText.contains("DO_NOT_LEAK_OFFLINE_PRIVATE"))
+
+        // TtsHelper handles Mixed Roman Pashto & English hint cleanly via text script detection
+        val (ttsLocale, ttsLabel) = TtsHelper.resolveLocaleAndLabel(
+            text = "د حبيب الله پروژه ډېره ښه ده",
+            languageHint = "Mixed Roman Pashto & English"
+        )
+        assertEquals("ps", ttsLocale.language)
+        assertEquals("Pashto", ttsLabel)
+
+        // CreatorInfoScreen displays Source metadata without mutating stored Urdu text
+        composeRule.setContent {
+            AlphaAITheme {
+                CreatorInfoScreen(onBack = {})
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("creator_info_list")
+            .performScrollToNode(hasText("Source: Urdu", substring = true))
+        composeRule.onNodeWithText("Source: Urdu", substring = true).assertIsDisplayed()
+    }
+}

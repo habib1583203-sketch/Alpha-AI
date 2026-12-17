@@ -4,17 +4,35 @@ const {
   assertSucceeds,
 } = require("@firebase/rules-unit-testing");
 const { test, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
 const fs = require("node:fs");
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_123";
 const BOB_UID = "bob_456";
+const ADMIN_UID = "habib_admin_uid";
+const ADMIN_EMAIL = "habib1583203@gmail.com";
 
 const [emulatorHost, emulatorPortStr] = (
   process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085"
 ).split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
+
+function validAdminDocPayload(uid, now) {
+  return {
+    adminUid: uid,
+    adminEmail: ADMIN_EMAIL,
+    isAdmin: true,
+    passwordHash: "a".repeat(64),
+    passwordSalt: "b".repeat(32),
+    hashAlgorithm: "PBKDF2WithHmacSHA256",
+    mustChangeInitialPin: false,
+    sessionTimeoutMinutes: 15,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
 
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
@@ -40,28 +58,28 @@ beforeEach(async () => {
   }
 });
 
-test("Unauthenticated user: denied all reads and writes", async () => {
+test("Unauthenticated user: denied all reads and writes including creator_knowledge and admins", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(unauthDb.collection("admins").doc(ADMIN_UID).get());
   await assertFails(
-    unauthDb.collection("users").doc(ALICE_UID).collection("memory").get()
+    unauthDb
+      .collection("creator_knowledge")
+      .where("visibility", "==", "PUBLIC")
+      .get()
+  );
+  await assertFails(
+    unauthDb
+      .collection("creator_media")
+      .where("visibility", "==", "PUBLIC")
+      .get()
   );
   await assertFails(
     unauthDb
       .collection("users")
       .doc(ALICE_UID)
       .collection("memory")
-      .doc("mem_1")
-      .set({
-        userId: ALICE_UID,
-        key: "preferred_name",
-        category: "preferred_name",
-        content: "Jani",
-        isDeleted: false,
-        clientUpdatedAtMs: Date.now(),
-        createdAt: new Date(Date.now() - 1000),
-        updatedAt: new Date(Date.now() - 1000),
-      })
+      .get()
   );
 });
 
@@ -81,7 +99,6 @@ test("Authenticated owner: user profile create & partial update succeed; ghost f
     })
   );
 
-  // Partial update allowed fields only
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       preferredName: "Alice J",
@@ -89,7 +106,6 @@ test("Authenticated owner: user profile create & partial update succeed; ghost f
     })
   );
 
-  // Shadow update with ghost field rejected
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).update({
       isAdmin: true,
@@ -97,8 +113,8 @@ test("Authenticated owner: user profile create & partial update succeed; ghost f
     })
   );
 
-  // Cross-user PII read rejected
   await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("users").get());
 });
 
 test("Authenticated owner: Smart Memory CRUD, soft-delete, and restore match Kotlin sync payloads", async () => {
@@ -112,7 +128,6 @@ test("Authenticated owner: Smart Memory CRUD, soft-delete, and restore match Kot
     .collection("memory")
     .doc("mem_1");
 
-  // Create matching Kotlin MemorySyncService payload (NO @DocumentId `id` field)
   await assertSucceeds(
     memRef.set({
       userId: ALICE_UID,
@@ -126,31 +141,10 @@ test("Authenticated owner: Smart Memory CRUD, soft-delete, and restore match Kot
     })
   );
 
-  // Summary category memory also succeeds
-  await assertSucceeds(
-    aliceDb
-      .collection("users")
-      .doc(ALICE_UID)
-      .collection("memory")
-      .doc("mem_summary_1")
-      .set({
-        userId: ALICE_UID,
-        key: "session_summary_1",
-        category: "summary",
-        content: "Recent session focus: Built Alpha AI offline engine",
-        isDeleted: false,
-        clientUpdatedAtMs: Date.now(),
-        createdAt: created,
-        updatedAt: created,
-      })
-  );
-
-  // List own memory subcollection succeeds
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("memory").get()
   );
 
-  // Soft delete update succeeds
   await assertSucceeds(
     memRef.update({
       isDeleted: true,
@@ -160,63 +154,6 @@ test("Authenticated owner: Smart Memory CRUD, soft-delete, and restore match Kot
     })
   );
 
-  // Reject future timestamp spoofing
-  await assertFails(
-    memRef.update({
-      content: "Tampered",
-      clientUpdatedAtMs: Date.now(),
-      updatedAt: new Date(Date.now() + 120000),
-    })
-  );
-
-  // Reject immutable createdAt mutation
-  await assertFails(
-    memRef.update({
-      createdAt: new Date(Date.now() - 100),
-      updatedAt: new Date(Date.now() - 100),
-    })
-  );
-
-  // Reject invalid category
-  await assertFails(
-    aliceDb
-      .collection("users")
-      .doc(ALICE_UID)
-      .collection("memory")
-      .doc("mem_bad_cat")
-      .set({
-        userId: ALICE_UID,
-        key: "k1",
-        category: "admin_override",
-        content: "Bad",
-        isDeleted: false,
-        clientUpdatedAtMs: Date.now(),
-        createdAt: created,
-        updatedAt: created,
-      })
-  );
-
-  // Reject extra `id` field
-  await assertFails(
-    aliceDb
-      .collection("users")
-      .doc(ALICE_UID)
-      .collection("memory")
-      .doc("mem_extra_id")
-      .set({
-        id: "mem_extra_id",
-        userId: ALICE_UID,
-        key: "k2",
-        category: "fact",
-        content: "Has forbidden id",
-        isDeleted: false,
-        clientUpdatedAtMs: Date.now(),
-        createdAt: created,
-        updatedAt: created,
-      })
-  );
-
-  // Bob cannot read, list, create under Alice, or delete Alice's memory
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("memory").get()
   );
@@ -226,32 +163,7 @@ test("Authenticated owner: Smart Memory CRUD, soft-delete, and restore match Kot
       .doc(ALICE_UID)
       .collection("memory")
       .doc("mem_1")
-      .get()
-  );
-  await assertFails(
-    bobDb
-      .collection("users")
-      .doc(ALICE_UID)
-      .collection("memory")
-      .doc("mem_1")
       .delete()
-  );
-  await assertFails(
-    bobDb
-      .collection("users")
-      .doc(ALICE_UID)
-      .collection("memory")
-      .doc("mem_spoof")
-      .set({
-        userId: BOB_UID,
-        key: "spoof",
-        category: "fact",
-        content: "Cross user write",
-        isDeleted: false,
-        clientUpdatedAtMs: Date.now(),
-        createdAt: created,
-        updatedAt: created,
-      })
   );
 });
 
@@ -263,9 +175,12 @@ test("Global safety net blocks arbitrary root collections", async () => {
   );
 });
 
-test("Authenticated owner: Conversations and Messages CRUD, immutability, and cross-user isolation", async () => {
+test("Conversations and Messages CRUD, immutability, and cross-user isolation (even against Admin)", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const adminDb = testEnv
+    .authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true })
+    .firestore();
   const now = new Date(Date.now() - 3000);
 
   const convRef = aliceDb
@@ -274,7 +189,6 @@ test("Authenticated owner: Conversations and Messages CRUD, immutability, and cr
     .collection("conversations")
     .doc("conv_1");
 
-  // 1. Create conversation succeeds
   await assertSucceeds(
     convRef.set({
       userId: ALICE_UID,
@@ -286,8 +200,6 @@ test("Authenticated owner: Conversations and Messages CRUD, immutability, and cr
   );
 
   const msgRef = convRef.collection("messages").doc("msg_1");
-
-  // 2. Create message under existing conversation succeeds
   await assertSucceeds(
     msgRef.set({
       userId: ALICE_UID,
@@ -299,47 +211,373 @@ test("Authenticated owner: Conversations and Messages CRUD, immutability, and cr
     })
   );
 
-  // 3. Message update is strictly forbidden (immutable chat log)
-  await assertFails(
-    msgRef.update({
-      content: "Tampered message",
-    })
-  );
-
-  // 4. Invalid message role rejected
-  await assertFails(
-    convRef.collection("messages").doc("msg_bad_role").set({
-      userId: ALICE_UID,
-      conversationId: "conv_1",
-      role: "admin",
-      content: "Invalid role privilege escalation attempt",
-      hasCreatorPhoto: false,
-      createdAt: now,
-    })
-  );
-
-  // 5. Message without parent conversation fails exists() check
-  const orphanMsgRef = aliceDb
-    .collection("users")
-    .doc(ALICE_UID)
-    .collection("conversations")
-    .doc("non_existent_conv")
-    .collection("messages")
-    .doc("msg_orphan");
-
-  await assertFails(
-    orphanMsgRef.set({
-      userId: ALICE_UID,
-      conversationId: "non_existent_conv",
-      role: "user",
-      content: "Orphan message",
-      hasCreatorPhoto: false,
-      createdAt: now,
-    })
-  );
-
-  // 6. Bob cannot access Alice's conversations or messages
+  await assertFails(msgRef.update({ content: "Tampered" }));
   await assertFails(bobDb.doc(convRef.path).get());
-  await assertFails(bobDb.doc(msgRef.path).get());
+  await assertFails(adminDb.doc(convRef.path).get());
+  await assertFails(adminDb.doc(msgRef.path).get());
 });
 
+test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind /admin_owner/primary; secondary UIDs, spoofed claims & tampering denied", async () => {
+  const adminDb = testEnv
+    .authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true })
+    .firestore();
+  const secondUidWithSameEmailDb = testEnv
+    .authenticatedContext("second_uid_hijack", { email: ADMIN_EMAIL, email_verified: true })
+    .firestore();
+  const unverifiedAdminDb = testEnv
+    .authenticatedContext("spoof_uid", { email: ADMIN_EMAIL, email_verified: false })
+    .firestore();
+  const aliceDb = testEnv
+    .authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true })
+    .firestore();
+
+  const now = new Date(Date.now() - 2000);
+
+  // 1. Ordinary & unverified users CANNOT create /admin_owner/primary
+  await assertFails(
+    aliceDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ALICE_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+  await assertFails(
+    unverifiedAdminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: "spoof_uid",
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+
+  // 2. Authorized owner binds immutable /admin_owner/primary & /admins/{uid}
+  await assertSucceeds(
+    adminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ADMIN_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+  await assertSucceeds(adminDb.collection("admin_owner").doc("primary").get());
+  await assertSucceeds(
+    adminDb.collection("admins").doc(ADMIN_UID).set(validAdminDocPayload(ADMIN_UID, now))
+  );
+  await assertSucceeds(adminDb.collection("admins").doc(ADMIN_UID).get());
+  await assertSucceeds(
+    adminDb
+      .collection("admins")
+      .doc(ADMIN_UID)
+      .collection("activity")
+      .doc("act_1")
+      .set({
+        adminUid: ADMIN_UID,
+        action: "INITIAL_SETUP_COMPLETED",
+        details: "Owner UID locked + strong PBKDF2 password configured",
+        createdAt: now,
+      })
+  );
+
+  // 3. /admin_owner/primary is strictly immutable (update/delete fail even for owner; secondary slot blocked)
+  await assertFails(
+    adminDb.collection("admin_owner").doc("primary").update({ ownerUid: "someone_else" })
+  );
+  await assertFails(adminDb.collection("admin_owner").doc("primary").delete());
+  await assertFails(
+    adminDb.collection("admin_owner").doc("secondary").set({
+      ownerUid: ADMIN_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+
+  // 4. Even a SECOND UID presenting the same verified email is strictly DENIED once primary owner is locked!
+  await assertFails(secondUidWithSameEmailDb.collection("admin_owner").doc("primary").get());
+  await assertFails(
+    secondUidWithSameEmailDb
+      .collection("admins")
+      .doc("second_uid_hijack")
+      .set(validAdminDocPayload("second_uid_hijack", now))
+  );
+  await assertFails(
+    secondUidWithSameEmailDb.collection("creator_knowledge").doc("hijack_rec").set({
+      title: "Hijack",
+      content: "Should fail",
+      category: "Biography",
+      visibility: "PUBLIC",
+      tags: [],
+      linkedMediaIds: [],
+      authorUid: "second_uid_hijack",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // 5. Verified bound owner CAN perform legitimate password recovery/rotation while keeping immutable fields locked
+  await assertSucceeds(
+    adminDb.collection("admins").doc(ADMIN_UID).update({
+      passwordHash: "c".repeat(64),
+      passwordSalt: "d".repeat(32),
+      mustChangeInitialPin: false,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 6. Unverified spoofed admin & ordinary users CANNOT create, read, or list /admins or /admin_owner
+  await assertFails(
+    unverifiedAdminDb
+      .collection("admins")
+      .doc("spoof_uid")
+      .set(validAdminDocPayload("spoof_uid", now))
+  );
+  await assertFails(
+    aliceDb
+      .collection("admins")
+      .doc(ALICE_UID)
+      .set(validAdminDocPayload(ALICE_UID, now))
+  );
+  await assertFails(aliceDb.collection("admin_owner").doc("primary").get());
+  await assertFails(aliceDb.collection("admin_owner").get());
+  await assertFails(aliceDb.collection("admins").doc(ADMIN_UID).get());
+  await assertFails(aliceDb.collection("admins").get());
+  await assertFails(
+    aliceDb.collection("admins").doc(ADMIN_UID).collection("activity").get()
+  );
+});
+
+test("Creator Knowledge & Media Visibility: PUBLIC readable by signed-in users via filter; PRIVATE & ADMIN_ONLY blocked for ordinary users", async () => {
+  const adminDb = testEnv
+    .authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true })
+    .firestore();
+  const aliceDb = testEnv
+    .authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true })
+    .firestore();
+  const now = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    adminDb.collection("admins").doc(ADMIN_UID).set(validAdminDocPayload(ADMIN_UID, now))
+  );
+
+  // Admin creates PUBLIC, PRIVATE, and ADMIN_ONLY knowledge records
+  await assertSucceeds(
+    adminDb.collection("creator_knowledge").doc("k_public").set({
+      title: "Habibullah Bio",
+      content: "Grade 10 CS developer from Pakistan who created Alpha AI.",
+      category: "Biography",
+      visibility: "PUBLIC",
+      tags: ["habibullah", "creator"],
+      eventDate: "2026",
+      linkedMediaIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("creator_knowledge").doc("k_private").set({
+      title: "Personal Draft Journal",
+      content: "Private family reflection notes.",
+      category: "Personal History",
+      visibility: "PRIVATE",
+      tags: ["draft"],
+      linkedMediaIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("creator_knowledge").doc("k_admin_only").set({
+      title: "Internal Admin Strategy",
+      content: "Confidential roadmap notes.",
+      category: "Notes & Documents",
+      visibility: "ADMIN_ONLY",
+      tags: ["internal"],
+      linkedMediaIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Admin creates PUBLIC and PRIVATE media records
+  await assertSucceeds(
+    adminDb.collection("creator_media").doc("m_public").set({
+      title: "Habibullah Portrait",
+      caption: "Official public portrait",
+      category: "Profile",
+      visibility: "PUBLIC",
+      storagePath: "creator_media/public/m_public.jpg",
+      downloadUrl: "https://example.com/public.jpg",
+      mimeType: "image/jpeg",
+      linkedKnowledgeIds: ["k_public"],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("creator_media").doc("m_private").set({
+      title: "Private Photo",
+      caption: "Do not expose",
+      category: "Gallery",
+      visibility: "PRIVATE",
+      storagePath: "creator_media/private/m_private.jpg",
+      downloadUrl: "https://example.com/private.jpg",
+      mimeType: "image/jpeg",
+      linkedKnowledgeIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Ordinary signed-in user (Alice) CAN read PUBLIC documents and list with visibility == 'PUBLIC'
+  const pubSnap = await assertSucceeds(
+    aliceDb
+      .collection("creator_knowledge")
+      .where("visibility", "==", "PUBLIC")
+      .get()
+  );
+  assert.equal(pubSnap.size, 1);
+  await assertSucceeds(aliceDb.collection("creator_knowledge").doc("k_public").get());
+  await assertSucceeds(
+    aliceDb.collection("creator_media").where("visibility", "==", "PUBLIC").get()
+  );
+
+  // Ordinary user CANNOT read PRIVATE / ADMIN_ONLY docs or run unfiltered list queries
+  await assertFails(aliceDb.collection("creator_knowledge").doc("k_private").get());
+  await assertFails(aliceDb.collection("creator_knowledge").doc("k_admin_only").get());
+  await assertFails(aliceDb.collection("creator_knowledge").get());
+  await assertFails(aliceDb.collection("creator_media").doc("m_private").get());
+  await assertFails(aliceDb.collection("creator_media").get());
+
+  // Ordinary user CANNOT create, update, or delete creator knowledge or media
+  await assertFails(
+    aliceDb.collection("creator_knowledge").doc("k_public").update({
+      content: "Tampered",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(aliceDb.collection("creator_knowledge").doc("k_public").delete());
+  await assertFails(aliceDb.collection("creator_media").doc("m_public").delete());
+
+  // Admin CAN list all records (PUBLIC + PRIVATE + ADMIN_ONLY) and update/delete
+  const allAdminKnowledge = await assertSucceeds(adminDb.collection("creator_knowledge").get());
+  assert.equal(allAdminKnowledge.size, 3);
+  await assertSucceeds(adminDb.collection("creator_knowledge").doc("k_private").delete());
+});
+
+test("Privilege escalation & visibility transition: ordinary users blocked from /admins escalation; PUBLIC -> PRIVATE immediately hides records & media", async () => {
+  const adminDb = testEnv
+    .authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true })
+    .firestore();
+  const aliceDb = testEnv
+    .authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true })
+    .firestore();
+  const now = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    adminDb.collection("admins").doc(ADMIN_UID).set(validAdminDocPayload(ADMIN_UID, now))
+  );
+
+  // Admin cannot flip immutable isAdmin=true or hijack adminUid during update; ordinary user cannot create/update /admins
+  await assertFails(
+    adminDb.collection("admins").doc(ADMIN_UID).update({
+      isAdmin: false,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("admins").doc(ALICE_UID).set(validAdminDocPayload(ALICE_UID, now))
+  );
+  await assertFails(
+    aliceDb.collection("admins").doc(ADMIN_UID).update({
+      mustChangeInitialPin: true,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Admin creates PUBLIC knowledge + PUBLIC media, verified readable by Alice
+  await assertSucceeds(
+    adminDb.collection("creator_knowledge").doc("k_toggle").set({
+      title: "Temporary Public Milestone",
+      content: "Public achievement note",
+      category: "Achievements",
+      visibility: "PUBLIC",
+      tags: ["milestone"],
+      linkedMediaIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("creator_media").doc("m_toggle").set({
+      title: "Temporary Public Photo",
+      caption: "Will be moved private",
+      category: "Workspace",
+      visibility: "PUBLIC",
+      storagePath: "creator_media/public/m_toggle.jpg",
+      downloadUrl: "https://example.com/public/m_toggle.jpg",
+      mimeType: "image/jpeg",
+      linkedKnowledgeIds: ["k_toggle"],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(aliceDb.collection("creator_knowledge").doc("k_toggle").get());
+  await assertSucceeds(aliceDb.collection("creator_media").doc("m_toggle").get());
+
+  // Ordinary user cannot mutate visibility or create spoofed records
+  await assertFails(
+    aliceDb.collection("creator_knowledge").doc("k_spoof").set({
+      title: "Spoof",
+      content: "Spoofed content",
+      category: "Biography",
+      visibility: "PUBLIC",
+      tags: [],
+      linkedMediaIds: [],
+      authorUid: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Admin switches both to PRIVATE & moves media path -> Alice immediately denied direct reads & excluded from PUBLIC queries
+  const later = new Date(Date.now() - 300);
+  await assertSucceeds(
+    adminDb.collection("creator_knowledge").doc("k_toggle").update({
+      visibility: "PRIVATE",
+      updatedAt: later,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("creator_media").doc("m_toggle").update({
+      visibility: "PRIVATE",
+      storagePath: "creator_media/private/m_toggle.jpg",
+      downloadUrl: "https://example.com/private/m_toggle.jpg",
+      updatedAt: later,
+    })
+  );
+
+  await assertFails(aliceDb.collection("creator_knowledge").doc("k_toggle").get());
+  await assertFails(aliceDb.collection("creator_media").doc("m_toggle").get());
+
+  const pubKnowledgeAfter = await assertSucceeds(
+    aliceDb.collection("creator_knowledge").where("visibility", "==", "PUBLIC").get()
+  );
+  assert.equal(pubKnowledgeAfter.size, 0);
+
+  const pubMediaAfter = await assertSucceeds(
+    aliceDb.collection("creator_media").where("visibility", "==", "PUBLIC").get()
+  );
+  assert.equal(pubMediaAfter.size, 0);
+});

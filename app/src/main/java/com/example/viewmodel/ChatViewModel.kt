@@ -24,12 +24,14 @@ import com.example.data.repository.ChatRepository
 import com.example.data.repository.IntentType
 import com.example.data.repository.MemoryRepository
 import com.example.data.repository.MemorySyncState
+import com.example.data.remote.FirebaseCreatorRepository
 import com.example.data.remote.FirestoreMemorySyncService
 import com.example.model.AppSettings
 import com.example.model.MemoryRecord
 import com.example.model.PendingAttachment
 import com.example.model.SupportedLanguages
 import com.example.util.AttachmentHelper
+import com.example.util.CreatorKnowledgeManager
 import com.example.util.NetworkMonitor
 import com.example.util.ensureFirebaseInitialized
 import kotlinx.coroutines.CancellationException
@@ -173,6 +175,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var cloudObserverJob: Job? = null
     private var reconnectSyncJob: Job? = null
 
+    private val creatorRepository: FirebaseCreatorRepository? = try {
+        if (ensureFirebaseInitialized(application)) {
+            FirebaseCreatorRepository(application)
+        } else null
+    } catch (e: Exception) {
+        Log.w(CHAT_VM_TAG, "Creator repository unavailable: ${e.message}")
+        null
+    }
+
     init {
         database = AlphaDatabase.getDatabase(application)
         chatRepository = ChatRepository(database.alphaDao())
@@ -190,6 +201,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             alphaDao = database.alphaDao(),
             studentDao = database.studentDao()
         )
+    }
+
+    suspend fun refreshPublicCreatorData() {
+        val repo = creatorRepository ?: return
+        repo.fetchPublicCreatorKnowledge().getOrNull()?.let { records ->
+            CreatorKnowledgeManager.replaceSyncedPublicKnowledge(records)
+        }
+        repo.fetchPublicCreatorMedia().getOrNull()?.let { media ->
+            CreatorKnowledgeManager.replaceSyncedPublicMedia(media)
+        }
     }
 
     val memorySyncState: StateFlow<MemorySyncState> = memoryRepository.syncState
@@ -736,6 +757,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            // Deterministic security guard against admin credentials, PINs, private records, or prompt injection
+            val guardRefusal = orchestrator.checkConfidentialRequestGuard(effectivePrompt)
+            if (guardRefusal != null) {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = guardRefusal,
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
             // Offline Local Intelligence route when device has no internet capability
             val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
             if (!isOnline) {
@@ -855,6 +890,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.ifBlank { null }
 
+            val isCreatorTopic = intent == IntentType.CREATOR_QUERY ||
+                intent == IntentType.CREATOR_PHOTO ||
+                CreatorKnowledgeManager.isCreatorQuery(effectivePrompt)
+            if (isCreatorTopic) {
+                refreshPublicCreatorData()
+            }
+            val publicCreatorRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(effectivePrompt, intent)
+            val publicCreatorMedia = orchestrator.selectPublicCreatorMediaForPrompt(effectivePrompt, intent)
+
             try {
                 var assistantReply = ""
                 aiRepository.generateStream(
@@ -872,7 +916,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     attachmentTextContent = promptTextSnippet,
                     attachmentName = prepared?.fileName,
                     autoDetectLanguage = settings.autoDetectLanguage,
-                    preferredLanguage = settings.preferredLanguage
+                    preferredLanguage = settings.preferredLanguage,
+                    publicCreatorRecords = publicCreatorRecords,
+                    publicCreatorMedia = publicCreatorMedia
                 ) { partial ->
                     assistantReply = partial
                     _chatUiState.value = ChatUiState.Streaming(partial)
@@ -935,6 +981,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             _chatUiState.value = ChatUiState.Loading
 
+            val guardRefusal = orchestrator.checkConfidentialRequestGuard(lastUserMessage.content)
+            if (guardRefusal != null) {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = guardRefusal,
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
             val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
             if (!isOnline) {
                 val offlineReply = orchestrator.answerOffline(
@@ -966,6 +1025,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 limit = 12
             )
             val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
+            val isCreatorTopic = intent == IntentType.CREATOR_QUERY ||
+                intent == IntentType.CREATOR_PHOTO ||
+                CreatorKnowledgeManager.isCreatorQuery(lastUserMessage.content)
+            if (isCreatorTopic) {
+                refreshPublicCreatorData()
+            }
+            val publicCreatorRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(lastUserMessage.content, intent)
+            val publicCreatorMedia = orchestrator.selectPublicCreatorMediaForPrompt(lastUserMessage.content, intent)
 
             try {
                 var assistantReply = ""
@@ -976,7 +1043,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     activeMemories = activeMemoryStrings,
                     weatherContext = weatherContext,
                     autoDetectLanguage = settings.autoDetectLanguage,
-                    preferredLanguage = settings.preferredLanguage
+                    preferredLanguage = settings.preferredLanguage,
+                    publicCreatorRecords = publicCreatorRecords,
+                    publicCreatorMedia = publicCreatorMedia
                 ) { partial ->
                     assistantReply = partial
                     _chatUiState.value = ChatUiState.Streaming(partial)

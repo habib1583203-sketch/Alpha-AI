@@ -4,6 +4,8 @@ import com.example.data.local.AlphaDao
 import com.example.data.local.MemoryEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.StudentDao
+import com.example.model.SupportedLanguages
+import com.example.util.CreatorKnowledgeManager
 import com.example.util.TimeService
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -29,7 +31,17 @@ class OfflineIntelligenceEngine(
     ): OfflineReply {
         val trimmed = query.trim()
         val lower = trimmed.lowercase()
+
+        if (CreatorKnowledgeManager.isSecretOrAdminQuery(trimmed)) {
+            return OfflineReply(answerText = CreatorKnowledgeManager.getSecretRefusalResponse())
+        }
+
+        val userProfile = SupportedLanguages.detectLanguageProfile(trimmed)
         val tokens = extractQueryTokens(trimmed)
+        val isCreatorTopic = CreatorKnowledgeManager.isCreatorQuery(trimmed)
+        val publicCreatorRecords = if (isCreatorTopic) {
+            CreatorKnowledgeManager.selectRelevantPublicRecords(trimmed, limit = 6)
+        } else emptyList()
 
         val timeAnswer = resolveOfflineClockOrDate(trimmed, lower)
         val preferredName = if (memoryEnabled) {
@@ -63,16 +75,29 @@ class OfflineIntelligenceEngine(
         val asksCodeRun = lower.contains("run code") || lower.contains("execute code")
 
         val totalMatches = matchedMemories.size + matchedMessages.size + matchedNotes.size +
-            flashcards.size + planItems.size + matchedFiles.size
+            flashcards.size + planItems.size + matchedFiles.size + publicCreatorRecords.size
 
         val sb = StringBuilder()
-        sb.append("**Offline Local Intelligence Mode**\n")
-        if (!preferredName.isNullOrBlank()) {
-            sb.append("Hi $preferredName — your device appears offline right now. ")
-        } else {
-            sb.append("Your device is offline right now. ")
+        appendLocalizedOfflineIntro(sb, userProfile.languageId, userProfile.isRomanized, preferredName)
+
+        if (publicCreatorRecords.isNotEmpty()) {
+            sb.append(localizedCreatorHeading(userProfile.languageId, userProfile.isRomanized)).append("\n")
+            var anyCrossLingualSource = false
+            publicCreatorRecords.forEach { rec ->
+                val srcLang = CreatorKnowledgeManager.detectRecordSourceLanguage(rec)
+                if (!srcLang.equals(userProfile.displayName, ignoreCase = true) &&
+                    !(userProfile.languageId == "ur-en" && srcLang == "English")
+                ) {
+                    anyCrossLingualSource = true
+                }
+                val datePart = if (rec.eventDate.isNotBlank()) " • ${rec.eventDate}" else ""
+                sb.append("- **${rec.title}** [${rec.category} | Source: $srcLang$datePart]: ${rec.content}\n")
+            }
+            if (anyCrossLingualSource) {
+                sb.append(localizedCrossLingualOfflineNote(userProfile.languageId, userProfile.isRomanized)).append("\n")
+            }
+            sb.append("\n")
         }
-        sb.append("I searched your private on-device Room storage (no cloud Gemini model or local LLM weights are available offline).\n\n")
 
         if (timeAnswer != null) {
             sb.append("**[Local Clock]**\n")
@@ -200,13 +225,75 @@ class OfflineIntelligenceEngine(
             val hits = alphaDao.searchMessagesOnce(term, userId, limit = 6)
             for (hit in hits) {
                 if (hit.content.trim() == originalQuery.trim()) continue
-                if (hit.content.startsWith("**Offline Local Intelligence Mode**")) continue
+                if (hit.content.startsWith("**Offline Local Intelligence Mode**") ||
+                    hit.content.startsWith("**آف لائن مقامی موڈ**") ||
+                    hit.content.startsWith("**آف لائن لوکل موڈ**")
+                ) continue
                 collected.putIfAbsent(hit.id, hit)
                 if (collected.size >= 4) break
             }
             if (collected.size >= 4) break
         }
         return collected.values.toList()
+    }
+
+    private fun appendLocalizedOfflineIntro(
+        sb: StringBuilder,
+        languageId: String,
+        isRomanized: Boolean,
+        preferredName: String?
+    ) {
+        when {
+            languageId == "ur" -> {
+                sb.append("**آف لائن مقامی موڈ**\n")
+                val greet = if (!preferredName.isNullOrBlank()) "سلام $preferredName — " else ""
+                sb.append("${greet}اس وقت انٹرنیٹ دستیاب نہیں ہے۔ میں نے آپ کے محفوظ شدہ مقامی ریکارڈز (Room) میں تلاش کی ہے (آف لائن کلاؤڈ ماڈل دستیاب نہیں ہوتا)۔\n\n")
+            }
+            languageId == "ur-roman" || languageId == "ur-en" -> {
+                sb.append("**آف لائن لوکل موڈ (Offline Mode)**\n")
+                val greet = if (!preferredName.isNullOrBlank()) "Salam $preferredName — " else ""
+                sb.append("${greet}Abhi device offline hai. Maine aap ke on-device Room storage mein talash ki hai (offline mein cloud Gemini model available nahi hota).\n\n")
+            }
+            languageId == "ps" && !isRomanized -> {
+                sb.append("**آف لائن مقامی موڈ**\n")
+                val greet = if (!preferredName.isNullOrBlank()) "سلام $preferredName — " else ""
+                sb.append("${greet}دا مهال انټرنیټ نشته. ما ستاسو په محلي ذخیره کې پلټنه وکړه (آفلاین کلاوډ ماډل نشته).\n\n")
+            }
+            languageId == "ps" && isRomanized -> {
+                sb.append("**آف لائن لوکل موڈ (Offline Mode)**\n")
+                val greet = if (!preferredName.isNullOrBlank()) "Salam $preferredName — " else ""
+                sb.append("${greet}Os internet nishta. Ma staso pa on-device Room storage ke palatana okra.\n\n")
+            }
+            else -> {
+                sb.append("**Offline Local Intelligence Mode**\n")
+                if (!preferredName.isNullOrBlank()) {
+                    sb.append("Hi $preferredName — your device appears offline right now. ")
+                } else {
+                    sb.append("Your device is offline right now. ")
+                }
+                sb.append("I searched your private on-device Room storage (no cloud Gemini model or local LLM weights are available offline).\n\n")
+            }
+        }
+    }
+
+    private fun localizedCreatorHeading(languageId: String, isRomanized: Boolean): String {
+        return when {
+            languageId == "ur" -> "**[تخلیق کار حبیب اللہ کے بارے میں منظور شدہ عوامی معلومات]**"
+            languageId == "ur-roman" || languageId == "ur-en" -> "**[Habibullah ke baray mein Public Malumat]**"
+            languageId == "ps" && !isRomanized -> "**[د جوړونکی حبيب الله په اړه عامه مالومات]**"
+            languageId == "ps" && isRomanized -> "**[Da Habibullah pa bara ke Public Malumat]**"
+            else -> "**[Approved Public Creator Knowledge]**"
+        }
+    }
+
+    private fun localizedCrossLingualOfflineNote(languageId: String, isRomanized: Boolean): String {
+        return when {
+            languageId == "ur" -> "_نوٹ: آف لائن موڈ میں خودکار ترجمہ ماڈل دستیاب نہیں، اس لیے تصدیق شدہ اصل ریکارڈ دکھایا گیا ہے۔ آن لائن ہونے پر آپ کی زبان میں پورا ترجمہ و جواب مل جائے گا۔_"
+            languageId == "ur-roman" || languageId == "ur-en" -> "_Note: Offline mein neural translator available nahi hota, is liye verified source text dikhaya gaya hai. Online aate hi aap ki zaban mein jawab mil jaye ga._"
+            languageId == "ps" && !isRomanized -> "_یادونه: په آفلاین حالت کې ژباړونکی ماډل نشته، نو اصلي تایید شوی متن ښودل شوی دی. آنلاین کېدو سره به ستاسو په ژبه ځواب درکړل شي._"
+            languageId == "ps" && isRomanized -> "_Note: Offline ke translator nishta, no verified source text khkaray shaway day._"
+            else -> "_Note: Stored in source language; no offline translation model is bundled locally, so verified source facts are shown transparently until reconnected._"
+        }
     }
 
     private data class NoteMatchCandidate(
@@ -227,9 +314,9 @@ class OfflineIntelligenceEngine(
 
     private fun extractQueryTokens(query: String): List<String> {
         return query.lowercase()
-            .replace(Regex("[^a-z0-9\\u0600-\\u06ff\\s]"), " ")
+            .replace(Regex("[^a-z0-9\\u0600-\\u06ff\\u0900-\\u097f\\u4e00-\\u9fff\\s]"), " ")
             .split(Regex("\\s+"))
-            .filter { it.length >= 3 && it !in STOP_WORDS }
+            .filter { it.length >= 2 && it !in STOP_WORDS }
             .distinct()
     }
 

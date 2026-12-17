@@ -37,7 +37,7 @@ fun CreatorPhotoCard(
             .border(
                 width = 1.dp,
                 brush = Brush.horizontalGradient(
-                    colors = listOf(AlphaElectricBlue, AlphaElectricBlueLight.copy(alpha = 0.5f))
+                    colors = listOf(AlphaGold, AlphaChampagneGold.copy(alpha = 0.5f))
                 ),
                 shape = RoundedCornerShape(16.dp)
             ),
@@ -49,13 +49,12 @@ fun CreatorPhotoCard(
                 .fillMaxWidth()
                 .padding(12.dp)
         ) {
-            // Prominent Full Approved Creator Photograph
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(250.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .border(1.5.dp, AlphaElectricBlue.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .border(1.5.dp, AlphaGold.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
                     .background(AlphaSurfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
@@ -69,7 +68,6 @@ fun CreatorPhotoCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Creator Title & Verified Badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -87,7 +85,7 @@ fun CreatorPhotoCard(
                         Icon(
                             imageVector = Icons.Default.CheckCircle,
                             contentDescription = "Verified Creator",
-                            tint = AlphaElectricBlueLight,
+                            tint = AlphaChampagneGold,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -97,7 +95,7 @@ fun CreatorPhotoCard(
                     Text(
                         text = "Creator & Developer of Alpha AI • ${creatorInfo.country} (${creatorInfo.background})",
                         style = MaterialTheme.typography.bodySmall,
-                        color = AlphaElectricBlueLight,
+                        color = AlphaChampagneGold,
                         fontWeight = FontWeight.Medium,
                         fontSize = 12.sp
                     )
@@ -108,7 +106,6 @@ fun CreatorPhotoCard(
             HorizontalDivider(color = AlphaOutline.copy(alpha = 0.5f), thickness = 0.8.dp)
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Badges row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -125,7 +122,7 @@ fun CreatorPhotoCard(
                         Icon(
                             imageVector = Icons.Default.School,
                             contentDescription = null,
-                            tint = AlphaElectricBlue,
+                            tint = AlphaGold,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
@@ -150,7 +147,7 @@ fun CreatorPhotoCard(
                             Icon(
                                 imageVector = Icons.Default.Star,
                                 contentDescription = null,
-                                tint = AlphaWarning,
+                                tint = AlphaGold,
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))

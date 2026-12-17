@@ -16,7 +16,16 @@ data class LanguageDetectionProfile(
     val bcp47Tag: String,
     val isRomanized: Boolean = false,
     val isMixed: Boolean = false,
-    val isSupported: Boolean = true
+    val isSupported: Boolean = true,
+    val isUncertain: Boolean = false,
+    val dominantLanguageId: String = languageId
+)
+
+data class ResolvedResponseLanguage(
+    val profile: LanguageDetectionProfile,
+    val fallbackFromHistory: Boolean = false,
+    val needsClarification: Boolean = false,
+    val targetInstructionLabel: String = profile.displayName
 )
 
 object SupportedLanguages {
@@ -88,9 +97,26 @@ object SupportedLanguages {
     fun detectLanguageProfile(text: String): LanguageDetectionProfile {
         val trimmed = text.trim()
         if (trimmed.isBlank()) {
-            return LanguageDetectionProfile("en", "English", "en-US")
+            return LanguageDetectionProfile("en", "English", "en-US", isUncertain = true)
         }
         val lower = trimmed.lowercase()
+
+        // 0. Uncertain / punctuation-only / bare-name / ultra-ambiguous tokens
+        val hasAnyLetter = trimmed.any { it.isLetter() }
+        if (!hasAnyLetter) {
+            return LanguageDetectionProfile("en", "English", "en-US", isUncertain = true)
+        }
+        val rawTokens = lower.split(Regex("[\\s,.!?؛،'\"():;\\-]+")).filter { it.isNotBlank() }
+        val ultraAmbiguousSingleTokens = setOf("ok", "okay", "k", "yes", "no", "hmm", "hm", "salam", "salaam", "سلام", "habibullah", "habib", "alpha", "more", "info", "details")
+        if (rawTokens.size == 1 && rawTokens.first() in ultraAmbiguousSingleTokens) {
+            val langId = if (rawTokens.first() == "سلام") "ur" else "en"
+            val name = if (langId == "ur") "Urdu" else "English"
+            val tag = if (langId == "ur") "ur-PK" else "en-US"
+            return LanguageDetectionProfile(langId, name, tag, isUncertain = true)
+        }
+        if (rawTokens.size == 2 && rawTokens.all { it in setOf("habibullah", "alpha", "ai", "more", "info", "details", "ok", "yes") }) {
+            return LanguageDetectionProfile("en", "English", "en-US", isUncertain = true)
+        }
 
         // 1. Distinct East/South/Southeast Asian & European non-Latin scripts
         val hasHangul = trimmed.any { it in '\uAC00'..'\uD7AF' || it in '\u1100'..'\u11FF' || it in '\u3130'..'\u318F' }
@@ -125,16 +151,37 @@ object SupportedLanguages {
         }
 
         // Perso-Arabic script: Pashto vs Urdu vs Persian (Farsi) vs Shahmukhi Punjabi vs Arabic
-        val hasArabicBlock = trimmed.any { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' }
+        // Mixed-script safeguard: do not let a single embedded Arabic-script proper noun (e.g. "Tell me about حبیب اللہ")
+        // override a clearly English/Latin sentence frame.
+        val arabicScriptCount = trimmed.count { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' }
+        val latinLetterCount = trimmed.count { it in 'a'..'z' || it in 'A'..'Z' }
+        val latinWordsPrecheck = lower.split(Regex("[\\s,.!?؛،'\"():;]+")).filter { it.isNotBlank() }.toSet()
+        val englishFrameWords = setOf(
+            "who", "what", "where", "when", "why", "how", "tell", "explain", "describe", "about",
+            "is", "are", "was", "were", "did", "does", "can", "could", "would", "please",
+            "summary", "projects", "project", "education", "biography", "history", "creator"
+        )
+        val englishFrameHits = latinWordsPrecheck.count { it in englishFrameWords }
+        val hasArabicBlock = arabicScriptCount > 0 &&
+            !(latinLetterCount > arabicScriptCount * 2 && englishFrameHits >= 2)
         if (hasArabicBlock) {
+            val isMixedWithLatin = latinLetterCount >= 4
+            val arabicTokens = lower.split(Regex("[\\s,.!?؛،'\"():;\\-]+")).filter { it.isNotBlank() }.toSet()
             val pashtoChars = setOf('ټ', 'څ', 'ځ', 'ډ', 'ړ', 'ږ', 'ښ', 'ګ', 'ڼ', 'ې', 'ۍ')
-            val pashtoWords = listOf("پښتو", "څنګه", "ستاسو", "زما", "زه ", "یم", "کوي", "ژباړه", "مرسته")
-            if (trimmed.any { it in pashtoChars } || pashtoWords.any { lower.contains(it) }) {
-                return LanguageDetectionProfile("ps", "Pashto", "ps-AF")
+            val pashtoTokenWords = setOf(
+                "پښتو", "څنګه", "ستاسو", "زما", "زه", "یم", "کوي", "ژباړه", "مرسته",
+                "جوړ", "چا", "خپل", "ژوند", "پوهنه", "اړه", "راته", "ووایه", "د", "په"
+            )
+            val pashtoScore = arabicTokens.count { it in pashtoTokenWords }
+            val hasUniquePashtoToken = arabicTokens.any {
+                it in setOf("پښتو", "څنګه", "ستاسو", "زما", "زه", "یم", "کوي", "ژباړه", "مرسته", "جوړ", "چا", "خپل", "ژوند", "پوهنه", "راته", "ووایه")
+            }
+            if (trimmed.any { it in pashtoChars } || hasUniquePashtoToken || pashtoScore >= 2) {
+                return LanguageDetectionProfile("ps", "Pashto", "ps-AF", isMixed = isMixedWithLatin)
             }
 
             val urduChars = setOf('ٹ', 'ڈ', 'ڑ', 'ے', 'ں', 'ھ')
-            val urduWords = listOf("اردو", "کیسے", "ہیں", "ہوں", "میرا", "میری", "آپ", "بہت", "کیا", "نہیں", "گیا", "اچھا", "ترجمہ", "کریں", "مجھے", "تم", "گزرا")
+            val urduWords = listOf("اردو", "کیسے", "ہیں", "ہوں", "میرا", "میری", "آپ", "بہت", "کیا", "نہیں", "گیا", "اچھا", "ترجمہ", "کریں", "مجھے", "تم", "گزرا", "بتائیں", "تعلیم")
             if (trimmed.any { it in urduChars } || urduWords.any { lower.contains(it) }) {
                 return LanguageDetectionProfile("ur", "Urdu", "ur-PK")
             }
@@ -199,57 +246,81 @@ object SupportedLanguages {
         }
 
         // Roman Pashto & Mixed Pashto-English (evaluated before Roman Urdu so Pashto particles like "da", "pa", "ke", "ma rata" aren't misclassified)
+        val englishStructureWords = setOf(
+            "who", "what", "where", "when", "why", "how", "tell", "explain", "describe", "about",
+            "is", "are", "was", "were", "did", "does", "do", "can", "could", "would", "please",
+            "the", "and", "with", "from", "for", "his", "her", "their", "you", "me", "give", "show"
+        )
+        val englishStrongWords = setOf(
+            "project", "projects", "code", "kotlin", "android", "function", "database", "firebase", "error",
+            "debug", "algorithm", "software", "explain", "summary", "schedule", "meeting",
+            "feeling", "today", "actually", "because", "understand", "learning", "weekend",
+            "career", "interview", "presentation", "design", "architecture", "server", "translate"
+        )
+        val englishStructureHits = words.count { it in englishStructureWords }
+        val englishStrongHits = words.count { it in englishStrongWords }
+
         val pashtoUniqueMarkers = setOf(
-            "tsanga", "sanga", "zama", "staso", "pukhto", "pakhto", "pashto", "wrora", "yarana",
+            "tsanga", "sanga", "zama", "zma", "staso", "sta", "pukhto", "pakhto", "pashto", "wrora", "yarana",
             "manana", "rata", "mata", "warta", "raka", "warka", "asana", "karray", "karay",
-            "poh", "pohigam", "shaway", "shwa", "munga", "mung", "taso", "tsok", "walay", "wale",
-            "kawa", "kawi", "woko", "wokra", "khair"
+            "poh", "pohigam", "shaway", "shwa", "munga", "mung", "taso", "tsok", "sok", "walay", "wale",
+            "kawa", "kawi", "kaway", "woko", "wokra", "khair", "waya", "owaya", "khpal", "pezhani",
+            "malumat", "charta", "zdakra", "zdakre", "jore", "jorawe", "khabara"
         )
         val pashtoSupportMarkers = setOf(
-            "da", "pa", "ke", "ma", "ta", "ka", "de", "day", "kha", "der", "ye", "yam", "ba", "sta", "jor"
+            "da", "pa", "ke", "ma", "ta", "ka", "de", "day", "kha", "der", "ye", "yam", "ba", "jor", "zda", "os", "umar"
         )
         val pashtoPhraseHit = lower.contains("tsanga ye") || lower.contains("sanga ye") ||
             lower.contains("kha yam") || lower.contains("der kha") || lower.contains("pa khair") ||
-            lower.contains("cha jor karay") || lower.contains("ma rata") || lower.contains("ta rata") ||
+            lower.contains("cha jor karay") || lower.contains("tsok jor") || lower.contains("ma rata") || lower.contains("ta rata") ||
             lower.contains("pa asana") || lower.contains("pa pashto") || lower.contains("pa pukhto") ||
             lower.contains("pa pakhto") || Regex("\\bda\\b.+\\bke\\b").containsMatchIn(lower)
         val uniquePashtoHits = words.count { it in pashtoUniqueMarkers }
         val totalPashtoHits = uniquePashtoHits + words.count { it in pashtoSupportMarkers }
-        val pashtoRomanHit = pashtoPhraseHit || (uniquePashtoHits >= 1 && totalPashtoHits >= 2)
+        val pashtoRomanHit = pashtoPhraseHit || (uniquePashtoHits >= 1 && (totalPashtoHits >= 2 || uniquePashtoHits >= 2))
         if (pashtoRomanHit) {
-            val englishStrongWords = setOf(
-                "project", "code", "kotlin", "android", "function", "database", "firebase", "error",
-                "debug", "algorithm", "software", "explain", "summary", "schedule", "meeting",
-                "feeling", "today", "actually", "because", "understand", "learning", "weekend",
-                "career", "interview", "presentation", "design", "architecture", "server", "translate"
-            )
-            val isMixed = words.count { it in englishStrongWords } >= 1 && words.size >= 4
+            if (englishStructureHits >= 3 && uniquePashtoHits <= 1 && !pashtoPhraseHit) {
+                return LanguageDetectionProfile(
+                    languageId = "en",
+                    displayName = "English",
+                    bcp47Tag = "en-US",
+                    isMixed = true,
+                    dominantLanguageId = "en"
+                )
+            }
+            val isMixed = (englishStrongHits >= 1 || englishStructureHits >= 2) && words.size >= 4
             val label = if (isMixed) "Mixed Roman Pashto & English" else "Roman Pashto"
             return LanguageDetectionProfile("ps", label, "ps-AF", isRomanized = true, isMixed = isMixed)
         }
 
         // Roman Urdu & Mixed Urdu-English
         val romanUrduMarkers = setOf(
-            "kya", "kyu", "kyun", "hai", "hain", "ho", "hun", "hoon", "yaar", "yar", "bhai", "jani",
+            "kya", "kyu", "kyun", "kyunki", "hai", "hain", "ho", "hun", "hoon", "yaar", "yar", "bhai", "jani",
             "kaise", "kese", "kesa", "theek", "thik", "nahi", "nhi", "ni", "karo", "karna", "krna",
             "batao", "btao", "acha", "accha", "bohat", "boht", "bahut", "samajh", "smjh", "mazak",
             "gapshup", "gupshup", "dil", "udaas", "khush", "pareshan", "tum", "aap", "ap", "mera",
             "meri", "mere", "hum", "mein", "main", "aur", "lekin", "magar", "phir", "fir", "abhi",
             "kal", "aaj", "subah", "raat", "waqt", "mausam", "barish", "kisne", "kiski", "uska",
             "uski", "bhejo", "dikhao", "chahiye", "chahie", "lagao", "sunao", "zindagi", "dost",
-            "tarjuma", "iska", "iski"
+            "tarjuma", "iska", "iski", "kaun", "kon", "banaya", "bnaya", "banai", "baray", "bare",
+            "mutaliq", "mutalliq", "umar", "umr", "parhta", "padhta", "kahan", "rehta", "kaam",
+            "likho", "samjhao", "kaunsa", "kitni", "kitne", "kuch", "sab", "pehle", "baad",
+            "sath", "saath", "wala", "wale", "wali", "apne", "apna", "apni"
         )
         val romanUrduHits = words.count { it in romanUrduMarkers }
         if (romanUrduHits >= 1) {
-            val englishStrongWords = setOf(
-                "project", "code", "kotlin", "android", "function", "database", "firebase", "error",
-                "debug", "algorithm", "software", "explain", "summary", "schedule", "meeting",
-                "feeling", "today", "actually", "because", "understand", "learning", "weekend",
-                "career", "interview", "presentation", "design", "architecture", "server", "translate"
-            )
-            val englishHits = words.count { it in englishStrongWords }
-            return if (englishHits >= 1 && words.size >= 4) {
-                LanguageDetectionProfile("ur-en", "Mixed Urdu & English", "ur-PK", isRomanized = true, isMixed = true)
+            // If user wrote an English-dominant sentence with 1 casual Urdu particle (e.g., "Tell me about Habibullah's Kotlin project, yaar please")
+            if (englishStructureHits >= 3 && romanUrduHits == 1) {
+                return LanguageDetectionProfile(
+                    languageId = "en",
+                    displayName = "English",
+                    bcp47Tag = "en-US",
+                    isMixed = true,
+                    dominantLanguageId = "en"
+                )
+            }
+            return if ((englishStrongHits >= 1 || englishStructureHits >= 2) && words.size >= 4) {
+                LanguageDetectionProfile("ur-en", "Mixed Urdu & English", "ur-PK", isRomanized = true, isMixed = true, dominantLanguageId = "ur-en")
             } else {
                 LanguageDetectionProfile("ur-roman", "Roman Urdu", "ur-PK", isRomanized = true)
             }
@@ -301,5 +372,59 @@ object SupportedLanguages {
         }
 
         return LanguageDetectionProfile("en", "English", "en-US")
+    }
+
+    /**
+     * Resolves the response language strictly from the latest user message.
+     * - Clear latest user messages ALWAYS override any earlier conversation turns or stored data language.
+     * - Only if the latest message is genuinely uncertain (e.g. punctuation, bare name, ambiguous single token),
+     *   falls back to the most recent clear user message in history or marks clarification needed.
+     */
+    fun resolveResponseLanguage(
+        latestUserMessage: String,
+        recentHistory: List<Pair<String, String>> = emptyList()
+    ): ResolvedResponseLanguage {
+        val latestProfile = detectLanguageProfile(latestUserMessage)
+        if (!latestProfile.isUncertain) {
+            return ResolvedResponseLanguage(
+                profile = latestProfile,
+                fallbackFromHistory = false,
+                needsClarification = false,
+                targetInstructionLabel = formatTargetInstructionLabel(latestProfile)
+            )
+        }
+
+        val previousClearUserProfile = recentHistory
+            .asReversed()
+            .firstOrNull { (role, text) ->
+                role == "user" && text.isNotBlank() && !detectLanguageProfile(text).isUncertain
+            }
+            ?.let { (_, text) -> detectLanguageProfile(text) }
+
+        if (previousClearUserProfile != null) {
+            return ResolvedResponseLanguage(
+                profile = previousClearUserProfile,
+                fallbackFromHistory = true,
+                needsClarification = false,
+                targetInstructionLabel = formatTargetInstructionLabel(previousClearUserProfile)
+            )
+        }
+
+        return ResolvedResponseLanguage(
+            profile = latestProfile,
+            fallbackFromHistory = false,
+            needsClarification = true,
+            targetInstructionLabel = formatTargetInstructionLabel(latestProfile)
+        )
+    }
+
+    private fun formatTargetInstructionLabel(profile: LanguageDetectionProfile): String {
+        return when {
+            profile.languageId == "ur-en" -> "Mixed Urdu & English (natural conversational blend)"
+            profile.languageId == "ur-roman" -> "Roman Urdu"
+            profile.languageId == "ps" && profile.isRomanized -> "Roman Pashto"
+            profile.languageId == "en" && profile.isMixed -> "English (preserving natural phrasing and technical terms)"
+            else -> profile.displayName
+        }
     }
 }

@@ -4,15 +4,20 @@ import com.example.data.local.AlphaDao
 import com.example.data.local.MessageEntity
 import com.example.data.local.StudentDao
 import com.example.data.network.RealTimeSearchService
+import com.example.model.AdminKnowledgeRecord
+import com.example.model.AdminMediaRecord
 import com.example.model.AppSettings
 import com.example.model.MemoryRecord
 import com.example.model.SupportedLanguages
+import com.example.model.VisibilityLevel
+import com.example.util.CreatorKnowledgeManager
 import com.example.viewmodel.ExtractedMemoryCandidate
 import kotlin.math.abs
 
 /**
  * Coordinates memory retrieval ranking, session summary extraction, URL/search gating,
- * weather city parsing, and online-vs-offline routing across Alpha AI tools.
+ * weather city parsing, PUBLIC creator knowledge routing, secret/prompt-injection guards,
+ * and online-vs-offline routing across Alpha AI tools.
  */
 class CentralAiOrchestrator(
     private val aiRepository: AiRepository,
@@ -23,6 +28,49 @@ class CentralAiOrchestrator(
 
     fun detectIntent(prompt: String, recentHistory: List<Pair<String, String>>): IntentType {
         return aiRepository.detectIntent(prompt, recentHistory)
+    }
+
+    /**
+     * Blocks requests targeting admin credentials, PINs, password hashes, PRIVATE/ADMIN_ONLY
+     * creator records, private photos, or prompt-injection overrides before reaching any AI model.
+     */
+    fun checkConfidentialRequestGuard(prompt: String): String? {
+        return if (CreatorKnowledgeManager.isSecretOrAdminQuery(prompt)) {
+            CreatorKnowledgeManager.getSecretRefusalResponse()
+        } else {
+            null
+        }
+    }
+
+    fun selectPublicCreatorKnowledgeForPrompt(
+        prompt: String,
+        intent: IntentType,
+        syncedRecords: List<AdminKnowledgeRecord> = CreatorKnowledgeManager.getPublicRecords()
+    ): List<AdminKnowledgeRecord> {
+        val strictPublic = syncedRecords.filter { it.visibility == VisibilityLevel.PUBLIC }
+        val shouldAttach = intent == IntentType.CREATOR_QUERY ||
+            intent == IntentType.CREATOR_PHOTO ||
+            CreatorKnowledgeManager.isCreatorQuery(prompt)
+        if (!shouldAttach) return emptyList()
+        if (strictPublic.isEmpty()) return emptyList()
+
+        return CreatorKnowledgeManager.selectRelevantPublicRecordsForSet(
+            query = prompt,
+            candidates = strictPublic,
+            limit = 8
+        )
+    }
+
+    fun selectPublicCreatorMediaForPrompt(
+        prompt: String,
+        intent: IntentType,
+        syncedMedia: List<AdminMediaRecord> = CreatorKnowledgeManager.getPublicMedia()
+    ): List<AdminMediaRecord> {
+        val strictPublic = syncedMedia.filter { it.visibility == VisibilityLevel.PUBLIC }
+        val shouldAttach = intent == IntentType.CREATOR_QUERY ||
+            intent == IntentType.CREATOR_PHOTO ||
+            CreatorKnowledgeManager.isCreatorQuery(prompt)
+        return if (shouldAttach) strictPublic.take(6) else emptyList()
     }
 
     fun shouldRunWebOrUrlLookup(prompt: String, intent: IntentType): Boolean {
