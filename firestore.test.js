@@ -262,3 +262,84 @@ test("Global safety net blocks arbitrary root collections", async () => {
     aliceDb.collection("public_notes").doc("doc_1").set({ text: "nope" })
   );
 });
+
+test("Authenticated owner: Conversations and Messages CRUD, immutability, and cross-user isolation", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  const convRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("conversations")
+    .doc("conv_1");
+
+  // 1. Create conversation succeeds
+  await assertSucceeds(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "Alpha AI Discussion",
+      isDeleted: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  const msgRef = convRef.collection("messages").doc("msg_1");
+
+  // 2. Create message under existing conversation succeeds
+  await assertSucceeds(
+    msgRef.set({
+      userId: ALICE_UID,
+      conversationId: "conv_1",
+      role: "user",
+      content: "Hello Alpha AI",
+      hasCreatorPhoto: false,
+      createdAt: now,
+    })
+  );
+
+  // 3. Message update is strictly forbidden (immutable chat log)
+  await assertFails(
+    msgRef.update({
+      content: "Tampered message",
+    })
+  );
+
+  // 4. Invalid message role rejected
+  await assertFails(
+    convRef.collection("messages").doc("msg_bad_role").set({
+      userId: ALICE_UID,
+      conversationId: "conv_1",
+      role: "admin",
+      content: "Invalid role privilege escalation attempt",
+      hasCreatorPhoto: false,
+      createdAt: now,
+    })
+  );
+
+  // 5. Message without parent conversation fails exists() check
+  const orphanMsgRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("conversations")
+    .doc("non_existent_conv")
+    .collection("messages")
+    .doc("msg_orphan");
+
+  await assertFails(
+    orphanMsgRef.set({
+      userId: ALICE_UID,
+      conversationId: "non_existent_conv",
+      role: "user",
+      content: "Orphan message",
+      hasCreatorPhoto: false,
+      createdAt: now,
+    })
+  );
+
+  // 6. Bob cannot access Alice's conversations or messages
+  await assertFails(bobDb.doc(convRef.path).get());
+  await assertFails(bobDb.doc(msgRef.path).get());
+});
+
