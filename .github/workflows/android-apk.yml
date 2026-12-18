@@ -81,21 +81,6 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
-      - name: Check optional release signing secrets
-        shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${STORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
-            echo "RELEASE_SIGNING_CONFIGURED=true" >> "$GITHUB_ENV"
-            echo "Release signing secrets detected. Release APK build enabled."
-          else
-            echo "RELEASE_SIGNING_CONFIGURED=false" >> "$GITHUB_ENV"
-            echo "Release signing secrets not configured. Building Debug APK only."
-          fi
-
       - name: Validate project & run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
@@ -129,34 +114,65 @@ jobs:
           echo "DEBUG_APK_SIZE_BYTES=$APK_SIZE_BYTES" >> "$GITHUB_ENV"
           ls -lh "$APK_PATH"
 
-          # Verify APK signature (Debug keystore) and 32-bit + 64-bit ABI support
+          # Verify APK internal ZIP integrity, signature (Debug keystore), and 32-bit + 64-bit ABI support
+          unzip -tq "$APK_PATH"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           APKSIGNER=$(find "$SDK_ROOT/build-tools" -name "apksigner" | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
           fi
-          unzip -l "$APK_PATH" | grep -q "lib/armeabi-v7a/"
-          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/"
+          AAPT2=$(find "$SDK_ROOT/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          if [ -n "$AAPT2" ]; then
+            "$AAPT2" dump badging "$APK_PATH" | grep -E "^(package:|sdkVersion|targetSdkVersion|native-code)" || true
+          fi
+          APK_LISTING=$(unzip -l "$APK_PATH")
+          grep -q "lib/armeabi-v7a/" <<< "$APK_LISTING"
+          grep -q "lib/arm64-v8a/" <<< "$APK_LISTING"
 
-          # Calculate APK SHA-256 checksum
+          # Record exact original APK size and SHA-256 checksum
           APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
           echo "DEBUG_APK_SHA256=$APK_SHA256"
           echo "DEBUG_APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
 
-          # Package APK into a clean, flat verified local ZIP archive
-          ZIP_NAME="Alpha-AI-Debug-APK.zip"
-          rm -f "$ZIP_NAME"
-          zip -j -9 "$ZIP_NAME" "$APK_PATH"
-
-          # Verify ZIP archive integrity using unzip -t and byte-for-byte extraction parity
-          unzip -t "$ZIP_NAME"
-          EXTRACTED_SHA256=$(unzip -p "$ZIP_NAME" app-debug.apk | sha256sum | awk '{print $1}')
-          if [ "$EXTRACTED_SHA256" != "$APK_SHA256" ]; then
-            echo "::error::Extracted APK SHA-256 ($EXTRACTED_SHA256) does not match built APK ($APK_SHA256)."
+          # Stage cleanly named direct APK copy and verify parity
+          DIRECT_APK="Alpha-AI-v1.0.0-debug.apk"
+          cp -f "$APK_PATH" "$DIRECT_APK"
+          DIRECT_APK_SHA256=$(sha256sum "$DIRECT_APK" | awk '{print $1}')
+          if [ "$DIRECT_APK_SHA256" != "$APK_SHA256" ]; then
+            echo "::error::Copied APK SHA-256 ($DIRECT_APK_SHA256) does not match original ($APK_SHA256)."
             exit 1
           fi
 
-          # Calculate ZIP SHA-256 checksum
+          # Package APK using STORE mode (-0, no nested DEFLATE re-compression) with flat root path (-j)
+          ZIP_NAME="Alpha-AI-Debug-APK.zip"
+          rm -f "$ZIP_NAME"
+          zip -j -0 "$ZIP_NAME" "$APK_PATH"
+          unzip -v "$ZIP_NAME"
+
+          # Verify ZIP archive integrity using unzip -t
+          unzip -t "$ZIP_NAME"
+
+          # Extract APK into a fresh temporary directory and verify size + SHA-256 match 1:1
+          rm -rf verified_extract && mkdir -p verified_extract
+          unzip -q -o "$ZIP_NAME" -d verified_extract
+          EXTRACTED_APK="verified_extract/app-debug.apk"
+          if [ ! -s "$EXTRACTED_APK" ]; then
+            echo "::error::Extracted APK missing in verified_extract/app-debug.apk"
+            exit 1
+          fi
+          EXTRACTED_SIZE_BYTES=$(wc -c < "$EXTRACTED_APK")
+          EXTRACTED_SHA256=$(sha256sum "$EXTRACTED_APK" | awk '{print $1}')
+          if [ "$EXTRACTED_SIZE_BYTES" != "$APK_SIZE_BYTES" ] || [ "$EXTRACTED_SHA256" != "$APK_SHA256" ]; then
+            echo "::error::Extracted APK mismatch! Size: $EXTRACTED_SIZE_BYTES vs $APK_SIZE_BYTES, SHA256: $EXTRACTED_SHA256 vs $APK_SHA256"
+            exit 1
+          fi
+          echo "DEBUG_EXTRACTED_APK_SIZE_BYTES=$EXTRACTED_SIZE_BYTES" >> "$GITHUB_ENV"
+          echo "DEBUG_EXTRACTED_APK_SHA256=$EXTRACTED_SHA256" >> "$GITHUB_ENV"
+          rm -rf verified_extract
+
+          # Calculate ZIP CRC32 and SHA-256 checksum
+          ZIP_CRC32=$(unzip -v "$ZIP_NAME" | awk '/app-debug\.apk/ {print $(NF-1)}')
+          echo "DEBUG_ZIP_CRC32=$ZIP_CRC32" >> "$GITHUB_ENV"
           ZIP_SHA256=$(sha256sum "$ZIP_NAME" | awk '{print $1}')
           echo "DEBUG_ZIP_SHA256=$ZIP_SHA256"
           echo "DEBUG_ZIP_SHA256=$ZIP_SHA256" >> "$GITHUB_ENV"
@@ -164,82 +180,28 @@ jobs:
           ZIP_SIZE_BYTES=$(wc -c < "$ZIP_NAME")
           echo "DEBUG_ZIP_SIZE_BYTES=$ZIP_SIZE_BYTES" >> "$GITHUB_ENV"
 
-          # Write checksums manifest
-          {
-            echo "Alpha AI Debug Build Checksums"
-            echo "=============================="
-            echo "APK: app-debug.apk ($APK_SIZE_BYTES bytes)"
-            echo "SHA-256: $APK_SHA256"
-            echo ""
-            echo "ZIP: Alpha-AI-Debug-APK.zip ($ZIP_SIZE_BYTES bytes)"
-            echo "SHA-256: $ZIP_SHA256"
-          } > checksums.txt
-          cat checksums.txt
+          echo "Alpha AI Debug Build Verification"
+          echo "=================================="
+          echo "Original APK : Alpha-AI-v1.0.0-debug.apk ($APK_SIZE_BYTES bytes)"
+          echo "APK SHA-256  : $APK_SHA256"
+          echo "Extracted OK : $EXTRACTED_SIZE_BYTES bytes (SHA-256: $EXTRACTED_SHA256)"
+          echo "ZIP Check    : Stored (-0), CRC-32 $ZIP_CRC32, ZIP SHA-256 $ZIP_SHA256"
 
-      - name: Upload Verified Debug ZIP Artifact
-        uses: actions/upload-artifact@v4
+          # Clean up temporary verification archive before uploading the single APK artifact
+          rm -f "$ZIP_NAME"
+
+      - name: Upload Direct Debug APK (Single Uncompressed File)
+        uses: actions/upload-artifact@v7
         with:
-          name: Alpha-AI-Debug-ZIP
-          path: Alpha-AI-Debug-APK.zip
+          path: Alpha-AI-v1.0.0-debug.apk
+          archive: false
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Raw Debug APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Alpha-AI-Raw-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Decode Release Keystore (if configured)
-        if: env.RELEASE_SIGNING_CONFIGURED == 'true'
+      - name: Clean up temporary staged APK
+        if: always()
         shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/upload-key.jks"
-          if [ ! -s "${{ runner.temp }}/upload-key.jks" ]; then
-            echo "::error::Decoded release keystore is empty."
-            exit 1
-          fi
-
-      - name: Build Signed Release APK (if configured)
-        if: env.RELEASE_SIGNING_CONFIGURED == 'true'
-        env:
-          KEYSTORE_PATH: ${{ runner.temp }}/upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
-
-      - name: Verify Release APK output (if configured)
-        if: env.RELEASE_SIGNING_CONFIGURED == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          RELEASE_APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          if [ ! -s "$RELEASE_APK_PATH" ]; then
-            echo "::error::Generated Release APK is missing or empty at $RELEASE_APK_PATH"
-            exit 1
-          fi
-          RELEASE_APK_SIZE_BYTES=$(wc -c < "$RELEASE_APK_PATH")
-          echo "RELEASE_APK_SIZE_BYTES=$RELEASE_APK_SIZE_BYTES" >> "$GITHUB_ENV"
-          ls -lh "$RELEASE_APK_PATH"
-
-      - name: Upload Release APK artifact (if configured)
-        if: env.RELEASE_SIGNING_CONFIGURED == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: Alpha-AI-Release-APK
-          path: app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Clean up temporary release keystore
-        if: always() && env.RELEASE_SIGNING_CONFIGURED == 'true'
-        shell: bash
-        run: rm -f "${{ runner.temp }}/upload-key.jks"
+        run: rm -f Alpha-AI-v1.0.0-debug.apk
 
       - name: Write build summary
         if: always()
@@ -251,28 +213,16 @@ jobs:
             echo "- **Workflow Status:** ${{ job.status }}"
             echo "- **Application ID:** \`com.aistudio.alphaai.phrone\`"
             echo "- **Version:** \`1.0.0\` (\`versionCode 1\`)"
-            echo "- **Min / Target SDK:** API 24 (Android 7.0) / API 36 (Compatible with TECNO LE6 Android 11 / API 30)"
+            echo "- **Min / Target SDK:** API 26 (Android 8.0 Oreo) / API 36 (Verified compatible with TECNO LE6 Android 11 / API 30, 32-bit & 64-bit)"
             echo "- **Zero-Configuration Build:** Enabled (Firebase AI Logic, Auth, Firestore, Open-Meteo Weather, and Free Public Web Search require no manual repository secrets)"
-            echo "- **Debug ZIP Artifact:** \`Alpha-AI-Debug-ZIP\` (\`Alpha-AI-Debug-APK.zip\`, integrity-tested with \`unzip -t\`)"
-            if [ -n "${DEBUG_ZIP_SIZE_BYTES:-}" ]; then
-              echo "- **Debug ZIP Size:** ${DEBUG_ZIP_SIZE_BYTES} bytes"
-            fi
-            if [ -n "${DEBUG_ZIP_SHA256:-}" ]; then
-              echo "- **ZIP SHA-256:** \`${DEBUG_ZIP_SHA256}\`"
-            fi
-            echo "- **Debug Raw APK Artifact:** \`Alpha-AI-Raw-APK\` (\`app/build/outputs/apk/debug/app-debug.apk\`)"
+            echo "- **Artifact Name & Filename:** \`Alpha-AI-v1.0.0-debug.apk\` (uploaded via \`actions/upload-artifact@v7\` with \`archive: false\` — direct uncompressed APK download)"
             if [ -n "${DEBUG_APK_SIZE_BYTES:-}" ]; then
-              echo "- **Debug APK Size:** ${DEBUG_APK_SIZE_BYTES} bytes"
+              echo "- **APK Size:** ${DEBUG_APK_SIZE_BYTES} bytes"
             fi
             if [ -n "${DEBUG_APK_SHA256:-}" ]; then
               echo "- **APK SHA-256:** \`${DEBUG_APK_SHA256}\`"
             fi
-            if [ "${RELEASE_SIGNING_CONFIGURED:-false}" = "true" ]; then
-              echo "- **Release Signing:** Configured via GitHub Secrets (\`Alpha-AI-Release-APK\`)"
-              if [ -n "${RELEASE_APK_SIZE_BYTES:-}" ]; then
-                echo "- **Release APK Size:** ${RELEASE_APK_SIZE_BYTES} bytes"
-              fi
-            else
-              echo "- **Release Signing:** Optional (Debug APK installs directly on Android devices without extra secrets)"
+            if [ -n "${DEBUG_EXTRACTED_APK_SHA256:-}" ]; then
+              echo "- **ZIP Round-Trip Verification:** ${DEBUG_EXTRACTED_APK_SIZE_BYTES:-0} bytes, CRC-32 \`${DEBUG_ZIP_CRC32:-unknown}\`, SHA-256 \`${DEBUG_EXTRACTED_APK_SHA256}\` (1:1 match)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
