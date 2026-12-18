@@ -13,7 +13,9 @@ import java.net.URLEncoder
 
 data class WeatherEndpointConfig(
     val geocodingApiBaseUrl: String = "https://geocoding-api.open-meteo.com/v1/search",
-    val forecastApiBaseUrl: String = "https://api.open-meteo.com/v1/forecast"
+    val forecastApiBaseUrl: String = "https://api.open-meteo.com/v1/forecast",
+    val connectTimeoutMs: Int = 8000,
+    val readTimeoutMs: Int = 8000
 )
 
 object WeatherService {
@@ -27,7 +29,7 @@ object WeatherService {
             val encodedCity = URLEncoder.encode(cityName.trim(), "UTF-8")
             val geocodingUrl = "${config.geocodingApiBaseUrl.trimEnd('/')}?name=$encodedCity&count=1&language=en&format=json"
 
-            val geoJson = httpGet(geocodingUrl)
+            val geoJson = httpGet(geocodingUrl, config.connectTimeoutMs, config.readTimeoutMs)
             val geoObj = JSONObject(geoJson)
             val results = geoObj.optJSONArray("results")
 
@@ -44,7 +46,7 @@ object WeatherService {
             }
 
             val weatherUrl = "${config.forecastApiBaseUrl.trimEnd('/')}?latitude=$lat&longitude=$lon&current_weather=true"
-            val weatherJson = httpGet(weatherUrl)
+            val weatherJson = httpGet(weatherUrl, config.connectTimeoutMs, config.readTimeoutMs)
             val weatherObj = JSONObject(weatherJson)
             val current = weatherObj.getJSONObject("current_weather")
 
@@ -65,12 +67,16 @@ object WeatherService {
         }
     }
 
-    private fun httpGet(urlString: String): String {
+    private fun httpGet(
+        urlString: String,
+        connectTimeoutMs: Int = 8000,
+        readTimeoutMs: Int = 8000
+    ): String {
         val url = URL(urlString)
         val connection = url.openConnection() as HttpURLConnection
         connection.requestMethod = "GET"
-        connection.connectTimeout = 8000
-        connection.readTimeout = 8000
+        connection.connectTimeout = connectTimeoutMs
+        connection.readTimeout = readTimeoutMs
         connection.setRequestProperty("User-Agent", "AlphaAI-Android/1.0")
 
         val responseCode = connection.responseCode

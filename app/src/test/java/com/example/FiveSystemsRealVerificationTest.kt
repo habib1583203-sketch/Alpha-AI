@@ -250,6 +250,101 @@ class FiveSystemsRealVerificationTest {
     }
 
     @Test
+    fun httpClientsHandleTimeoutUnavailableServerAndMalformedResponsesHonestly() = runBlocking {
+        // 1. Timeout scenario against delayed local HttpServer
+        val slowServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val slowPort = slowServer.address.port
+        slowServer.createContext("/slow") { ex ->
+            try {
+                Thread.sleep(500)
+            } catch (_: InterruptedException) {}
+            val body = "{}".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        slowServer.createContext("/malformed") { ex ->
+            val body = "{not-valid-json".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        slowServer.start()
+        try {
+            val timeoutSearchOutcome = RealTimeSearchService.searchWebDetailed(
+                query = "kotlin timeout check",
+                config = SearchBackendConfig(
+                    enablePublicSources = true,
+                    googleNewsRssBaseUrl = "http://127.0.0.1:$slowPort/slow",
+                    wikipediaApiBaseUrl = "http://127.0.0.1:$slowPort/slow",
+                    hackerNewsApiBaseUrl = "http://127.0.0.1:$slowPort/slow",
+                    mdnSearchApiBaseUrl = "http://127.0.0.1:$slowPort/slow",
+                    connectTimeoutMs = 150,
+                    readTimeoutMs = 150
+                )
+            )
+            assertTrue("Timeout must report Failed, not Success", timeoutSearchOutcome is WebSearchOutcome.Failed)
+
+            val timeoutWeather = WeatherService.fetchWeather(
+                cityName = "Haripur",
+                config = WeatherEndpointConfig(
+                    geocodingApiBaseUrl = "http://127.0.0.1:$slowPort/slow",
+                    forecastApiBaseUrl = "http://127.0.0.1:$slowPort/slow",
+                    connectTimeoutMs = 150,
+                    readTimeoutMs = 150
+                )
+            )
+            assertTrue("Weather timeout must return failure", timeoutWeather.isFailure)
+
+            // 2. Malformed payload scenario
+            val malformedSearch = RealTimeSearchService.searchWebDetailed(
+                query = "kotlin malformed check",
+                config = SearchBackendConfig(
+                    enablePublicSources = true,
+                    googleNewsRssBaseUrl = "http://127.0.0.1:$slowPort/malformed",
+                    wikipediaApiBaseUrl = "http://127.0.0.1:$slowPort/malformed",
+                    hackerNewsApiBaseUrl = "http://127.0.0.1:$slowPort/malformed",
+                    mdnSearchApiBaseUrl = "http://127.0.0.1:$slowPort/malformed"
+                )
+            )
+            assertTrue("Malformed response must report Failed, not Success", malformedSearch is WebSearchOutcome.Failed)
+
+            val malformedWeather = WeatherService.fetchWeather(
+                cityName = "Haripur",
+                config = WeatherEndpointConfig(
+                    geocodingApiBaseUrl = "http://127.0.0.1:$slowPort/malformed",
+                    forecastApiBaseUrl = "http://127.0.0.1:$slowPort/malformed"
+                )
+            )
+            assertTrue("Malformed weather JSON must return failure", malformedWeather.isFailure)
+        } finally {
+            slowServer.stop(0)
+        }
+
+        // 3. Unavailable server scenario (closed ephemeral port -> connection refused)
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+        val unavailableSearch = RealTimeSearchService.searchWebDetailed(
+            query = "kotlin offline check",
+            config = SearchBackendConfig(
+                enablePublicSources = true,
+                googleNewsRssBaseUrl = "http://127.0.0.1:$closedPort/news",
+                wikipediaApiBaseUrl = "http://127.0.0.1:$closedPort/wiki",
+                hackerNewsApiBaseUrl = "http://127.0.0.1:$closedPort/hn",
+                mdnSearchApiBaseUrl = "http://127.0.0.1:$closedPort/mdn"
+            )
+        )
+        assertTrue("Unavailable server must report Failed", unavailableSearch is WebSearchOutcome.Failed)
+
+        val unavailableWeather = WeatherService.fetchWeather(
+            cityName = "Haripur",
+            config = WeatherEndpointConfig(
+                geocodingApiBaseUrl = "http://127.0.0.1:$closedPort/geocode",
+                forecastApiBaseUrl = "http://127.0.0.1:$closedPort/forecast"
+            )
+        )
+        assertTrue("Unavailable weather server must return failure", unavailableWeather.isFailure)
+    }
+
+    @Test
     fun attachmentHelperReadsTxtDocxDocAndImageAndHandlesPdfSafely() = runBlocking {
         // 1. TXT
         val txtFile = File(context.cacheDir, "study_notes.txt").also { tempFiles.add(it) }

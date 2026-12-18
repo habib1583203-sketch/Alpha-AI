@@ -63,12 +63,15 @@ android {
     compose = true
     buildConfig = true
   }
+  val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
       all {
         it.maxHeapSize = "1536m"
         it.forkEvery = 4
+        it.systemProperty("robolectric.offline", "true")
+        it.systemProperty("robolectric.dependency.dir", robolectricDepsDir.get().asFile.absolutePath)
       }
     }
   }
@@ -151,4 +154,30 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
+}
+
+val robolectricSdk30: Configuration by configurations.creating {
+  isTransitive = false
+  isCanBeConsumed = false
+  isCanBeResolved = true
+}
+val robolectricSdk34: Configuration by configurations.creating {
+  isTransitive = false
+  isCanBeConsumed = false
+  isCanBeResolved = true
+}
+
+dependencies {
+  robolectricSdk30("org.robolectric:android-all-instrumented:11-robolectric-6757853-i7")
+  robolectricSdk34("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+}
+
+val prepareRobolectricSdkJars by tasks.registering(Copy::class) {
+  from(robolectricSdk30)
+  from(robolectricSdk34)
+  into(layout.buildDirectory.dir("robolectric-deps"))
+}
+
+tasks.withType<Test>().configureEach {
+  dependsOn(prepareRobolectricSdkJars)
 }

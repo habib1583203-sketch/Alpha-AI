@@ -29,7 +29,9 @@ data class SearchBackendConfig(
     val wikipediaApiBaseUrl: String = "https://en.wikipedia.org/w/api.php",
     val hackerNewsApiBaseUrl: String = "https://hn.algolia.com/api/v1/search",
     val mdnSearchApiBaseUrl: String = "https://developer.mozilla.org/api/v1/search",
-    val wikimediaCommonsApiBaseUrl: String = "https://commons.wikimedia.org/w/api.php"
+    val wikimediaCommonsApiBaseUrl: String = "https://commons.wikimedia.org/w/api.php",
+    val connectTimeoutMs: Int = 8000,
+    val readTimeoutMs: Int = 10000
 )
 
 sealed interface WebSearchOutcome {
@@ -163,7 +165,7 @@ object RealTimeSearchService {
 
         if (isDocsFocused || isTechFocused) {
             try {
-                val mdn = executeMdnDocsSearch(trimmed, (safeCount / 2).coerceAtLeast(2), config.mdnSearchApiBaseUrl)
+                val mdn = executeMdnDocsSearch(trimmed, (safeCount / 2).coerceAtLeast(2), config.mdnSearchApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
                 succeededSources++
                 addUnique(mdn, "MDN Web Docs")
             } catch (e: CancellationException) {
@@ -176,7 +178,7 @@ object RealTimeSearchService {
 
         if (isNewsFocused) {
             try {
-                val news = executeGoogleNewsRss(trimmed, newsTargetCount, config.googleNewsRssBaseUrl)
+                val news = executeGoogleNewsRss(trimmed, newsTargetCount, config.googleNewsRssBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
                 succeededSources++
                 addUnique(news, "Google News RSS")
             } catch (e: CancellationException) {
@@ -189,7 +191,7 @@ object RealTimeSearchService {
 
         if (merged.size < safeCount) {
             try {
-                val wiki = executeWikipediaSearch(trimmed, wikiTargetCount, config.wikipediaApiBaseUrl)
+                val wiki = executeWikipediaSearch(trimmed, wikiTargetCount, config.wikipediaApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
                 succeededSources++
                 addUnique(wiki, "Wikipedia")
             } catch (e: CancellationException) {
@@ -202,7 +204,7 @@ object RealTimeSearchService {
 
         if (!isNewsFocused && merged.size < safeCount) {
             try {
-                val news = executeGoogleNewsRss(trimmed, newsTargetCount, config.googleNewsRssBaseUrl)
+                val news = executeGoogleNewsRss(trimmed, newsTargetCount, config.googleNewsRssBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
                 succeededSources++
                 addUnique(news, "Google News RSS")
             } catch (e: CancellationException) {
@@ -215,7 +217,7 @@ object RealTimeSearchService {
 
         if ((isTechFocused || merged.size < safeCount)) {
             try {
-                val hn = executeHackerNewsSearch(trimmed, (safeCount - merged.size).coerceAtLeast(2), config.hackerNewsApiBaseUrl)
+                val hn = executeHackerNewsSearch(trimmed, (safeCount - merged.size).coerceAtLeast(2), config.hackerNewsApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
                 succeededSources++
                 addUnique(hn, "Hacker News")
             } catch (e: CancellationException) {
@@ -285,44 +287,52 @@ object RealTimeSearchService {
     private fun executeGoogleNewsRss(
         query: String,
         limit: Int,
-        baseUrl: String
+        baseUrl: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): List<SearchResult> {
         val encodedQ = URLEncoder.encode(query, "UTF-8")
         val url = "${baseUrl.trimEnd('/')}?q=$encodedQ&hl=en-US&gl=US&ceid=US:en"
-        val xml = httpGet(urlString = url, accept = "application/rss+xml, application/xml, text/xml")
+        val xml = httpGet(urlString = url, accept = "application/rss+xml, application/xml, text/xml", connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
         return parseGoogleNewsRss(xml, limit)
     }
 
     private fun executeWikipediaSearch(
         query: String,
         limit: Int,
-        baseUrl: String
+        baseUrl: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): List<SearchResult> {
         val encodedQ = URLEncoder.encode(query, "UTF-8")
         val url = "${baseUrl.trimEnd('/')}?action=query&list=search&format=json&utf8=1&srlimit=$limit&srsearch=$encodedQ"
-        val json = httpGet(urlString = url, accept = "application/json")
+        val json = httpGet(urlString = url, accept = "application/json", connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
         return parseWikipediaSearchResponse(json, limit)
     }
 
     private fun executeHackerNewsSearch(
         query: String,
         limit: Int,
-        baseUrl: String
+        baseUrl: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): List<SearchResult> {
         val encodedQ = URLEncoder.encode(query, "UTF-8")
         val url = "${baseUrl.trimEnd('/')}?query=$encodedQ&tags=story&hitsPerPage=$limit"
-        val json = httpGet(urlString = url, accept = "application/json")
+        val json = httpGet(urlString = url, accept = "application/json", connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
         return parseHackerNewsResponse(json, limit)
     }
 
     private fun executeMdnDocsSearch(
         query: String,
         limit: Int,
-        baseUrl: String
+        baseUrl: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): List<SearchResult> {
         val encodedQ = URLEncoder.encode(query, "UTF-8")
         val url = "${baseUrl.trimEnd('/')}?q=$encodedQ&locale=en-US"
-        val json = httpGet(urlString = url, accept = "application/json")
+        val json = httpGet(urlString = url, accept = "application/json", connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
         return parseMdnDocsResponse(json, limit)
     }
 
@@ -771,13 +781,15 @@ object RealTimeSearchService {
 
     private fun httpGet(
         urlString: String,
-        accept: String
+        accept: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): String {
         val url = URL(urlString)
         val connection = url.openConnection() as HttpURLConnection
         connection.requestMethod = "GET"
-        connection.connectTimeout = CONNECT_TIMEOUT_MS
-        connection.readTimeout = READ_TIMEOUT_MS
+        connection.connectTimeout = connectTimeoutMs
+        connection.readTimeout = readTimeoutMs
         connection.setRequestProperty("User-Agent", "AlphaAI/1.0 (Android; contact: alphaai)")
         connection.setRequestProperty("Accept", accept)
 
