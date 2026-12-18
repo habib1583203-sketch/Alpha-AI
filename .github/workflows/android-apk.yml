@@ -129,6 +129,15 @@ jobs:
           echo "DEBUG_APK_SIZE_BYTES=$APK_SIZE_BYTES" >> "$GITHUB_ENV"
           ls -lh "$APK_PATH"
 
+          # Verify APK signature (Debug keystore) and 32-bit + 64-bit ABI support
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          fi
+          unzip -l "$APK_PATH" | grep -q "lib/armeabi-v7a/"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/"
+
           # Calculate APK SHA-256 checksum
           APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
           echo "DEBUG_APK_SHA256=$APK_SHA256"
