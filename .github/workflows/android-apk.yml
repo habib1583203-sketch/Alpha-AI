@@ -134,12 +134,18 @@ jobs:
           echo "DEBUG_APK_SHA256=$APK_SHA256"
           echo "DEBUG_APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
 
-          # Package APK into a clean, verified local ZIP archive
+          # Package APK into a clean, flat verified local ZIP archive
           ZIP_NAME="Alpha-AI-Debug-APK.zip"
-          zip -9 "$ZIP_NAME" "$APK_PATH"
+          rm -f "$ZIP_NAME"
+          zip -j -9 "$ZIP_NAME" "$APK_PATH"
 
-          # Verify ZIP archive integrity using unzip -t
+          # Verify ZIP archive integrity using unzip -t and byte-for-byte extraction parity
           unzip -t "$ZIP_NAME"
+          EXTRACTED_SHA256=$(unzip -p "$ZIP_NAME" app-debug.apk | sha256sum | awk '{print $1}')
+          if [ "$EXTRACTED_SHA256" != "$APK_SHA256" ]; then
+            echo "::error::Extracted APK SHA-256 ($EXTRACTED_SHA256) does not match built APK ($APK_SHA256)."
+            exit 1
+          fi
 
           # Calculate ZIP SHA-256 checksum
           ZIP_SHA256=$(sha256sum "$ZIP_NAME" | awk '{print $1}')
