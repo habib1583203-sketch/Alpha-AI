@@ -532,7 +532,8 @@ object RealTimeSearchService {
         query: String,
         count: Int = 5,
         fetchTopPages: Int = 2,
-        config: SearchBackendConfig = currentConfigFromBuild()
+        config: SearchBackendConfig = currentConfigFromBuild(),
+        allowLoopbackForTesting: Boolean = false
     ): BrowseSearchBundle = withContext(Dispatchers.IO) {
         val explicitUrls = extractUrls(query)
         val outcome = if (explicitUrls.isEmpty()) {
@@ -547,7 +548,9 @@ object RealTimeSearchService {
             outcome.results.forEach { res ->
                 val link = res.link.trim()
                 val isOpaqueWrapper = link.contains("news.google.com/rss/articles", ignoreCase = true)
-                if (link.startsWith("https://", ignoreCase = true) && !isOpaqueWrapper && link !in candidateUrls) {
+                val isAllowedScheme = link.startsWith("https://", ignoreCase = true) ||
+                    (allowLoopbackForTesting && (link.startsWith("http://127.0.0.1") || link.startsWith("http://localhost")))
+                if (isAllowedScheme && !isOpaqueWrapper && link !in candidateUrls) {
                     candidateUrls.add(link)
                 }
             }
@@ -557,7 +560,7 @@ object RealTimeSearchService {
         val errors = mutableListOf<String>()
         val maxFetches = maxOf(explicitUrls.size, fetchTopPages).coerceAtMost(3)
         for (url in candidateUrls.take(maxFetches)) {
-            when (val fetched = fetchWebPageContent(url)) {
+            when (val fetched = fetchWebPageContent(url, allowLoopbackForTesting = allowLoopbackForTesting)) {
                 is WebFetchOutcome.Success -> pages.add(fetched.page)
                 is WebFetchOutcome.Rejected -> errors.add("$url: ${fetched.reason}")
                 is WebFetchOutcome.Failed -> errors.add("$url: ${fetched.reason}")

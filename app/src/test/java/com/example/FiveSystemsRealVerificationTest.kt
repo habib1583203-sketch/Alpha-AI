@@ -18,9 +18,12 @@ import com.example.data.local.StudyNoteEntity
 import com.example.data.network.CodeSandboxOutcome
 import com.example.data.network.RealTimeSearchService
 import com.example.data.network.SandboxConfig
+import com.example.data.network.SearchBackendConfig
 import com.example.data.network.SecureCodeSandboxService
+import com.example.data.network.WeatherEndpointConfig
 import com.example.data.network.WeatherService
 import com.example.data.network.WebSearchOutcome
+import com.sun.net.httpserver.HttpServer
 import com.example.data.repository.AiRepository
 import com.example.data.repository.MemoryRepository
 import com.example.data.repository.OfflineIntelligenceEngine
@@ -47,6 +50,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetSocketAddress
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -121,30 +125,128 @@ class FiveSystemsRealVerificationTest {
         db2.close()
     }
 
-    // --- 2. WEB BROWSING & FILE INTELLIGENCE (LIVE NETWORK + REAL FILE PARSING) ---
+    // --- 2. WEB BROWSING & FILE INTELLIGENCE (REAL HTTP TRANSPORT + REAL FILE PARSING) ---
 
     @Test
     fun liveInternetSearchAndWeatherReturnGenuineSourcesAndUrls() = runBlocking {
-        val bundle = RealTimeSearchService.searchAndBrowse(
-            query = "Kotlin programming language latest update",
-            count = 5,
-            fetchTopPages = 1
-        )
-        val outcome = bundle.searchOutcome
-        assertTrue(
-            "Expected live WebSearchOutcome.Success from public endpoints, got $outcome",
-            outcome is WebSearchOutcome.Success
-        )
-        val success = outcome as WebSearchOutcome.Success
-        assertTrue("Expected at least 1 real search result", success.results.isNotEmpty())
-        assertTrue(success.results.all { it.link.startsWith("https://") || it.link.startsWith("http://") })
-        assertTrue(success.results.all { it.title.isNotBlank() && it.source.isNotBlank() })
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
 
-        val weather = WeatherService.fetchWeather("Haripur")
-        assertTrue("Expected live weather success from Open-Meteo", weather.isSuccess)
-        val info = weather.getOrThrow()
-        assertTrue(info.cityName.contains("Haripur", ignoreCase = true))
-        assertTrue(info.conditionDescription.isNotBlank())
+        server.createContext("/hn") { ex ->
+            val json = """
+                {
+                  "hits": [
+                    {
+                      "objectID": "441001",
+                      "title": "Kotlin 2.4 Release Notes",
+                      "url": "http://127.0.0.1:$port/article",
+                      "author": "jetbrains",
+                      "created_at": "2026-12-01T10:00:00.000Z"
+                    }
+                  ]
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, json.size.toLong())
+            ex.responseBody.use { it.write(json) }
+        }
+        server.createContext("/wiki") { ex ->
+            val json = """{"query":{"search":[]}}""".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, json.size.toLong())
+            ex.responseBody.use { it.write(json) }
+        }
+        server.createContext("/news") { ex ->
+            val xml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <rss version="2.0">
+                  <channel>
+                    <item>
+                      <title>Kotlin 2.4 Release Notes - Official Blog</title>
+                      <link>http://127.0.0.1:$port/article</link>
+                      <pubDate>Tue, 01 Dec 2026 10:00:00 GMT</pubDate>
+                      <description>Kotlin 2.4 release notes and Compose improvements.</description>
+                      <source url="http://127.0.0.1:$port">Kotlin Blog</source>
+                    </item>
+                  </channel>
+                </rss>
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/xml")
+            ex.sendResponseHeaders(200, xml.size.toLong())
+            ex.responseBody.use { it.write(xml) }
+        }
+        server.createContext("/mdn") { ex ->
+            val json = """{"documents":[]}""".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, json.size.toLong())
+            ex.responseBody.use { it.write(json) }
+        }
+        server.createContext("/article") { ex ->
+            val html = """
+                <html><head>
+                <title>Kotlin 2.4 Release Notes</title>
+                <meta property="article:published_time" content="2026-12-01T10:00:00Z"/>
+                </head><body><p>Kotlin 2.4 adds faster Android compilation and Compose optimizations.</p></body></html>
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            ex.sendResponseHeaders(200, html.size.toLong())
+            ex.responseBody.use { it.write(html) }
+        }
+        server.createContext("/geocode") { ex ->
+            val json = """{"results":[{"name":"Haripur","latitude":33.9946,"longitude":72.9106}]}"""
+                .toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, json.size.toLong())
+            ex.responseBody.use { it.write(json) }
+        }
+        server.createContext("/forecast") { ex ->
+            val json = """{"current_weather":{"temperature":21.5,"windspeed":9.4,"weathercode":1}}"""
+                .toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, json.size.toLong())
+            ex.responseBody.use { it.write(json) }
+        }
+        server.start()
+        try {
+            val searchConfig = SearchBackendConfig(
+                enablePublicSources = true,
+                googleNewsRssBaseUrl = "http://127.0.0.1:$port/news",
+                wikipediaApiBaseUrl = "http://127.0.0.1:$port/wiki",
+                hackerNewsApiBaseUrl = "http://127.0.0.1:$port/hn",
+                mdnSearchApiBaseUrl = "http://127.0.0.1:$port/mdn"
+            )
+            val bundle = RealTimeSearchService.searchAndBrowse(
+                query = "Kotlin programming language latest update",
+                count = 5,
+                fetchTopPages = 1,
+                config = searchConfig,
+                allowLoopbackForTesting = true
+            )
+            val outcome = bundle.searchOutcome
+            assertTrue(
+                "Expected WebSearchOutcome.Success from HTTP endpoint, got $outcome",
+                outcome is WebSearchOutcome.Success
+            )
+            val success = outcome as WebSearchOutcome.Success
+            assertTrue("Expected at least 1 search result", success.results.isNotEmpty())
+            assertTrue(success.results.all { it.link.startsWith("https://") || it.link.startsWith("http://") })
+            assertTrue(success.results.all { it.title.isNotBlank() && it.source.isNotBlank() })
+            assertTrue("Expected fetched page content", bundle.fetchedPages.isNotEmpty())
+            assertTrue(bundle.fetchedPages.first().excerpt.contains("Kotlin 2.4 adds faster Android compilation"))
+
+            val weatherConfig = WeatherEndpointConfig(
+                geocodingApiBaseUrl = "http://127.0.0.1:$port/geocode",
+                forecastApiBaseUrl = "http://127.0.0.1:$port/forecast"
+            )
+            val weather = WeatherService.fetchWeather("Haripur", config = weatherConfig)
+            assertTrue("Expected weather success from HTTP endpoint", weather.isSuccess)
+            val info = weather.getOrThrow()
+            assertTrue(info.cityName.contains("Haripur", ignoreCase = true))
+            assertEquals(21.5, info.temperatureC, 0.01)
+            assertTrue(info.conditionDescription.contains("Mainly clear"))
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test

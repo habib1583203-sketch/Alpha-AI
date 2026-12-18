@@ -11,13 +11,21 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+data class WeatherEndpointConfig(
+    val geocodingApiBaseUrl: String = "https://geocoding-api.open-meteo.com/v1/search",
+    val forecastApiBaseUrl: String = "https://api.open-meteo.com/v1/forecast"
+)
+
 object WeatherService {
     private const val TAG = "WeatherService"
 
-    suspend fun fetchWeather(cityName: String = "Islamabad"): Result<WeatherInfo> = withContext(Dispatchers.IO) {
+    suspend fun fetchWeather(
+        cityName: String = "Islamabad",
+        config: WeatherEndpointConfig = WeatherEndpointConfig()
+    ): Result<WeatherInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val encodedCity = URLEncoder.encode(cityName.trim(), "UTF-8")
-            val geocodingUrl = "https://geocoding-api.open-meteo.com/v1/search?name=$encodedCity&count=1&language=en&format=json"
+            val geocodingUrl = "${config.geocodingApiBaseUrl.trimEnd('/')}?name=$encodedCity&count=1&language=en&format=json"
 
             val geoJson = httpGet(geocodingUrl)
             val geoObj = JSONObject(geoJson)
@@ -35,7 +43,7 @@ object WeatherService {
                 Triple(33.6844, 73.0479, cityName)
             }
 
-            val weatherUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true"
+            val weatherUrl = "${config.forecastApiBaseUrl.trimEnd('/')}?latitude=$lat&longitude=$lon&current_weather=true"
             val weatherJson = httpGet(weatherUrl)
             val weatherObj = JSONObject(weatherJson)
             val current = weatherObj.getJSONObject("current_weather")
