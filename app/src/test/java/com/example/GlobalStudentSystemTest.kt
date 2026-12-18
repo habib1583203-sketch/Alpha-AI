@@ -1,8 +1,11 @@
 package com.example
 
 import android.app.Application
+import android.os.Looper
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AlphaDatabase
 import com.example.data.local.StudentProfileEntity
@@ -14,38 +17,66 @@ import com.example.ui.screens.student.StudentDashboardScreen
 import com.example.ui.screens.student.StudentProfileScreen
 import com.example.ui.theme.AlphaAITheme
 import com.example.viewmodel.StudentViewModel
-import org.junit.After
+import kotlinx.coroutines.Job
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
 class GlobalStudentSystemTest {
 
+    private val composeRule = createComposeRule()
+    private val viewModelStore = ViewModelStore()
+    private val trackedViewModels = mutableListOf<StudentViewModel>()
+
+    private val databaseCleanupRule = object : ExternalResource() {
+        override fun before() {
+            AlphaDatabase.resetInstanceForTesting()
+        }
+
+        override fun after() {
+            // Runs AFTER composeRule has destroyed its Activity and unsubscribed UI collectors.
+            val jobs = trackedViewModels.mapNotNull { it.viewModelScopeJobForTesting() }
+            trackedViewModels.clear()
+            viewModelStore.clear()
+            awaitViewModelJobsCompleted(jobs)
+            AlphaDatabase.resetInstanceForTesting()
+        }
+    }
+
     @get:Rule
-    val composeRule = createComposeRule()
-
-    private val viewModelStore = androidx.lifecycle.ViewModelStore()
-
-    @Before
-    fun setUp() {
-        AlphaDatabase.resetInstanceForTesting()
-    }
-
-    @After
-    fun tearDown() {
-        viewModelStore.clear()
-        AlphaDatabase.resetInstanceForTesting()
-    }
+    val ruleChain: RuleChain = RuleChain.outerRule(databaseCleanupRule).around(composeRule)
 
     private fun createTrackedViewModel(app: Application): StudentViewModel {
-        val factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app)
-        return androidx.lifecycle.ViewModelProvider(viewModelStore, factory)[StudentViewModel::class.java]
+        val factory = ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        return ViewModelProvider(viewModelStore, factory)[StudentViewModel::class.java].also { vm ->
+            if (trackedViewModels.none { it === vm }) {
+                trackedViewModels.add(vm)
+            }
+        }
+    }
+
+    private fun awaitViewModelJobsCompleted(jobs: List<Job>, timeoutMs: Long = 5_000L) {
+        val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+        while (jobs.any { !it.isCompleted }) {
+            mainLooper.idle()
+            if (jobs.all { it.isCompleted }) break
+            if (System.nanoTime() >= deadlineNanos) {
+                throw AssertionError(
+                    "Timed out waiting for StudentViewModel coroutines to terminate before closing Room."
+                )
+            }
+            Thread.sleep(5L)
+        }
+        mainLooper.idle()
     }
 
     @Test

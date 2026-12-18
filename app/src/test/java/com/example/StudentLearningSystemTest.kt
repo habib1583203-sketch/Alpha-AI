@@ -2,6 +2,7 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -9,6 +10,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.*
@@ -22,43 +25,81 @@ import com.example.ui.screens.student.StudentDashboardScreen
 import com.example.ui.screens.student.StudentTutorScreen
 import com.example.ui.theme.AlphaAITheme
 import com.example.viewmodel.StudentViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
 class StudentLearningSystemTest {
 
-    @get:Rule
-    val composeRule = createComposeRule()
+    private val composeRule = createComposeRule()
+    private val viewModelStore = ViewModelStore()
+    private val trackedViewModels = mutableListOf<StudentViewModel>()
 
     private lateinit var db: AlphaDatabase
     private lateinit var repo: StudentRepository
     private lateinit var aiService: StudentAiService
 
-    @Before
-    fun setUp() {
-        AlphaDatabase.resetInstanceForTesting()
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        db = Room.inMemoryDatabaseBuilder(context, AlphaDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        repo = StudentRepository(db.studentDao())
-        aiService = StudentAiService()
+    private val databaseCleanupRule = object : ExternalResource() {
+        override fun before() {
+            AlphaDatabase.resetInstanceForTesting()
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            db = Room.inMemoryDatabaseBuilder(context, AlphaDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+            repo = StudentRepository(db.studentDao())
+            aiService = StudentAiService()
+        }
+
+        override fun after() {
+            // Runs AFTER composeRule has destroyed its Activity and unsubscribed UI collectors.
+            val jobs = trackedViewModels.mapNotNull { it.viewModelScopeJobForTesting() }
+            trackedViewModels.clear()
+            viewModelStore.clear()
+            awaitViewModelJobsCompleted(jobs)
+            if (::db.isInitialized) {
+                db.close()
+            }
+            AlphaDatabase.resetInstanceForTesting()
+        }
     }
 
-    @After
-    fun tearDown() {
-        db.close()
-        AlphaDatabase.resetInstanceForTesting()
+    @get:Rule
+    val ruleChain: RuleChain = RuleChain.outerRule(databaseCleanupRule).around(composeRule)
+
+    private fun createTrackedViewModel(app: Application): StudentViewModel {
+        val factory = ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+        return ViewModelProvider(viewModelStore, factory)[StudentViewModel::class.java].also { vm ->
+            if (trackedViewModels.none { it === vm }) {
+                trackedViewModels.add(vm)
+            }
+        }
+    }
+
+    private fun awaitViewModelJobsCompleted(jobs: List<Job>, timeoutMs: Long = 5_000L) {
+        val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+        while (jobs.any { !it.isCompleted }) {
+            mainLooper.idle()
+            if (jobs.all { it.isCompleted }) break
+            if (System.nanoTime() >= deadlineNanos) {
+                throw AssertionError(
+                    "Timed out waiting for StudentViewModel coroutines to terminate before closing Room."
+                )
+            }
+            Thread.sleep(5L)
+        }
+        mainLooper.idle()
     }
 
     @Test
@@ -232,7 +273,7 @@ class StudentLearningSystemTest {
     @Test
     fun studentDashboardAndTutorRenderAllRequiredTools() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = StudentViewModel(app)
+        val vm = createTrackedViewModel(app)
 
         composeRule.setContent {
             AlphaAITheme {
@@ -266,7 +307,7 @@ class StudentLearningSystemTest {
     @Test
     fun studentTutorShowsHomeworkHintsToggleAndModes() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = StudentViewModel(app)
+        val vm = createTrackedViewModel(app)
         vm.selectTutorMode(StudentTutorMode.HOMEWORK_HELPER)
 
         composeRule.setContent {

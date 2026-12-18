@@ -2,6 +2,7 @@ package com.example
 
 import android.app.Application
 import android.content.Intent
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.aistudio.alphaai.phrone.R
 import com.example.data.local.AlphaDatabase
@@ -23,6 +24,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -86,8 +88,13 @@ class FirebaseInitializationTest {
     @Test
     fun mainActivityLaunchInitializesDefaultFirebaseApp() {
         val controller = Robolectric.buildActivity(com.aistudio.alphaai.phrone.MainActivity::class.java).setup()
-        val activity = controller.get()
-        assertFalse(FirebaseApp.getApps(activity).isEmpty())
-        assertNotNull(Firebase.ai.generativeModel("gemini-4-hydrogen"))
+        try {
+            val activity = controller.get()
+            assertFalse(FirebaseApp.getApps(activity).isEmpty())
+            assertNotNull(Firebase.ai.generativeModel("gemini-4-hydrogen"))
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        }
     }
 }

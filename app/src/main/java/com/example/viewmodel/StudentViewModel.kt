@@ -974,4 +974,8 @@ class StudentViewModel(application: Application) : AndroidViewModel(application)
             System.currentTimeMillis() + 60_000L
         }
     }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun viewModelScopeJobForTesting(): kotlinx.coroutines.Job? =
+        viewModelScope.coroutineContext[kotlinx.coroutines.Job]
 }
