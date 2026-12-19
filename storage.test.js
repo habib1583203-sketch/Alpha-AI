@@ -91,6 +91,18 @@ test("Storage: Unauthenticated & ordinary user access control, unauthorized path
     aliceStorage.ref("creator_media/private/hijack.png").put(samplePng, { contentType: "image/png" })
   );
   await assertFails(
+    aliceStorage.ref("creator_media/admin_only/hijack.png").put(samplePng, { contentType: "image/png" })
+  );
+  await assertFails(
+    unverifiedAdminStorage.ref("creator_media/public/spoof.png").put(samplePng, { contentType: "image/png" })
+  );
+  await assertFails(
+    unverifiedAdminStorage.ref("creator_media/private/spoof.png").put(samplePng, { contentType: "image/png" })
+  );
+  await assertFails(
+    unverifiedAdminStorage.ref("creator_media/admin_only/spoof.png").put(samplePng, { contentType: "image/png" })
+  );
+  await assertFails(
     aliceStorage.ref("creator_media/other/unauthorized.png").put(samplePng, { contentType: "image/png" })
   );
   await assertFails(
@@ -164,6 +176,7 @@ test("Storage: Unauthenticated & ordinary user access control, unauthorized path
   );
   assert.ok(createOwnerResp.ok, `Expected Firestore owner seed ok, got ${createOwnerResp.status}`);
 
+  // Once primary owner UID is bound in Firestore, secondary UID with the same verified email is denied all admin Storage operations
   const secondaryHijackStorage = testEnv
     .authenticatedContext("second_uid_hijack", { email: ADMIN_EMAIL, email_verified: true })
     .storage();
@@ -173,11 +186,25 @@ test("Storage: Unauthenticated & ordinary user access control, unauthorized path
   await assertFails(
     secondaryHijackStorage.ref("creator_media/public/spoof.png").put(samplePng, { contentType: "image/png" })
   );
+  await assertFails(
+    secondaryHijackStorage.ref("creator_media/private/spoof.png").put(samplePng, { contentType: "image/png" })
+  );
+  await assertFails(
+    secondaryHijackStorage.ref("creator_media/admin_only/spoof.png").put(samplePng, { contentType: "image/png" })
+  );
   await assertFails(secondaryHijackStorage.ref("creator_media/private/family.png").delete());
+  await assertFails(secondaryHijackStorage.ref("creator_media/admin_only/internal.png").delete());
 
-  // Bound single owner retains full Storage access
+  // Bound single owner retains full Storage access (public, private, admin_only)
   await assertSucceeds(adminStorage.ref("creator_media/private/family.png").getDownloadURL());
+  await assertSucceeds(adminStorage.ref("creator_media/admin_only/internal.png").getDownloadURL());
   await assertSucceeds(
     adminStorage.ref("creator_media/admin_only/bound_ok.png").put(samplePng, { contentType: "image/png" })
   );
+  await assertSucceeds(
+    adminStorage.ref("creator_media/public/bound_public.png").put(samplePng, { contentType: "image/png" })
+  );
+  await assertFails(secondaryHijackStorage.ref("creator_media/public/bound_public.png").delete());
+  await assertSucceeds(aliceStorage.ref("creator_media/public/bound_public.png").getDownloadURL());
+  await assertFails(aliceStorage.ref("creator_media/admin_only/bound_ok.png").getDownloadURL());
 });

@@ -198,6 +198,65 @@ class UniversalLanguageAndOwnerSecurityTest {
     }
 
     @Test
+    fun isAuthorizedForAdminPanel_rejectsNullBlankInvalidAndOrdinaryUids_allowsOnlyBoundOwnerUid() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val backend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "owner_habib_uid_1",
+            currentVerifiedEmail = "habib1583203@gmail.com"
+        )
+        val vm = AdminViewModel(app).apply { setBackendForTesting(backend) }
+
+        // Establish verified, permanently bound owner UID
+        assertTrue(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        assertTrue(vm.authenticateSuspend("4515"))
+        assertTrue(vm.completeInitialStrongPasswordSetupSuspend("Habib@Alpha2026!", "Habib@Alpha2026!"))
+        assertEquals("owner_habib_uid_1", backend.ownerBoundUid)
+
+        // Null and blank UIDs must always be denied
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = null))
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = ""))
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "   "))
+        assertFalse(vm.canRunSystemHealthCheckNow(isUserSignedIn = true, currentUserId = null))
+        assertFalse(vm.canRunSystemHealthCheckNow(isUserSignedIn = true, currentUserId = ""))
+
+        // Malformed, whitespace-padded, local placeholder, and oversized UIDs must be denied
+        val invalidUids = listOf(
+            "local_user_1",
+            "owner_habib_uid_1 ",
+            " owner_habib_uid_1",
+            "owner/habib",
+            "owner uid",
+            "owner\$uid",
+            "a".repeat(129)
+        )
+        invalidUids.forEach { badUid ->
+            assertFalse("Expected invalid UID rejected: '$badUid'", vm.isAuthorizedForAdminPanel(true, badUid))
+            assertFalse("Expected invalid UID blocked for health check: '$badUid'", vm.canRunSystemHealthCheckNow(true, badUid))
+        }
+
+        // Signed-out state and ordinary/secondary UIDs must be denied even with valid format
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = false, currentUserId = "owner_habib_uid_1"))
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "alice_ordinary_uid"))
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "second_uid_hijack"))
+
+        // Only the verified, permanently bound owner UID is authorized
+        assertTrue(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "owner_habib_uid_1"))
+        assertTrue(vm.canRunSystemHealthCheckNow(isUserSignedIn = true, currentUserId = "owner_habib_uid_1"))
+
+        // When backend cannot confirm a valid verifiedOwnerUid, access must fail closed even if server role check passed
+        val nullUidBackend = object : CreatorAdminBackend by backend {
+            override suspend fun checkServerAdminRole(): Boolean = true
+            override suspend fun verifiedOwnerUid(): String? = null
+        }
+        val nullUidVm = AdminViewModel(app).apply { setBackendForTesting(nullUidBackend) }
+        assertTrue(nullUidVm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        assertFalse(nullUidVm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "owner_habib_uid_1"))
+        assertFalse(nullUidVm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = null))
+        assertFalse(nullUidVm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = ""))
+    }
+
+    @Test
     fun navRouteGuard_blocksDirectAdminNavigationForOrdinaryUsers() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = AdminViewModel(app).apply {

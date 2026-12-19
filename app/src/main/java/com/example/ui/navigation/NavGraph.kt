@@ -32,6 +32,7 @@ import com.example.viewmodel.ChatViewModel
 import com.example.viewmodel.SettingsViewModel
 import com.example.viewmodel.StudentViewModel
 import com.example.ui.screens.admin.AdminPanelScreen
+import com.example.util.SystemHealthCommandParser
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -155,7 +156,42 @@ fun AlphaNavHost(
                     onAttachUri = { uri -> chatViewModel.attachUri(uri) },
                     onClearAttachment = { chatViewModel.clearPendingAttachment() },
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
-                    onSendMessage = { text -> chatViewModel.sendMessage(text, settings.memoryEnabled, settings) },
+                    onSendMessage = { text ->
+                        val healthCmd = SystemHealthCommandParser.parse(text)
+                        if (healthCmd != null) {
+                            when {
+                                adminViewModel.canRunSystemHealthCheckNow(userProfile.isAuthenticated, userProfile.id) -> {
+                                    coroutineScope.launch {
+                                        val res = adminViewModel.runSystemHealthCheckSuspend(
+                                            rawCommand = text,
+                                            currentUserId = userProfile.id
+                                        )
+                                        val reply = res.fold(
+                                            onSuccess = { it.markdownSummary },
+                                            onFailure = { err ->
+                                                "System Self-Inspection could not complete: ${err.localizedMessage ?: "Unauthorized or unexpected error."}"
+                                            }
+                                        )
+                                        chatViewModel.recordAdminHealthReply(text, reply)
+                                    }
+                                }
+                                adminViewModel.isAuthorizedForAdminPanel(userProfile.isAuthenticated, userProfile.id) -> {
+                                    chatViewModel.recordAdminHealthReply(
+                                        text,
+                                        "Administrator role verified, but your Admin Panel session is currently locked. Open **Settings → Admin Panel**, unlock with your administrator password, and run **${healthCmd.label}** again."
+                                    )
+                                }
+                                else -> {
+                                    chatViewModel.recordAdminHealthReply(
+                                        text,
+                                        "System Self-Inspection & Health Check diagnostics are restricted to the verified Administrator account."
+                                    )
+                                }
+                            }
+                        } else {
+                            chatViewModel.sendMessage(text, settings.memoryEnabled, settings)
+                        }
+                    },
                     onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled, settings) },
                     onRunCode = if (SecureCodeSandboxService.isAvailable()) {
                         { lang, code -> chatViewModel.runCodeInSandbox(lang, code) }

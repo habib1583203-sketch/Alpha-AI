@@ -694,6 +694,27 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun recordAdminHealthReply(userPrompt: String, assistantReply: String) {
+        viewModelScope.launch {
+            val convId = _currentConversationId.value ?: startNewConversation("System Health Check")
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "user",
+                content = userPrompt,
+                userId = _userId.value,
+                detectedLanguage = "English"
+            )
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = assistantReply,
+                userId = _userId.value,
+                detectedLanguage = "English"
+            )
+            _chatUiState.value = ChatUiState.Idle
+        }
+    }
+
     fun deleteAllUserData() {
         viewModelScope.launch {
             val uid = _userId.value

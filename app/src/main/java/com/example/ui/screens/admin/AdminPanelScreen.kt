@@ -38,7 +38,8 @@ import java.util.Locale
 private enum class AdminDashboardTab(val label: String) {
     OVERVIEW("Overview"),
     KNOWLEDGE("Knowledge"),
-    MEDIA("Media")
+    MEDIA("Media"),
+    HEALTH("Health")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -448,6 +449,11 @@ fun AdminPanelScreen(
                                 showMediaDialog = true
                             },
                             onDeleteClick = { media -> pendingDeleteMedia = media }
+                        )
+
+                        AdminDashboardTab.HEALTH -> SystemHealthTabContent(
+                            viewModel = viewModel,
+                            currentUserId = currentUserId
                         )
                     }
                 }

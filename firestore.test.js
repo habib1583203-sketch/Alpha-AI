@@ -233,10 +233,18 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
 
   const now = new Date(Date.now() - 2000);
 
-  // 1. Ordinary & unverified users CANNOT create /admin_owner/primary
+  // 1. Ordinary & unverified users CANNOT create /admin_owner/primary (even spoofing ownerEmail/ownerUid)
   await assertFails(
     aliceDb.collection("admin_owner").doc("primary").set({
       ownerUid: ALICE_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ADMIN_UID,
       ownerEmail: ADMIN_EMAIL,
       isOwnerLocked: true,
       boundAt: now,
@@ -248,6 +256,41 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
       ownerEmail: ADMIN_EMAIL,
       isOwnerLocked: true,
       boundAt: now,
+    })
+  );
+
+  // 1b. Even the verified bootstrap owner CANNOT write malformed or unlocked binding docs
+  await assertFails(
+    adminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ADMIN_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: false,
+      boundAt: now,
+    })
+  );
+  await assertFails(
+    adminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ALICE_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+  await assertFails(
+    adminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ADMIN_UID,
+      ownerEmail: "wrong@example.com",
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+  await assertFails(
+    adminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: ADMIN_UID,
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+      extraField: "disallowed",
     })
   );
 
@@ -279,7 +322,55 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
       })
   );
 
-  // 3. /admin_owner/primary is strictly immutable (update/delete fail even for owner; secondary slot blocked)
+  // Seed private ADMIN_ONLY knowledge & media plus an ordinary user profile to verify strict isolation
+  await assertSucceeds(
+    adminDb.collection("creator_knowledge").doc("k_owner_secret").set({
+      title: "Admin Only Vault",
+      content: "Strictly private admin-only document.",
+      category: "Notes & Documents",
+      visibility: "ADMIN_ONLY",
+      tags: ["vault"],
+      linkedMediaIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("creator_media").doc("m_owner_secret").set({
+      title: "Admin Only Media",
+      caption: "Private internal asset",
+      category: "Gallery",
+      visibility: "ADMIN_ONLY",
+      storagePath: "creator_media/admin_only/internal.png",
+      downloadUrl: "https://example.com/internal.png",
+      mimeType: "image/png",
+      linkedKnowledgeIds: [],
+      authorUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "alice@example.com",
+      displayName: "Alice",
+      preferredName: "Ali",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // 3. /admin_owner/primary is strictly immutable (create/update/delete fail even for owner; secondary slot blocked)
+  await assertFails(
+    adminDb.collection("admin_owner").doc("primary").set({
+      ownerUid: "replacement_uid",
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
   await assertFails(
     adminDb.collection("admin_owner").doc("primary").update({ ownerUid: "someone_else" })
   );
@@ -296,11 +387,39 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
   // 4. Even a SECOND UID presenting the same verified email is strictly DENIED once primary owner is locked!
   await assertFails(secondUidWithSameEmailDb.collection("admin_owner").doc("primary").get());
   await assertFails(
+    secondUidWithSameEmailDb.collection("admin_owner").doc("primary").set({
+      ownerUid: "second_uid_hijack",
+      ownerEmail: ADMIN_EMAIL,
+      isOwnerLocked: true,
+      boundAt: now,
+    })
+  );
+  await assertFails(secondUidWithSameEmailDb.collection("admin_owner").doc("primary").delete());
+  await assertFails(secondUidWithSameEmailDb.collection("admins").doc(ADMIN_UID).get());
+  await assertFails(
+    secondUidWithSameEmailDb.collection("admins").doc(ADMIN_UID).collection("activity").get()
+  );
+  await assertFails(
+    secondUidWithSameEmailDb
+      .collection("admins")
+      .doc(ADMIN_UID)
+      .collection("activity")
+      .doc("act_hijack")
+      .set({
+        adminUid: ADMIN_UID,
+        action: "HIJACK",
+        details: "Should fail",
+        createdAt: now,
+      })
+  );
+  await assertFails(
     secondUidWithSameEmailDb
       .collection("admins")
       .doc("second_uid_hijack")
       .set(validAdminDocPayload("second_uid_hijack", now))
   );
+  await assertFails(secondUidWithSameEmailDb.collection("creator_knowledge").doc("k_owner_secret").get());
+  await assertFails(secondUidWithSameEmailDb.collection("creator_knowledge").get());
   await assertFails(
     secondUidWithSameEmailDb.collection("creator_knowledge").doc("hijack_rec").set({
       title: "Hijack",
@@ -314,6 +433,24 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
       updatedAt: now,
     })
   );
+  await assertFails(secondUidWithSameEmailDb.collection("creator_media").doc("m_owner_secret").get());
+  await assertFails(
+    secondUidWithSameEmailDb.collection("creator_media").doc("m_hijack").set({
+      title: "Hijack Media",
+      caption: "Should fail",
+      category: "Gallery",
+      visibility: "PUBLIC",
+      storagePath: "creator_media/public/hijack.png",
+      downloadUrl: "https://example.com/hijack.png",
+      mimeType: "image/png",
+      linkedKnowledgeIds: [],
+      authorUid: "second_uid_hijack",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(secondUidWithSameEmailDb.collection("creator_media").doc("m_owner_secret").delete());
+  await assertFails(secondUidWithSameEmailDb.collection("users").doc(ALICE_UID).get());
 
   // 5. Verified bound owner CAN perform legitimate password recovery/rotation while keeping immutable fields locked
   await assertSucceeds(
@@ -325,7 +462,7 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
     })
   );
 
-  // 6. Unverified spoofed admin & ordinary users CANNOT create, read, or list /admins or /admin_owner
+  // 6. Unverified spoofed admin & ordinary users CANNOT create, read, or list /admins, /activity, /admin_owner, or ADMIN_ONLY data
   await assertFails(
     unverifiedAdminDb
       .collection("admins")
@@ -338,12 +475,42 @@ test("Admin Authorization & Single-Owner UID Lock: only verified owner can bind 
       .doc(ALICE_UID)
       .set(validAdminDocPayload(ALICE_UID, now))
   );
+  await assertFails(
+    aliceDb
+      .collection("admins")
+      .doc(ADMIN_UID)
+      .collection("activity")
+      .doc("act_alice")
+      .set({
+        adminUid: ADMIN_UID,
+        action: "UNAUTHORIZED_WRITE",
+        details: "Must fail",
+        createdAt: now,
+      })
+  );
   await assertFails(aliceDb.collection("admin_owner").doc("primary").get());
   await assertFails(aliceDb.collection("admin_owner").get());
   await assertFails(aliceDb.collection("admins").doc(ADMIN_UID).get());
   await assertFails(aliceDb.collection("admins").get());
   await assertFails(
     aliceDb.collection("admins").doc(ADMIN_UID).collection("activity").get()
+  );
+  await assertFails(aliceDb.collection("creator_knowledge").doc("k_owner_secret").get());
+  await assertFails(aliceDb.collection("creator_media").doc("m_owner_secret").get());
+  await assertFails(
+    aliceDb.collection("creator_media").doc("m_alice_write").set({
+      title: "Unauthorized Media",
+      caption: "Must fail",
+      category: "Gallery",
+      visibility: "PUBLIC",
+      storagePath: "creator_media/public/alice.png",
+      downloadUrl: "https://example.com/alice.png",
+      mimeType: "image/png",
+      linkedKnowledgeIds: [],
+      authorUid: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
   );
 });
 

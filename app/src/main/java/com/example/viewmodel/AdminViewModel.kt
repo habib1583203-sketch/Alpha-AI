@@ -16,10 +16,14 @@ import com.example.model.AdminDashboardStats
 import com.example.model.AdminKnowledgeRecord
 import com.example.model.AdminMediaRecord
 import com.example.model.AdminUserSummary
+import com.example.model.SystemHealthCommand
+import com.example.model.SystemHealthReport
 import com.example.model.VisibilityLevel
 import com.example.util.AttachmentHelper
 import com.example.util.CreatorKnowledgeManager
 import com.example.util.PasswordSecurityHelper
+import com.example.util.SystemHealthCommandParser
+import com.example.util.SystemSelfInspector
 import com.example.util.ensureFirebaseInitialized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -103,6 +107,18 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     var stats by mutableStateOf(AdminDashboardStats())
         private set
 
+    var systemHealthReport by mutableStateOf<SystemHealthReport?>(null)
+        private set
+
+    var isRunningHealthCheck by mutableStateOf(false)
+        private set
+
+    var healthCheckError by mutableStateOf<String?>(null)
+        private set
+
+    var healthCommandInput by mutableStateOf("")
+        private set
+
     val filteredKnowledgeRecords: List<AdminKnowledgeRecord>
         get() {
             val q = searchQuery.trim().lowercase()
@@ -153,13 +169,24 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         touchSessionIfActive()
     }
 
+    companion object {
+        // Matches firestore.rules isValidId(id) and blocks local offline placeholder IDs.
+        private val FIREBASE_UID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
+        private const val LOCAL_OFFLINE_USER_ID = "local_user_1"
+
+        internal fun isValidFirebaseUid(uid: String?): Boolean {
+            if (uid.isNullOrBlank()) return false
+            if (uid != uid.trim()) return false
+            if (uid == LOCAL_OFFLINE_USER_ID) return false
+            return FIREBASE_UID_REGEX.matches(uid)
+        }
+    }
+
     fun isAuthorizedForAdminPanel(isUserSignedIn: Boolean, currentUserId: String? = null): Boolean {
         if (!isUserSignedIn || !isServerVerifiedAdmin) return false
         val expectedUid = verifiedOwnerUid
-        if (!expectedUid.isNullOrBlank() && !currentUserId.isNullOrBlank()) {
-            return expectedUid == currentUserId
-        }
-        return true
+        if (!isValidFirebaseUid(expectedUid) || !isValidFirebaseUid(currentUserId)) return false
+        return expectedUid == currentUserId
     }
 
     suspend fun refreshRoleAndAccountState(
@@ -192,7 +219,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                 resetLockState()
                 false
             } else {
-                verifiedOwnerUid = backend.verifiedOwnerUid() ?: currentUserId
+                verifiedOwnerUid = backend.verifiedOwnerUid()?.takeIf { isValidFirebaseUid(it) }
                 val accountRes = backend.fetchAdminAccountState()
                 val account = accountRes.getOrNull()
                 val accountBoundUid = account?.verifiedOwnerUid?.takeIf { it.isNotBlank() }
@@ -509,6 +536,10 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         mediaRecords = emptyList()
         usersList = emptyList()
         activityLog = emptyList()
+        systemHealthReport = null
+        healthCheckError = null
+        isRunningHealthCheck = false
+        healthCommandInput = ""
         CreatorKnowledgeManager.clearAdminOnlyRecords()
     }
 
@@ -765,5 +796,82 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                 "Restricted"
             }
         )
+    }
+
+    // --- System Self-Inspection & Health Check (Admin-Only) ---
+
+    fun updateHealthCommandInput(value: String) {
+        healthCommandInput = value
+        touchSessionIfActive()
+    }
+
+    fun clearHealthMessages() {
+        healthCheckError = null
+    }
+
+    fun canRunSystemHealthCheckNow(isUserSignedIn: Boolean, currentUserId: String?): Boolean {
+        if (checkSessionTimeout()) return false
+        return isAuthorizedForAdminPanel(isUserSignedIn, currentUserId) && isAdminAuthenticated
+    }
+
+    suspend fun runSystemHealthCheckSuspend(
+        rawCommand: String = "Check your complete system.",
+        currentUserId: String = verifiedOwnerUid ?: "local_user_1",
+        workspaceRootOverride: java.io.File? = null
+    ): Result<SystemHealthReport> {
+        healthCheckError = null
+        if (!ensureActiveSession()) {
+            val msg = "Verified and unlocked Administrator session is required for system self-inspection."
+            healthCheckError = msg
+            return Result.failure(SecurityException(msg))
+        }
+
+        val parsed: SystemHealthCommand = SystemHealthCommandParser.parse(rawCommand)
+            ?: SystemHealthCommand(
+                category = com.example.model.DiagnosticCategory.FULL_REPORT,
+                label = "Complete System Check",
+                rawInput = rawCommand.ifBlank { "Check your complete system." }
+            )
+
+        isRunningHealthCheck = true
+        return try {
+            val result = SystemSelfInspector.runInspection(
+                context = getApplication(),
+                command = parsed,
+                currentUserId = currentUserId,
+                isAuthorizedAdmin = isServerVerifiedAdmin && isAdminAuthenticated,
+                workspaceRootOverride = workspaceRootOverride
+            )
+            result.onSuccess { report ->
+                systemHealthReport = report
+                statusMessage = "System check complete (${report.overallScore}/100 • ${report.issues.size} advisory item(s))."
+                val backend = resolveBackend()
+                if (backend != null) {
+                    runCatching {
+                        backend.logAdminAction(
+                            "SYSTEM_HEALTH_CHECK",
+                            "Ran ${parsed.category.name} inspection (score ${report.overallScore}/100, ${report.passedTestsCount}/${report.selfTests.size} self-tests passed)."
+                        )
+                    }
+                    runCatching {
+                        backend.fetchRecentActivity().getOrNull()?.let { activityLog = it }
+                    }
+                }
+            }.onFailure { err ->
+                healthCheckError = err.localizedMessage ?: "System self-inspection failed."
+            }
+            result
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            isRunningHealthCheck = false
+        }
+    }
+
+    fun runSystemHealthCheck(rawCommand: String, currentUserId: String? = null) {
+        val uid = currentUserId ?: verifiedOwnerUid ?: "local_user_1"
+        viewModelScope.launch {
+            runSystemHealthCheckSuspend(rawCommand = rawCommand, currentUserId = uid)
+        }
     }
 }
