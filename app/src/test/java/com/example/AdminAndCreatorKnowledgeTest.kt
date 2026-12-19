@@ -51,6 +51,9 @@ private class FakeCreatorAdminBackend(
 
     override suspend fun checkServerAdminRole(): Boolean = !failNetwork && isAdminRole
 
+    override suspend fun verifiedOwnerUid(): String? =
+        if (!failNetwork && isAdminRole) "uid_admin" else null
+
     override suspend fun fetchAdminAccountState(): Result<AdminAccountState?> {
         if (failNetwork) return Result.failure(IllegalStateException("Network offline"))
         return Result.success(storedAccount)

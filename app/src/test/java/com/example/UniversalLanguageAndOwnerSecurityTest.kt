@@ -12,6 +12,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AlphaDatabase
 import com.example.data.remote.CreatorAdminBackend
+import com.example.data.remote.OwnerVerificationResult
 import com.example.data.repository.AiRepository
 import com.example.data.repository.CentralAiOrchestrator
 import com.example.data.repository.IntentType
@@ -27,11 +28,14 @@ import com.example.model.VisibilityLevel
 import com.example.ui.navigation.Screen
 import com.example.ui.screens.admin.AdminPanelScreen
 import com.example.ui.screens.creator.CreatorInfoScreen
+import com.example.ui.screens.settings.SettingsScreen
 import com.example.ui.theme.AlphaAITheme
 import com.example.util.CreatorKnowledgeManager
 import com.example.util.PasswordSecurityHelper
 import com.example.util.TtsHelper
 import com.example.viewmodel.AdminViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -248,12 +252,240 @@ class UniversalLanguageAndOwnerSecurityTest {
         val nullUidBackend = object : CreatorAdminBackend by backend {
             override suspend fun checkServerAdminRole(): Boolean = true
             override suspend fun verifiedOwnerUid(): String? = null
+            override suspend fun verifyOwnerAccess(): OwnerVerificationResult =
+                OwnerVerificationResult.BindingInvalidOrMismatch("Backend verified role without returning a valid owner UID.")
         }
         val nullUidVm = AdminViewModel(app).apply { setBackendForTesting(nullUidBackend) }
-        assertTrue(nullUidVm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        assertFalse(nullUidVm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        assertFalse(nullUidVm.isServerVerifiedAdmin)
         assertFalse(nullUidVm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "owner_habib_uid_1"))
         assertFalse(nullUidVm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = null))
         assertFalse(nullUidVm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = ""))
+    }
+
+    @Test
+    fun settingsVisibility_verifiedOwnerSeesAdminPanel_andCanOpenIt() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val backend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "owner_habib_uid_1",
+            currentVerifiedEmail = "habib1583203@gmail.com"
+        ).apply { ownerBoundUid = "owner_habib_uid_1" }
+        val vm = AdminViewModel(app).apply { setBackendForTesting(backend) }
+
+        assertTrue(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "owner_habib_uid_1"))
+        var openedAdmin = false
+
+        composeRule.setContent {
+            AlphaAITheme {
+                val authorized = vm.isAuthorizedForAdminPanel(true, "owner_habib_uid_1")
+                SettingsScreen(
+                    settings = AppSettings(),
+                    onUpdateLanguage = { _, _ -> },
+                    onToggleAlwaysShowTranslation = {},
+                    onToggleDataSaving = {},
+                    onToggleNotifications = {},
+                    onOpenLiveVoice = {},
+                    onOpenProfile = {},
+                    showAdminPanelEntry = authorized,
+                    onOpenAdminPanel = { if (authorized) openedAdmin = true },
+                    onBack = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("admin_panel_settings_entry"))
+        composeRule.onNodeWithTag("admin_panel_settings_entry").assertIsDisplayed().performClick()
+        assertTrue(openedAdmin)
+    }
+
+    @Test
+    fun settingsVisibility_ordinaryAccountSeesNeitherAdminPanelNorDiagnostic() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val backend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "ordinary_alice_uid",
+            currentVerifiedEmail = "alice@example.com"
+        ).apply { ownerBoundUid = "owner_habib_uid_1" }
+        val vm = AdminViewModel(app).apply { setBackendForTesting(backend) }
+
+        assertFalse(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "ordinary_alice_uid"))
+        assertFalse(vm.shouldShowOwnerDiagnostic(isUserSignedIn = true, userEmail = "alice@example.com"))
+
+        composeRule.setContent {
+            AlphaAITheme {
+                SettingsScreen(
+                    settings = AppSettings(),
+                    onUpdateLanguage = { _, _ -> },
+                    onToggleAlwaysShowTranslation = {},
+                    onToggleDataSaving = {},
+                    onToggleNotifications = {},
+                    onOpenLiveVoice = {},
+                    onOpenProfile = {},
+                    showAdminPanelEntry = vm.isAuthorizedForAdminPanel(true, "ordinary_alice_uid"),
+                    isCheckingAdminRole = false,
+                    adminVerificationDiagnostic = null,
+                    onBack = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_panel_settings_entry").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_verification_diagnostic").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_verification_loading").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun settingsAndBinding_invalidOrMissingOwnerBindingFailsClosedAndShowsOwnerDiagnostic() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val baseBackend = SingleOwnerMockBackend()
+        val mismatchBackend = object : CreatorAdminBackend by baseBackend {
+            override suspend fun verifyOwnerAccess(): OwnerVerificationResult =
+                OwnerVerificationResult.BindingInvalidOrMismatch(
+                    "This Google account UID does not match the permanently bound owner UID."
+                )
+        }
+        val vm = AdminViewModel(app).apply { setBackendForTesting(mismatchBackend) }
+
+        assertFalse(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "second_uid_hijack"))
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "second_uid_hijack"))
+        assertTrue(vm.shouldShowOwnerDiagnostic(isUserSignedIn = true, userEmail = "habib1583203@gmail.com"))
+        assertTrue(vm.ownerDiagnosticMessage?.contains("bound owner UID") == true)
+
+        var retried = false
+        composeRule.setContent {
+            AlphaAITheme {
+                val showDiag = vm.shouldShowOwnerDiagnostic(true, "habib1583203@gmail.com")
+                SettingsScreen(
+                    settings = AppSettings(),
+                    onUpdateLanguage = { _, _ -> },
+                    onToggleAlwaysShowTranslation = {},
+                    onToggleDataSaving = {},
+                    onToggleNotifications = {},
+                    onOpenLiveVoice = {},
+                    onOpenProfile = {},
+                    showAdminPanelEntry = vm.isAuthorizedForAdminPanel(true, "second_uid_hijack"),
+                    isCheckingAdminRole = showDiag && vm.isCheckingRole,
+                    adminVerificationDiagnostic = if (showDiag && !vm.isCheckingRole) vm.ownerDiagnosticMessage else null,
+                    onRetryAdminVerification = { retried = true },
+                    onBack = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("admin_verification_diagnostic"))
+        composeRule.onNodeWithTag("admin_verification_diagnostic").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_panel_settings_entry").fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("admin_verification_retry_button").performClick()
+        assertTrue(retried)
+    }
+
+    @Test
+    fun settingsVisibility_asyncVerificationLoadingTransitionsCleanlyToVisibleAdminPanel() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val gate = CompletableDeferred<OwnerVerificationResult>()
+        val baseBackend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "owner_habib_uid_1",
+            currentVerifiedEmail = "habib1583203@gmail.com"
+        )
+        var useTransientError = true
+        val asyncBackend = object : CreatorAdminBackend by baseBackend {
+            override suspend fun verifyOwnerAccess(): OwnerVerificationResult {
+                return if (useTransientError) {
+                    OwnerVerificationResult.BackendError("Cannot reach Firebase right now.")
+                } else {
+                    gate.await()
+                }
+            }
+        }
+        val vm = AdminViewModel(app).apply { setBackendForTesting(asyncBackend) }
+
+        composeRule.setContent {
+            AlphaAITheme {
+                val authorized = vm.isAuthorizedForAdminPanel(true, "owner_habib_uid_1")
+                val showDiag = vm.shouldShowOwnerDiagnostic(true, "habib1583203@gmail.com")
+                SettingsScreen(
+                    settings = AppSettings(),
+                    onUpdateLanguage = { _, _ -> },
+                    onToggleAlwaysShowTranslation = {},
+                    onToggleDataSaving = {},
+                    onToggleNotifications = {},
+                    onOpenLiveVoice = {},
+                    onOpenProfile = {},
+                    showAdminPanelEntry = authorized,
+                    isCheckingAdminRole = showDiag && vm.isCheckingRole,
+                    adminVerificationDiagnostic = if (showDiag && !vm.isCheckingRole) vm.ownerDiagnosticMessage else null,
+                    onBack = {}
+                )
+            }
+        }
+
+        // 1. Transient failure shows diagnostic (not permanently hidden without reason)
+        assertFalse(vm.refreshRoleAndAccountState(true, "owner_habib_uid_1"))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("admin_verification_diagnostic"))
+        composeRule.onNodeWithTag("admin_verification_diagnostic").assertIsDisplayed()
+
+        // 2. Retry enters loading state and then completes cleanly -> Admin Panel appears!
+        useTransientError = false
+        val job = launch { vm.refreshRoleAndAccountState(true, "owner_habib_uid_1") }
+        testScheduler.runCurrent()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("admin_verification_loading"))
+        composeRule.onNodeWithTag("admin_verification_loading").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_panel_settings_entry").fetchSemanticsNodes().size)
+
+        gate.complete(OwnerVerificationResult.Verified(ownerUid = "owner_habib_uid_1", bindingExists = true))
+        testScheduler.advanceUntilIdle()
+        job.join()
+        composeRule.waitForIdle()
+
+        assertTrue(vm.isAuthorizedForAdminPanel(true, "owner_habib_uid_1"))
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("admin_panel_settings_entry"))
+        composeRule.onNodeWithTag("admin_panel_settings_entry").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_verification_loading").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_verification_diagnostic").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun navRouteGuard_blocksDirectAdminNavigationForSecondaryAccountWithSameEmail() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val backend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "second_uid_hijack",
+            currentVerifiedEmail = "habib1583203@gmail.com"
+        ).apply { ownerBoundUid = "owner_habib_uid_1" }
+        val vm = AdminViewModel(app).apply { setBackendForTesting(backend) }
+
+        composeRule.setContent {
+            val navController = rememberNavController()
+            AlphaAITheme {
+                NavHost(navController = navController, startDestination = Screen.AdminPanel.route) {
+                    composable(Screen.Chat.route) {
+                        androidx.compose.material3.Text("Safe Chat Screen")
+                    }
+                    composable(Screen.AdminPanel.route) {
+                        val authorized = vm.isAuthorizedForAdminPanel(true, "second_uid_hijack")
+                        androidx.compose.runtime.LaunchedEffect(vm.isCheckingRole, authorized) {
+                            if (!vm.isCheckingRole && !authorized) {
+                                navController.navigate(Screen.Chat.route) {
+                                    popUpTo(Screen.AdminPanel.route) { inclusive = true }
+                                }
+                            }
+                        }
+                        if (authorized) {
+                            AdminPanelScreen(viewModel = vm, isUserSignedIn = true, currentUserId = "second_uid_hijack", onBack = {})
+                        }
+                    }
+                }
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Safe Chat Screen").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("Administrator Verification").fetchSemanticsNodes().size)
     }
 
     @Test

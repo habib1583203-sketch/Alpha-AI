@@ -13,9 +13,25 @@ import com.example.model.VisibilityLevel
  * Abstraction for the server-backed Creator Knowledge, Media Storage, and Admin Auth service.
  * Implemented in production by FirebaseCreatorRepository (Firestore + Firebase Storage).
  */
+sealed interface OwnerVerificationResult {
+    data class Verified(val ownerUid: String, val bindingExists: Boolean) : OwnerVerificationResult
+    data object NotOwner : OwnerVerificationResult
+    data class UnverifiedEmail(val email: String) : OwnerVerificationResult
+    data class BindingInvalidOrMismatch(val reason: String) : OwnerVerificationResult
+    data class BackendError(val reason: String) : OwnerVerificationResult
+}
+
 interface CreatorAdminBackend {
     suspend fun checkServerAdminRole(): Boolean
     suspend fun verifiedOwnerUid(): String? = null
+    suspend fun verifyOwnerAccess(): OwnerVerificationResult {
+        if (!checkServerAdminRole()) return OwnerVerificationResult.NotOwner
+        val uid = verifiedOwnerUid()?.takeIf { it.isNotBlank() }
+            ?: return OwnerVerificationResult.BindingInvalidOrMismatch(
+                "Backend verified role without returning a valid owner UID."
+            )
+        return OwnerVerificationResult.Verified(ownerUid = uid, bindingExists = true)
+    }
     suspend fun fetchAdminAccountState(): Result<AdminAccountState?>
     suspend fun saveStrongAdminPassword(newPassword: String, sessionTimeoutMinutes: Int = 15): Result<AdminAccountState>
     suspend fun recoverAdminPasswordWithVerifiedOwner(

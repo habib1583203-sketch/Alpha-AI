@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.remote.CreatorAdminBackend
 import com.example.data.remote.FirebaseCreatorRepository
+import com.example.data.remote.OwnerVerificationResult
 import com.example.model.AdminAccountState
 import com.example.model.AdminActivityEntry
 import com.example.model.AdminDashboardStats
@@ -49,6 +50,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var lastCheckedUserId: String? = null
+    private var verificationGeneration: Long = 0L
 
     var isCheckingRole by mutableStateOf(false)
         private set
@@ -57,6 +59,15 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     var verifiedOwnerUid by mutableStateOf<String?>(null)
+        private set
+
+    var ownerVerificationState by mutableStateOf<OwnerVerificationResult>(OwnerVerificationResult.NotOwner)
+        private set
+
+    var ownerDiagnosticMessage by mutableStateOf<String?>(null)
+        private set
+
+    var isOwnerBindingPending by mutableStateOf(false)
         private set
 
     var isInitialSetupPending by mutableStateOf(true)
@@ -189,63 +200,169 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         return expectedUid == currentUserId
     }
 
+    fun shouldShowOwnerDiagnostic(isUserSignedIn: Boolean, userEmail: String?): Boolean {
+        if (!isUserSignedIn) return false
+        if (!userEmail.equals(FirebaseCreatorRepository.BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true)) return false
+        return isCheckingRole || !ownerDiagnosticMessage.isNullOrBlank()
+    }
+
     suspend fun refreshRoleAndAccountState(
         isSignedInUser: Boolean,
         currentUserId: String? = null
     ): Boolean {
+        val generation = ++verificationGeneration
         val accountChanged = !currentUserId.isNullOrBlank() && currentUserId != lastCheckedUserId
         if (!isSignedInUser || accountChanged) {
             isServerVerifiedAdmin = false
             verifiedOwnerUid = null
+            ownerVerificationState = OwnerVerificationResult.NotOwner
+            ownerDiagnosticMessage = null
+            isOwnerBindingPending = false
             resetLockState()
         }
         lastCheckedUserId = currentUserId
 
         if (!isSignedInUser) {
+            if (generation == verificationGeneration) {
+                isCheckingRole = false
+            }
             return false
         }
         val backend = resolveBackend() ?: run {
-            resetLockState()
-            isServerVerifiedAdmin = false
-            verifiedOwnerUid = null
+            if (generation == verificationGeneration) {
+                resetLockState()
+                isServerVerifiedAdmin = false
+                verifiedOwnerUid = null
+                ownerVerificationState = OwnerVerificationResult.BackendError(
+                    "Firebase is not initialized in this build, so owner verification cannot run."
+                )
+                ownerDiagnosticMessage =
+                    "Firebase is not initialized in this build, so owner verification cannot run."
+                isOwnerBindingPending = false
+                isCheckingRole = false
+            }
             return false
         }
         isCheckingRole = true
         return try {
-            val verified = backend.checkServerAdminRole()
-            isServerVerifiedAdmin = verified
-            if (!verified) {
-                verifiedOwnerUid = null
-                resetLockState()
-                false
-            } else {
-                verifiedOwnerUid = backend.verifiedOwnerUid()?.takeIf { isValidFirebaseUid(it) }
-                val accountRes = backend.fetchAdminAccountState()
-                val account = accountRes.getOrNull()
-                val accountBoundUid = account?.verifiedOwnerUid?.takeIf { it.isNotBlank() }
-                if (accountBoundUid != null && !currentUserId.isNullOrBlank() && accountBoundUid != currentUserId) {
+            val result = backend.verifyOwnerAccess()
+            if (generation != verificationGeneration) {
+                return isAuthorizedForAdminPanel(isSignedInUser, currentUserId)
+            }
+            when (result) {
+                is OwnerVerificationResult.Verified -> {
+                    if (!isValidFirebaseUid(result.ownerUid)) {
+                        isServerVerifiedAdmin = false
+                        verifiedOwnerUid = null
+                        ownerVerificationState = OwnerVerificationResult.BindingInvalidOrMismatch(
+                            "Verified owner UID is missing or invalid."
+                        )
+                        ownerDiagnosticMessage = "Verified owner UID is missing or invalid."
+                        isOwnerBindingPending = false
+                        resetLockState()
+                        false
+                    } else if (!currentUserId.isNullOrBlank() && result.ownerUid != currentUserId) {
+                        isServerVerifiedAdmin = false
+                        verifiedOwnerUid = null
+                        ownerVerificationState = OwnerVerificationResult.BindingInvalidOrMismatch(
+                            "Signed-in account UID does not match the bound owner UID."
+                        )
+                        ownerDiagnosticMessage =
+                            "Signed-in account UID does not match the bound owner UID."
+                        isOwnerBindingPending = false
+                        resetLockState()
+                        false
+                    } else {
+                        isServerVerifiedAdmin = true
+                        verifiedOwnerUid = result.ownerUid
+                        ownerVerificationState = result
+                        ownerDiagnosticMessage = null
+                        isOwnerBindingPending = !result.bindingExists
+
+                        val accountRes = backend.fetchAdminAccountState()
+                        if (generation != verificationGeneration) {
+                            return isAuthorizedForAdminPanel(isSignedInUser, currentUserId)
+                        }
+                        val account = accountRes.getOrNull()
+                        val accountBoundUid = account?.verifiedOwnerUid?.takeIf { it.isNotBlank() }
+                        if (accountBoundUid != null && accountBoundUid != result.ownerUid) {
+                            isServerVerifiedAdmin = false
+                            verifiedOwnerUid = null
+                            ownerVerificationState = OwnerVerificationResult.BindingInvalidOrMismatch(
+                                "Stored admin account UID does not match the verified owner UID."
+                            )
+                            ownerDiagnosticMessage =
+                                "Stored admin account UID does not match the verified owner UID."
+                            isOwnerBindingPending = false
+                            resetLockState()
+                            return false
+                        }
+                        adminAccountState = account
+                        isInitialSetupPending = account == null || account.mustChangeInitialPin || account.passwordHash.isBlank()
+                        if (isInitialSetupPending && isAdminAuthenticated) {
+                            isAdminAuthenticated = false
+                        }
+                        true
+                    }
+                }
+                OwnerVerificationResult.NotOwner -> {
                     isServerVerifiedAdmin = false
                     verifiedOwnerUid = null
+                    ownerVerificationState = result
+                    ownerDiagnosticMessage = null
+                    isOwnerBindingPending = false
                     resetLockState()
-                    return false
+                    false
                 }
-                adminAccountState = account
-                isInitialSetupPending = account == null || account.mustChangeInitialPin || account.passwordHash.isBlank()
-                if (isInitialSetupPending && isAdminAuthenticated) {
-                    isAdminAuthenticated = false
+                is OwnerVerificationResult.UnverifiedEmail -> {
+                    isServerVerifiedAdmin = false
+                    verifiedOwnerUid = null
+                    ownerVerificationState = result
+                    ownerDiagnosticMessage =
+                        "Your Google email is not marked as verified in Firebase Auth. Verify your email, sign in again, and tap Retry."
+                    isOwnerBindingPending = false
+                    resetLockState()
+                    false
                 }
-                true
+                is OwnerVerificationResult.BindingInvalidOrMismatch -> {
+                    isServerVerifiedAdmin = false
+                    verifiedOwnerUid = null
+                    ownerVerificationState = result
+                    ownerDiagnosticMessage = result.reason
+                    isOwnerBindingPending = false
+                    resetLockState()
+                    false
+                }
+                is OwnerVerificationResult.BackendError -> {
+                    isServerVerifiedAdmin = false
+                    verifiedOwnerUid = null
+                    ownerVerificationState = result
+                    ownerDiagnosticMessage = result.reason
+                    isOwnerBindingPending = false
+                    resetLockState()
+                    false
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(ADMIN_VM_TAG, "Role verification error: ${e.message}")
-            isServerVerifiedAdmin = false
-            verifiedOwnerUid = null
-            resetLockState()
+            if (generation == verificationGeneration) {
+                Log.w(ADMIN_VM_TAG, "Role verification error: ${e.message}")
+                isServerVerifiedAdmin = false
+                verifiedOwnerUid = null
+                ownerVerificationState = OwnerVerificationResult.BackendError(
+                    "Owner verification failed. Check connectivity and tap Retry."
+                )
+                ownerDiagnosticMessage =
+                    "Owner verification failed. Check connectivity and tap Retry."
+                isOwnerBindingPending = false
+                resetLockState()
+            }
             false
         } finally {
-            isCheckingRole = false
+            if (generation == verificationGeneration) {
+                isCheckingRole = false
+            }
         }
     }
 

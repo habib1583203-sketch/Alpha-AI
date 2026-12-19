@@ -45,6 +45,9 @@ fun SettingsScreen(
     onOpenTrash: () -> Unit = {},
     onOpenCreatorInfo: () -> Unit = {},
     showAdminPanelEntry: Boolean = false,
+    isCheckingAdminRole: Boolean = false,
+    adminVerificationDiagnostic: String? = null,
+    onRetryAdminVerification: () -> Unit = {},
     onOpenAdminPanel: () -> Unit = {},
     onDeleteAllUserData: () -> Unit = {},
     onUpdatePreferredPersonality: (String) -> Unit = {},
@@ -282,6 +285,80 @@ fun SettingsScreen(
                         onClick = onOpenAdminPanel,
                         modifier = Modifier.testTag("admin_panel_settings_entry")
                     )
+                } else if (isCheckingAdminRole) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .testTag("admin_verification_loading"),
+                        color = AlphaSurface
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                color = AlphaGold,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = "Verifying owner access…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AlphaTextSecondary
+                            )
+                        }
+                    }
+                } else if (!adminVerificationDiagnostic.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .testTag("admin_verification_diagnostic"),
+                        color = AlphaSurface
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "Owner verification status",
+                                tint = AlphaGold,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Owner verification incomplete",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AlphaTextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = adminVerificationDiagnostic,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AlphaTextSecondary
+                                )
+                            }
+                            TextButton(
+                                onClick = onRetryAdminVerification,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("admin_verification_retry_button")
+                            ) {
+                                Text("Retry", color = AlphaGold, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
                 }
             }
 

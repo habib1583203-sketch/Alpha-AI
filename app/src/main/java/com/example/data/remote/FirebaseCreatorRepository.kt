@@ -78,40 +78,109 @@ class FirebaseCreatorRepository(
      * 2) Once `/admin_owner/primary` exists, `request.auth.uid` MUST match the immutable `ownerUid`.
      * 3) If `/admins/{uid}` exists, `isAdmin == true && adminUid == user.uid`.
      */
-    override suspend fun checkServerAdminRole(): Boolean = checkServerAdminRole(auth.currentUser)
+    override suspend fun checkServerAdminRole(): Boolean =
+        verifyOwnerAccess(auth.currentUser) is OwnerVerificationResult.Verified
 
     override suspend fun verifiedOwnerUid(): String? {
-        val user = auth.currentUser ?: return null
-        return if (checkServerAdminRole(user)) user.uid else null
+        return when (val result = verifyOwnerAccess(auth.currentUser)) {
+            is OwnerVerificationResult.Verified -> result.ownerUid
+            else -> null
+        }
     }
 
-    suspend fun checkServerAdminRole(user: FirebaseUser? = auth.currentUser): Boolean {
-        if (user == null) return false
-        val isBootstrapMatch = user.isEmailVerified &&
-            user.email?.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) == true
-        if (!isBootstrapMatch) return false
+    override suspend fun verifyOwnerAccess(): OwnerVerificationResult =
+        verifyOwnerAccess(auth.currentUser)
+
+    suspend fun checkServerAdminRole(user: FirebaseUser? = auth.currentUser): Boolean =
+        verifyOwnerAccess(user) is OwnerVerificationResult.Verified
+
+    suspend fun verifyOwnerAccess(user: FirebaseUser? = auth.currentUser): OwnerVerificationResult {
+        if (user == null) return OwnerVerificationResult.NotOwner
+        val isEmailMatch = user.email?.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) == true
+        if (!isEmailMatch) return OwnerVerificationResult.NotOwner
+
+        // Re-check cached emailVerified flag once via server reload for the configured owner account.
+        val verifiedUser = if (!user.isEmailVerified) {
+            try {
+                user.reload().await()
+                auth.currentUser ?: user
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(CREATOR_REPO_TAG, "Owner email verification reload failed: ${e.message}")
+                user
+            }
+        } else {
+            user
+        }
+
+        if (!verifiedUser.isEmailVerified) {
+            return OwnerVerificationResult.UnverifiedEmail(verifiedUser.email.orEmpty())
+        }
+
+        val uid = verifiedUser.uid
+        if (uid.isBlank() || uid != uid.trim() || !Regex("^[a-zA-Z0-9_-]{1,128}$").matches(uid)) {
+            return OwnerVerificationResult.BindingInvalidOrMismatch("Signed-in Firebase UID is invalid.")
+        }
 
         return try {
             val ownerDoc = db.collection("admin_owner").document("primary").get().await()
-            if (ownerDoc.exists()) {
+            val bindingExists = ownerDoc.exists()
+            if (bindingExists) {
                 val locked = ownerDoc.getBoolean("isOwnerLocked") == true
                 val boundUid = ownerDoc.getString("ownerUid").orEmpty()
-                if (!locked || boundUid != user.uid) {
-                    return false
+                val boundEmail = ownerDoc.getString("ownerEmail")
+                val emailOk = boundEmail == null || boundEmail.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true)
+                if (!locked || boundUid.isBlank() || !emailOk) {
+                    return OwnerVerificationResult.BindingInvalidOrMismatch(
+                        "The /admin_owner/primary binding document is invalid or unlocked."
+                    )
+                }
+                if (boundUid != uid) {
+                    return OwnerVerificationResult.BindingInvalidOrMismatch(
+                        "This Google account UID does not match the permanently bound owner UID."
+                    )
                 }
             }
-            val doc = db.collection("admins").document(user.uid).get().await()
+            val doc = db.collection("admins").document(uid).get().await()
             if (doc.exists()) {
-                doc.getBoolean("isAdmin") == true &&
-                    (doc.getString("adminUid") ?: user.uid) == user.uid
-            } else {
-                true
+                val isAdminFlag = doc.getBoolean("isAdmin") == true
+                val docUid = doc.getString("adminUid") ?: uid
+                if (!isAdminFlag || docUid != uid) {
+                    return OwnerVerificationResult.BindingInvalidOrMismatch(
+                        "The /admins document is disabled or does not match the owner UID."
+                    )
+                }
             }
+            OwnerVerificationResult.Verified(ownerUid = uid, bindingExists = bindingExists)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+            Log.w(CREATOR_REPO_TAG, "Admin role lookup error (${e.code}): ${e.message}")
+            when (e.code) {
+                com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    OwnerVerificationResult.BackendError(
+                        "Firestore denied owner verification (PERMISSION_DENIED). Confirm security rules are deployed, App Check is valid, and this account matches /admin_owner/primary."
+                    )
+                com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE,
+                com.google.firebase.firestore.FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                    OwnerVerificationResult.BackendError(
+                        "Cannot reach Firebase right now. Check your connection and tap Retry."
+                    )
+                com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                    OwnerVerificationResult.BackendError(
+                        "Firebase authentication or App Check verification failed. Sign in again and retry."
+                    )
+                else ->
+                    OwnerVerificationResult.BackendError(
+                        "Owner verification failed (${e.code.name}). Tap Retry to try again."
+                    )
+            }
         } catch (e: Exception) {
             Log.w(CREATOR_REPO_TAG, "Admin role lookup error: ${e.message}")
-            false
+            OwnerVerificationResult.BackendError(
+                "Owner verification could not complete. Check connectivity and tap Retry."
+            )
         }
     }
 
@@ -130,7 +199,9 @@ class FirebaseCreatorRepository(
         } else {
             val locked = ownerSnap.getBoolean("isOwnerLocked") == true
             val boundUid = ownerSnap.getString("ownerUid").orEmpty()
-            if (!locked || boundUid != user.uid) {
+            val boundEmail = ownerSnap.getString("ownerEmail")
+            val emailOk = boundEmail == null || boundEmail.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true)
+            if (!locked || boundUid.isBlank() || boundUid != user.uid || !emailOk) {
                 throw SecurityException("Administrator ownership is permanently locked to the authorized owner UID.")
             }
         }
@@ -139,10 +210,17 @@ class FirebaseCreatorRepository(
     private suspend fun requireVerifiedAdmin(): FirebaseUser {
         val user = auth.currentUser
             ?: throw SecurityException("Google Sign-In with the administrator account is required.")
-        if (!checkServerAdminRole(user)) {
-            throw SecurityException("Permission denied: verified administrator role is required.")
+        when (val result = verifyOwnerAccess(user)) {
+            is OwnerVerificationResult.Verified -> return user
+            is OwnerVerificationResult.UnverifiedEmail ->
+                throw SecurityException("Owner Google account email must be verified.")
+            is OwnerVerificationResult.BindingInvalidOrMismatch ->
+                throw SecurityException(result.reason)
+            is OwnerVerificationResult.BackendError ->
+                throw SecurityException(result.reason)
+            OwnerVerificationResult.NotOwner ->
+                throw SecurityException("Permission denied: verified administrator role is required.")
         }
-        return user
     }
 
     override suspend fun fetchAdminAccountState(): Result<AdminAccountState?> {

@@ -277,6 +277,19 @@ fun AlphaNavHost(
                 )
             }
             composable(Screen.Settings.route) {
+                val isAuthorizedOwner = adminViewModel.isAuthorizedForAdminPanel(
+                    userProfile.isAuthenticated,
+                    userProfile.id
+                )
+                LaunchedEffect(userProfile.isAuthenticated, userProfile.id) {
+                    if (userProfile.isAuthenticated && !isAuthorizedOwner && !adminViewModel.isCheckingRole) {
+                        adminViewModel.refreshRoleAndAccountState(userProfile.isAuthenticated, userProfile.id)
+                    }
+                }
+                val showOwnerDiagnostic = adminViewModel.shouldShowOwnerDiagnostic(
+                    isUserSignedIn = userProfile.isAuthenticated,
+                    userEmail = userProfile.email
+                )
                 SettingsScreen(
                     settings = settings,
                     preferredName = preferredName,
@@ -292,7 +305,19 @@ fun AlphaNavHost(
                     onOpenMemory = { navController.navigate(Screen.Memory.route) },
                     onOpenTrash = { navController.navigate(Screen.Trash.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
-                    showAdminPanelEntry = adminViewModel.isAuthorizedForAdminPanel(userProfile.isAuthenticated, userProfile.id),
+                    showAdminPanelEntry = isAuthorizedOwner,
+                    isCheckingAdminRole = showOwnerDiagnostic && adminViewModel.isCheckingRole,
+                    adminVerificationDiagnostic = if (showOwnerDiagnostic && !adminViewModel.isCheckingRole) {
+                        adminViewModel.ownerDiagnosticMessage
+                    } else null,
+                    onRetryAdminVerification = {
+                        coroutineScope.launch {
+                            adminViewModel.refreshRoleAndAccountState(
+                                userProfile.isAuthenticated,
+                                userProfile.id
+                            )
+                        }
+                    },
                     onOpenAdminPanel = {
                         if (adminViewModel.isAuthorizedForAdminPanel(userProfile.isAuthenticated, userProfile.id)) {
                             navController.navigate(Screen.AdminPanel.route)
