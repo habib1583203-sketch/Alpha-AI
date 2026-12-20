@@ -23,5 +23,6 @@ sealed class Screen(val route: String) {
     object StudentProfile : Screen("student_profile")
     object StudentBookTutor : Screen("student_book_tutor")
     object CameraCapture : Screen("camera_capture")
+    object QrScanner : Screen("qr_scanner")
     object AdminPanel : Screen("admin_panel")
 }

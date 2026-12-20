@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.data.remote.CloudBackupState
 import com.example.data.repository.MemorySyncState
 import com.example.model.UserProfile
 import com.example.ui.theme.*
@@ -37,13 +38,16 @@ fun ProfileScreen(
     userProfile: UserProfile,
     authUiState: AuthUiState = AuthUiState.Idle,
     memorySyncState: MemorySyncState = MemorySyncState.LocalOnly,
+    cloudBackupState: CloudBackupState = CloudBackupState.LocalOnly,
     onSignIn: () -> Unit,
     onSyncMemories: () -> Unit = {},
+    onBackupNotesAndChats: () -> Unit = {},
     onLogout: () -> Unit,
     onBack: () -> Unit
 ) {
     val isSigningIn = authUiState is AuthUiState.SigningIn
     val isSyncing = memorySyncState is MemorySyncState.Syncing
+    val isBackingUp = cloudBackupState is CloudBackupState.Syncing
 
     Scaffold(
         topBar = {
@@ -275,6 +279,73 @@ fun ProfileScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text("Sync Memories with Cloud Now", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        val backupStatusText = when (cloudBackupState) {
+                            CloudBackupState.LocalOnly -> "Notes & chat backup: local-only (sign in with Google)."
+                            CloudBackupState.Idle -> "Notes & chat backup ready (incremental Spark-plan sync)."
+                            CloudBackupState.Syncing -> "Backing up notes & chat history..."
+                            is CloudBackupState.Synced -> {
+                                val t = SimpleDateFormat("hh:mm a", Locale.getDefault())
+                                    .format(Date(cloudBackupState.lastSyncedAtMillis))
+                                val base = "Backup synced at $t (${cloudBackupState.notesSynced} note(s), ${cloudBackupState.conversationsSynced} chat(s), ${cloudBackupState.messagesSynced} msg(s))."
+                                val deferredParts = buildList {
+                                    if (cloudBackupState.deferredConversations > 0) {
+                                        add("${cloudBackupState.deferredConversations} chat(s)")
+                                    }
+                                    if (cloudBackupState.deferredMessages > 0) {
+                                        add("${cloudBackupState.deferredMessages} msg(s)")
+                                    }
+                                }
+                                val deferredSuffix = if (deferredParts.isNotEmpty()) {
+                                    " Deferred to next sync: ${deferredParts.joinToString(", ")}."
+                                } else ""
+                                val warningSuffix = cloudBackupState.warningMessage
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { "\nNote: $it" }
+                                    .orEmpty()
+                                base + deferredSuffix + warningSuffix
+                            }
+                            is CloudBackupState.Offline -> cloudBackupState.reason
+                            is CloudBackupState.Error -> "Backup error: ${cloudBackupState.message}"
+                        }
+                        Text(
+                            text = backupStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaGray,
+                            fontSize = 12.sp,
+                            modifier = Modifier.testTag("cloud_backup_status_text")
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onBackupNotesAndChats,
+                            enabled = !isBackingUp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("backup_notes_chats_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, AlphaGold.copy(alpha = 0.55f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlphaChampagneGold)
+                        ) {
+                            if (isBackingUp) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = AlphaGold,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Backing up...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Backup,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Backup Notes & Chats", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }

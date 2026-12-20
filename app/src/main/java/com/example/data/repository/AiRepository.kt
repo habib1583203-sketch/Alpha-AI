@@ -134,7 +134,7 @@ class AiRepository(context: Context? = null) {
         createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
+    internal fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
             val message = e.message.orEmpty().lowercase()
@@ -147,13 +147,14 @@ class AiRepository(context: Context? = null) {
         return false
     }
 
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel = primaryModel,
-        fallback: GenerativeModel = fallbackModel,
-        block: suspend (GenerativeModel) -> T
+    internal suspend fun <T> runWithFallbackActions(
+        primaryCall: suspend () -> T,
+        fallbackCall: suspend () -> T,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(primaryTimeoutMs) { primaryCall() }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Primary model timed out; falling back to flash-lite", e)
@@ -163,8 +164,17 @@ class AiRepository(context: Context? = null) {
             if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary model transient failure; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return withTimeout(fallbackTimeoutMs) { fallbackCall() }
     }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel = primaryModel,
+        fallback: GenerativeModel = fallbackModel,
+        block: suspend (GenerativeModel) -> T
+    ): T = runWithFallbackActions(
+        primaryCall = { block(primary) },
+        fallbackCall = { block(fallback) }
+    )
 
     fun detectEmotion(prompt: String): EmotionalCue {
         val lower = prompt.lowercase()
@@ -721,11 +731,26 @@ class AiRepository(context: Context? = null) {
         }
 
         if (weatherContext != null) {
-            sb.append("LIVE WEATHER DATA:\n")
-            sb.append("- City: ").append(weatherContext.cityName).append("\n")
+            val locationLabel = listOfNotNull(
+                weatherContext.cityName,
+                weatherContext.adminArea,
+                weatherContext.country
+            ).distinct().joinToString(", ")
+            sb.append(if (weatherContext.isCached) "CACHED WEATHER DATA (live Open-Meteo unreachable — clearly note this is cached):\n" else "LIVE WEATHER DATA (Open-Meteo):\n")
+            sb.append("- Location: ").append(locationLabel).append("\n")
             sb.append("- Temperature: ").append(String.format(Locale.US, "%.1f", weatherContext.temperatureC)).append("°C\n")
+            if (weatherContext.apparentTempC != null) {
+                sb.append("- Feels Like: ").append(String.format(Locale.US, "%.1f", weatherContext.apparentTempC)).append("°C\n")
+            }
+            if (weatherContext.humidityPercent != null) {
+                sb.append("- Humidity: ").append(weatherContext.humidityPercent).append("%\n")
+            }
             sb.append("- Condition: ").append(weatherContext.conditionDescription).append("\n")
-            sb.append("- Wind Speed: ").append(String.format(Locale.US, "%.1f", weatherContext.windSpeed)).append(" km/h\n\n")
+            sb.append("- Wind Speed: ").append(String.format(Locale.US, "%.1f", weatherContext.windSpeed)).append(" km/h\n")
+            if (!weatherContext.observedTime.isNullOrBlank()) {
+                sb.append("- Observed Time: ").append(weatherContext.observedTime).append("\n")
+            }
+            sb.append("\n")
         }
 
         if (searchResults.isNotEmpty() || fetchedWebPages.isNotEmpty()) {
@@ -752,6 +777,10 @@ class AiRepository(context: Context? = null) {
                     }
                     sb.append("Excerpt:\n").append(page.excerpt).append("\n\n")
                 }
+            }
+            if (!searchStatusNote.isNullOrBlank()) {
+                sb.append("SEARCH SOURCE & LOCALE NOTICE (mention concisely when relevant):\n")
+                sb.append("- ").append(searchStatusNote).append("\n")
             }
             sb.append("- Clearly separate verified facts from retrieved pages/search results vs your own explanation or uncertainty. Never fabricate URLs or dates.\n\n")
         } else if (!searchStatusNote.isNullOrBlank()) {
@@ -841,6 +870,10 @@ class AiRepository(context: Context? = null) {
             automationContextNote = automationContextNote
         )
 
+        val hasImageAttachment = attachmentBitmap != null ||
+            (attachmentMimeType?.startsWith("image/", ignoreCase = true) == true && attachmentBytes != null)
+        val visionEnhancedPrompt = buildVisionEnhancedPrompt(prompt, hasImageAttachment)
+
         val userInputText = buildString {
             if (!attachmentName.isNullOrBlank()) {
                 append("[Attached File: ").append(attachmentName).append("]\n")
@@ -848,7 +881,7 @@ class AiRepository(context: Context? = null) {
                     append(attachmentTextContent).append("\n\n")
                 }
             }
-            append(prompt)
+            append(visionEnhancedPrompt)
         }
 
         val inputContent = buildUserInputContent(
@@ -922,6 +955,17 @@ class AiRepository(context: Context? = null) {
         }
     }
 
+    internal fun buildVisionEnhancedPrompt(prompt: String, hasImageAttachment: Boolean): String {
+        return if (hasImageAttachment) {
+            buildString {
+                append(prompt)
+                append("\n\n[Vision Instructions: Carefully describe what is clearly visible, transcribe any readable text accurately (OCR), and explain screenshots or diagrams clearly. If any text or detail is blurry or unreadable, state that honestly instead of guessing.]")
+            }
+        } else {
+            prompt
+        }
+    }
+
     internal fun buildUserInputContent(
         userInputText: String,
         attachmentBitmap: Bitmap? = null,
@@ -934,5 +978,29 @@ class AiRepository(context: Context? = null) {
             image(attachmentBitmap)
         }
         text(userInputText)
+    }
+
+    companion object {
+        /**
+         * Returns an honest, user-friendly explanation when cloud AI or vision analysis fails,
+         * never claiming an image or request succeeded when the service returned an error.
+         */
+        fun formatServiceFailureMessage(e: Exception, isImageRequest: Boolean = false): String {
+            val raw = e.message.orEmpty()
+            val lower = raw.lowercase()
+            val subject = if (isImageRequest) "AI image analysis" else "AI response"
+            return when {
+                "app check" in lower ->
+                    "$subject failed because Firebase App Check verification was rejected on this device. Register your debug token in Firebase Console or check Play Integrity configuration."
+                "quota" in lower || "resource_exhausted" in lower || "429" in lower || "rate limit" in lower ->
+                    "$subject could not complete because the free-tier AI quota or rate limit has been reached. Please try again later."
+                "not configured" in lower || "google-services.json" in lower ->
+                    "$subject is unavailable because Firebase is not configured in this build."
+                "timeout" in lower || "unable to resolve host" in lower || "unknownhost" in lower || "connect" in lower ->
+                    "$subject could not reach the Firebase AI service. Check your internet connection and try again."
+                else ->
+                    "$subject failed: ${e.localizedMessage ?: "unexpected service error"}."
+            }
+        }
     }
 }

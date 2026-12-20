@@ -40,6 +40,7 @@ fun AppDrawer(
     onOpenSettings: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenStudentMode: () -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
     onLogout: () -> Unit,
     onCloseDrawer: () -> Unit
 ) {
@@ -141,6 +142,14 @@ fun AppDrawer(
                     tag = "drawer_images_files"
                 ) {
                     onOpenImagesAndFiles()
+                    onCloseDrawer()
+                }
+                DrawerMenuItem(
+                    icon = Icons.Default.QrCodeScanner,
+                    label = "QR & Barcode Scanner",
+                    tag = "drawer_qr_scanner"
+                ) {
+                    onOpenQrScanner()
                     onCloseDrawer()
                 }
                 DrawerMenuItem(

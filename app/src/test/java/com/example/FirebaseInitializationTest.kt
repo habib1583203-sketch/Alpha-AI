@@ -1,14 +1,18 @@
 package com.example
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.aistudio.alphaai.phrone.BuildConfig
 import com.aistudio.alphaai.phrone.R
 import com.example.data.local.AlphaDatabase
 import com.example.data.repository.AiRepository
 import com.example.data.repository.StudentAiService
+import com.example.util.AppCheckProviderKind
 import com.example.util.configureAppCheck
+import com.example.util.configureAppCheckWithResult
 import com.example.util.ensureFirebaseInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -96,5 +100,47 @@ class FirebaseInitializationTest {
             controller.pause().stop().destroy()
             Shadows.shadowOf(Looper.getMainLooper()).idle()
         }
+    }
+
+    @Test
+    fun configureAppCheck_debugAndReleaseProviderSelectionIsStrict() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        assertTrue("Unit test suite runs against debug variant", BuildConfig.DEBUG)
+
+        // 1. Recaptcha site key resource is present for Release builds
+        val recaptchaResId = context.resources.getIdentifier("recaptcha_site_key", "string", context.packageName)
+        assertTrue("recaptcha_site_key resource must exist for release App Check", recaptchaResId != 0)
+        assertTrue("recaptcha_site_key must not be blank", context.getString(recaptchaResId).isNotBlank())
+
+        // 2. Debug branch selects Debug provider
+        val debugStatus = configureAppCheckWithResult(context, Intent(), allowDebugProvider = true)
+        assertTrue(debugStatus.firebaseInitialized)
+        assertTrue(debugStatus.isDebugBuildEffective)
+        assertEquals(AppCheckProviderKind.DEBUG, debugStatus.providerKind)
+
+        // 3. Release gate (allowDebugProvider = false) NEVER selects DEBUG provider and NEVER persists intent debug token
+        FirebaseApp.clearInstancesForTest()
+        assertTrue(ensureFirebaseInitialized(context))
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val debugStore = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        debugStore.edit().clear().commit()
+
+        val forgedIntent = Intent().putExtra("FIREBASE_APPCHECK_DEBUG_TOKEN", "forged-release-debug-token-0000")
+        val releaseStatus = configureAppCheckWithResult(context, forgedIntent, allowDebugProvider = false)
+        assertTrue(releaseStatus.firebaseInitialized)
+        assertFalse(releaseStatus.isDebugBuildEffective)
+        assertTrue(releaseStatus.recaptchaSiteKeyPresent)
+        assertFalse(
+            "Release App Check branch must NEVER install Debug provider",
+            releaseStatus.providerKind == AppCheckProviderKind.DEBUG
+        )
+        assertEquals(
+            "Release App Check branch must NEVER consume debug token Intent extra",
+            null,
+            debugStore.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null)
+        )
     }
 }

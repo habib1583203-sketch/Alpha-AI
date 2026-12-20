@@ -42,6 +42,9 @@ interface AlphaDao {
     @Query("SELECT * FROM conversations WHERE isDeleted = 1 AND userId = :userId ORDER BY deletedAt DESC")
     fun getTrashConversations(userId: String = "local_user_1"): Flow<List<ConversationEntity>>
 
+    @Query("SELECT * FROM conversations WHERE userId = :userId ORDER BY updatedAt DESC")
+    suspend fun getAllConversationsIncludingDeletedOnce(userId: String = "local_user_1"): List<ConversationEntity>
+
     @Query("DELETE FROM conversations WHERE id = :conversationId")
     suspend fun permanentDeleteConversation(conversationId: String)
 

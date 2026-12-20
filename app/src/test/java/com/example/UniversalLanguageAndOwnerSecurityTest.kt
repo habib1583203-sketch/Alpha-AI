@@ -28,7 +28,9 @@ import com.example.model.VisibilityLevel
 import com.example.ui.navigation.Screen
 import com.example.ui.screens.admin.AdminPanelScreen
 import com.example.ui.screens.creator.CreatorInfoScreen
+import com.example.ui.screens.settings.SettingsDeveloperSecuritySection
 import com.example.ui.screens.settings.SettingsScreen
+import com.example.ui.screens.settings.isDebugTokenCardAllowed
 import com.example.ui.theme.AlphaAITheme
 import com.example.util.CreatorKnowledgeManager
 import com.example.util.PasswordSecurityHelper
@@ -710,5 +712,127 @@ class UniversalLanguageAndOwnerSecurityTest {
         composeRule.onNodeWithTag("creator_info_list")
             .performScrollToNode(hasText("Source: Urdu", substring = true))
         composeRule.onNodeWithText("Source: Urdu", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun debugTokenCard_visibleInDebugSettings() {
+        assertTrue(isDebugTokenCardAllowed(allowDebugTokenCard = true))
+        composeRule.setContent {
+            AlphaAITheme {
+                SettingsScreen(
+                    settings = AppSettings(),
+                    onUpdateLanguage = { _, _ -> },
+                    onToggleAlwaysShowTranslation = {},
+                    onToggleDataSaving = {},
+                    onToggleNotifications = {},
+                    onOpenLiveVoice = {},
+                    onOpenProfile = {},
+                    showAdminPanelEntry = false,
+                    onBack = {}
+                )
+            }
+        }
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("debug_token_card"))
+        composeRule.onNodeWithTag("debug_token_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("show_debug_token_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun debugTokenCard_absentWhenReleaseGatedForOrdinaryUsersAndOwner() {
+        assertFalse(isDebugTokenCardAllowed(allowDebugTokenCard = false))
+        val showAdminEntryState = androidx.compose.runtime.mutableStateOf(false)
+
+        composeRule.setContent {
+            AlphaAITheme {
+                SettingsDeveloperSecuritySection(
+                    showAdminPanelEntry = showAdminEntryState.value,
+                    isCheckingAdminRole = false,
+                    adminVerificationDiagnostic = null,
+                    onRetryAdminVerification = {},
+                    onOpenAdminPanel = {},
+                    allowDebugTokenCard = false
+                )
+            }
+        }
+
+        // 1. Release gate with ordinary user hides card AND empty header
+        composeRule.waitForIdle()
+        assertEquals(0, composeRule.onAllNodesWithTag("debug_token_card").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("show_debug_token_button").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("App Check Debug Token", substring = true).fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("DEVELOPER & SECURITY", substring = true).fetchSemanticsNodes().size)
+
+        // 2. Release gate with verified owner shows Admin Panel entry ONLY (no debug token card)
+        composeRule.runOnUiThread { showAdminEntryState.value = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("admin_panel_settings_entry").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("debug_token_card").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("show_debug_token_button").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun adminPanel_ordinaryAccountRegression_cannotAccessSettingsEntryNavOrAuth() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val backend = SingleOwnerMockBackend(
+            authorizedOwnerUid = "owner_habib_uid_1",
+            currentSignedInUid = "ordinary_user_99",
+            currentVerifiedEmail = "ordinary.user@example.com"
+        ).apply { ownerBoundUid = "owner_habib_uid_1" }
+        val vm = AdminViewModel(app).apply { setBackendForTesting(backend) }
+
+        assertFalse(vm.refreshRoleAndAccountState(isSignedInUser = true, currentUserId = "ordinary_user_99"))
+        assertFalse(vm.isServerVerifiedAdmin)
+        assertFalse(vm.isAuthorizedForAdminPanel(isUserSignedIn = true, currentUserId = "ordinary_user_99"))
+        assertFalse(vm.canRunSystemHealthCheckNow(isUserSignedIn = true, currentUserId = "ordinary_user_99"))
+        assertFalse(vm.authenticateSuspend("4515"))
+        assertFalse(vm.recoverAdminPasswordWithVerifiedOwnerSuspend("ordinary.user@example.com", "Test@Pass2026!", "Test@Pass2026!"))
+        assertFalse(vm.isAdminAuthenticated)
+
+        var openedAdmin = false
+        composeRule.setContent {
+            val navController = rememberNavController()
+            AlphaAITheme {
+                NavHost(navController = navController, startDestination = Screen.Settings.route) {
+                    composable(Screen.Chat.route) {
+                        androidx.compose.material3.Text("Ordinary Safe Chat")
+                    }
+                    composable(Screen.Settings.route) {
+                        val authorized = vm.isAuthorizedForAdminPanel(true, "ordinary_user_99")
+                        SettingsScreen(
+                            settings = AppSettings(),
+                            onUpdateLanguage = { _, _ -> },
+                            onToggleAlwaysShowTranslation = {},
+                            onToggleDataSaving = {},
+                            onToggleNotifications = {},
+                            onOpenLiveVoice = {},
+                            onOpenProfile = {},
+                            showAdminPanelEntry = authorized,
+                            isCheckingAdminRole = false,
+                            adminVerificationDiagnostic = null,
+                            onOpenAdminPanel = { if (authorized) openedAdmin = true },
+                            onBack = {}
+                        )
+                    }
+                    composable(Screen.AdminPanel.route) {
+                        val authorized = vm.isAuthorizedForAdminPanel(true, "ordinary_user_99")
+                        androidx.compose.runtime.LaunchedEffect(authorized) {
+                            if (!authorized) {
+                                navController.navigate(Screen.Chat.route) {
+                                    popUpTo(Screen.AdminPanel.route) { inclusive = true }
+                                }
+                            }
+                        }
+                        if (authorized) {
+                            AdminPanelScreen(viewModel = vm, isUserSignedIn = true, currentUserId = "ordinary_user_99", onBack = {})
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        assertFalse(openedAdmin)
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_panel_settings_entry").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_verification_loading").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithTag("admin_verification_diagnostic").fetchSemanticsNodes().size)
     }
 }

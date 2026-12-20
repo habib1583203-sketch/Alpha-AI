@@ -748,3 +748,254 @@ test("Privilege escalation & visibility transition: ordinary users blocked from 
   );
   assert.equal(pubMediaAfter.size, 0);
 });
+
+test("CloudBackupService payloads: chunked notes, soft-delete/restore, 4000-char rejection, conversation/message restore, and cross-user isolation", async () => {
+  const path = require("node:path");
+  const rulesPkgDir = path.dirname(require.resolve("@firebase/rules-unit-testing/package.json"));
+  const { deleteField } = require(path.join(rulesPkgDir, "node_modules/firebase/firestore"));
+
+  const aliceDb = testEnv
+    .authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true })
+    .firestore();
+  const bobDb = testEnv
+    .authenticatedContext(BOB_UID, { email: "bob@example.com", email_verified: true })
+    .firestore();
+  const adminDb = testEnv
+    .authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true })
+    .firestore();
+
+  const created = new Date(Date.now() - 5000);
+  const updated = new Date(Date.now() - 2000);
+  const memCol = aliceDb.collection("users").doc(ALICE_UID).collection("memory");
+
+  // 1. Multi-chunk note backup matching encodeNoteToMemoryChunks format (<= 4000 chars each)
+  const chunk0Json = JSON.stringify({
+    fmt: "alpha_note_v1",
+    id: "note1",
+    part: 0,
+    parts: 2,
+    subject: "CS",
+    title: "Algorithms",
+    noteType: "SUMMARY",
+    language: "English",
+    createdAt: Date.now() - 5000,
+    updatedAt: Date.now() - 2000,
+    content: "A".repeat(3200),
+  });
+  const chunk1Json = JSON.stringify({
+    fmt: "alpha_note_v1",
+    id: "note1",
+    part: 1,
+    parts: 2,
+    subject: "CS",
+    title: "Algorithms",
+    noteType: "SUMMARY",
+    language: "English",
+    createdAt: Date.now() - 5000,
+    updatedAt: Date.now() - 2000,
+    content: "B".repeat(1800),
+  });
+  assert.ok(chunk0Json.length <= 4000);
+  assert.ok(chunk1Json.length <= 4000);
+
+  await assertSucceeds(
+    memCol.doc("note_note1_p0").set({
+      userId: ALICE_UID,
+      key: "study_note_note1_p0",
+      category: "learning",
+      content: chunk0Json,
+      isDeleted: false,
+      clientUpdatedAtMs: Date.now() - 2000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertSucceeds(
+    memCol.doc("note_note1_p1").set({
+      userId: ALICE_UID,
+      key: "study_note_note1_p1",
+      category: "learning",
+      content: chunk1Json,
+      isDeleted: false,
+      clientUpdatedAtMs: Date.now() - 2000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 2. Oversized > 4000 char single-chunk note payload MUST be rejected by firestore.rules
+  await assertFails(
+    memCol.doc("note_too_big").set({
+      userId: ALICE_UID,
+      key: "study_note_too_big",
+      category: "learning",
+      content: "X".repeat(4001),
+      isDeleted: false,
+      clientUpdatedAtMs: Date.now() - 1000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // 3. Safe soft-delete sync & restore (FieldValue.delete() removes deletedAt)
+  await assertSucceeds(
+    memCol.doc("note_note1_p0").update({
+      isDeleted: true,
+      deletedAt: updated,
+      clientUpdatedAtMs: Date.now() - 1000,
+      updatedAt: updated,
+    })
+  );
+  await assertSucceeds(
+    memCol.doc("note_note1_p0").update({
+      content: chunk0Json,
+      isDeleted: false,
+      deletedAt: deleteField(),
+      clientUpdatedAtMs: Date.now() - 500,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 4. Conversations soft-delete/restore + immutable messages backup/restore
+  const convRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("conversations")
+    .doc("conv_backup_1");
+  await assertSucceeds(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "Study Revision",
+      isDeleted: false,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertSucceeds(
+    convRef.update({
+      isDeleted: true,
+      deletedAt: updated,
+      updatedAt: updated,
+    })
+  );
+  await assertSucceeds(
+    convRef.update({
+      title: "Study Revision",
+      isDeleted: false,
+      deletedAt: deleteField(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  const msgRef = convRef.collection("messages").doc("msg_backup_1");
+  await assertSucceeds(
+    msgRef.set({
+      userId: ALICE_UID,
+      conversationId: "conv_backup_1",
+      role: "assistant",
+      content: "Backed up answer",
+      hasCreatorPhoto: false,
+      createdAt: created,
+    })
+  );
+  // Restore fetch succeeds for owner
+  const fetchedMsgs = await assertSucceeds(convRef.collection("messages").get());
+  assert.equal(fetchedMsgs.size, 1);
+  // Message immutability enforced
+  await assertFails(msgRef.update({ content: "Overwritten" }));
+
+  // 5. Cross-user & Admin isolation strictly enforced on backup records
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("memory").get());
+  await assertFails(bobDb.doc(convRef.path).get());
+  await assertFails(bobDb.doc(msgRef.path).get());
+  await assertFails(adminDb.collection("users").doc(ALICE_UID).collection("memory").doc("note_note1_p0").get());
+  await assertFails(adminDb.doc(convRef.path).get());
+  await assertFails(adminDb.doc(msgRef.path).get());
+});
+
+test("CloudBackupService restore cap: descending updatedAt ordering, multi-run restore beyond cap, immutable messages, and cross-user isolation", async () => {
+  const aliceDb = testEnv
+    .authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true })
+    .firestore();
+  const bobDb = testEnv
+    .authenticatedContext(BOB_UID, { email: "bob@example.com", email_verified: true })
+    .firestore();
+
+  const baseMs = Date.now() - 10000;
+  const convsCol = aliceDb.collection("users").doc(ALICE_UID).collection("conversations");
+
+  const specs = [
+    { id: "c_old", title: "Oldest", ts: new Date(baseMs) },
+    { id: "c_mid", title: "Middle", ts: new Date(baseMs + 2000) },
+    { id: "c_new", title: "Newest", ts: new Date(baseMs + 4000) },
+  ];
+
+  // Create out of order with immutable messages
+  for (const s of [specs[0], specs[2], specs[1]]) {
+    const ref = convsCol.doc(s.id);
+    await assertSucceeds(
+      ref.set({
+        userId: ALICE_UID,
+        title: s.title,
+        isDeleted: false,
+        createdAt: s.ts,
+        updatedAt: s.ts,
+      })
+    );
+    await assertSucceeds(
+      ref.collection("messages").doc(`msg_${s.id}`).set({
+        userId: ALICE_UID,
+        conversationId: s.id,
+        role: "user",
+        content: `Hello from ${s.title}`,
+        hasCreatorPhoto: false,
+        createdAt: s.ts,
+      })
+    );
+  }
+
+  // Simulate CloudBackupService per-run cap = 1 across 3 consecutive restore runs (ordered newest-first)
+  const fullSnap = await assertSucceeds(convsCol.get());
+  const ordered = fullSnap.docs
+    .map((d) => ({
+      id: d.id,
+      updatedAtMs: d.data().updatedAt.toMillis(),
+    }))
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+  assert.deepEqual(
+    ordered.map((c) => c.id),
+    ["c_new", "c_mid", "c_old"]
+  );
+
+  // Also confirm single-field orderBy('updatedAt', 'desc') works with zero custom composite index
+  const indexedSnap = await assertSucceeds(convsCol.orderBy("updatedAt", "desc").get());
+  assert.deepEqual(
+    indexedSnap.docs.map((d) => d.id),
+    ["c_new", "c_mid", "c_old"]
+  );
+
+  const restored = new Set();
+  const deferredHistory = [];
+  const cap = 1;
+  for (let run = 0; run < 3; run++) {
+    const pending = ordered.filter((c) => !restored.has(c.id));
+    const batch = pending.slice(0, cap);
+    deferredHistory.push(pending.length - batch.length);
+    for (const item of batch) {
+      const msgSnap = await assertSucceeds(convsCol.doc(item.id).collection("messages").get());
+      assert.equal(msgSnap.size, 1);
+      restored.add(item.id);
+    }
+  }
+  assert.deepEqual(deferredHistory, [2, 1, 0]);
+  assert.equal(restored.size, 3);
+
+  // Messages remain immutable & Bob remains isolated
+  await assertFails(
+    convsCol.doc("c_new").collection("messages").doc("msg_c_new").update({ content: "Tamper" })
+  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("conversations").get());
+});
+
+

@@ -1,9 +1,12 @@
 package com.example.data.network
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
@@ -23,6 +26,15 @@ data class SearchResult(
     val publishedDate: String? = null
 )
 
+data class SearchLocaleConfig(
+    val languageLabel: String,
+    val newsHl: String,
+    val newsGl: String,
+    val newsCeid: String,
+    val wikipediaBaseUrl: String,
+    val localeNote: String? = null
+)
+
 data class SearchBackendConfig(
     val enablePublicSources: Boolean = true,
     val googleNewsRssBaseUrl: String = "https://news.google.com/rss/search",
@@ -31,18 +43,35 @@ data class SearchBackendConfig(
     val mdnSearchApiBaseUrl: String = "https://developer.mozilla.org/api/v1/search",
     val wikimediaCommonsApiBaseUrl: String = "https://commons.wikimedia.org/w/api.php",
     val connectTimeoutMs: Int = 8000,
-    val readTimeoutMs: Int = 10000
+    val readTimeoutMs: Int = 10000,
+    val newsConnectTimeoutMs: Int = 4000,
+    val newsReadTimeoutMs: Int = 5000,
+    val cacheTtlMs: Long = 15L * 60L * 1000L,
+    val staleFallbackTtlMs: Long = 2L * 60L * 60L * 1000L
 )
 
 sealed interface WebSearchOutcome {
     data class Success(
         val results: List<SearchResult>,
-        val providerLabel: String
+        val providerLabel: String,
+        val isCached: Boolean = false,
+        val cachedAtMillis: Long? = null,
+        val localeNote: String? = null,
+        val providerFailures: List<String> = emptyList()
     ) : WebSearchOutcome
 
     data class Unconfigured(val reason: String) : WebSearchOutcome
-    data class Empty(val reason: String, val providerLabel: String) : WebSearchOutcome
-    data class Failed(val reason: String, val providerLabel: String? = null) : WebSearchOutcome
+    data class Empty(
+        val reason: String,
+        val providerLabel: String,
+        val localeNote: String? = null,
+        val providerFailures: List<String> = emptyList()
+    ) : WebSearchOutcome
+    data class Failed(
+        val reason: String,
+        val providerLabel: String? = null,
+        val providerFailures: List<String> = emptyList()
+    ) : WebSearchOutcome
 }
 
 sealed interface RealPhotoSearchOutcome {
@@ -81,6 +110,214 @@ object RealTimeSearchService {
     private const val TAG = "RealTimeSearchService"
     private const val CONNECT_TIMEOUT_MS = 8000
     private const val READ_TIMEOUT_MS = 10000
+    private const val MAX_CACHE_ENTRIES = 50
+    private const val DEFAULT_CACHE_TTL_MS = 15L * 60L * 1000L
+
+    private data class CachedSearchEntry(
+        val results: List<SearchResult>,
+        val providerLabel: String,
+        val cachedAtMillis: Long,
+        val localeNote: String? = null
+    )
+
+    private const val PREFS_NAME = "alpha_search_cache_v1"
+    private const val PREFS_KEY_ENTRIES = "entries"
+
+    private val searchCache = java.util.concurrent.ConcurrentHashMap<String, CachedSearchEntry>()
+    @Volatile
+    private var persistentPrefs: SharedPreferences? = null
+
+    fun initPersistentCache(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        persistentPrefs = prefs
+        loadCacheFromPrefs(prefs)
+    }
+
+    fun clearCache() {
+        searchCache.clear()
+        persistentPrefs?.edit()?.remove(PREFS_KEY_ENTRIES)?.apply()
+    }
+
+    fun getCachedSearch(
+        query: String,
+        count: Int = 5,
+        maxAgeMs: Long = DEFAULT_CACHE_TTL_MS,
+        nowMillis: Long = System.currentTimeMillis()
+    ): WebSearchOutcome.Success? {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return null
+        val safeCount = count.coerceIn(1, 10)
+        val cacheKey = "${trimmed.lowercase()}::$safeCount"
+        val entry = searchCache[cacheKey]
+            ?: searchCache.entries.firstOrNull { it.key.startsWith("${trimmed.lowercase()}::") }?.value
+            ?: return null
+        if (nowMillis - entry.cachedAtMillis > maxAgeMs) {
+            searchCache.remove(cacheKey)
+            persistCacheToPrefs()
+            return null
+        }
+        return WebSearchOutcome.Success(
+            results = entry.results.take(safeCount),
+            providerLabel = "${entry.providerLabel} (Cached)",
+            isCached = true,
+            cachedAtMillis = entry.cachedAtMillis,
+            localeNote = entry.localeNote
+        )
+    }
+
+    fun formatStatusNote(outcome: WebSearchOutcome): String? = when (outcome) {
+        is WebSearchOutcome.Success -> {
+            val parts = buildList {
+                if (outcome.isCached) {
+                    add("Showing CACHED search results (${outcome.providerLabel}) because live search sources are currently unreachable.")
+                }
+                outcome.localeNote?.takeIf { it.isNotBlank() }?.let { add(it) }
+                if (outcome.providerFailures.isNotEmpty()) {
+                    add("Unavailable source(s): ${outcome.providerFailures.joinToString("; ")}.")
+                }
+            }
+            parts.joinToString(" | ").ifBlank { null }
+        }
+        is WebSearchOutcome.Unconfigured -> outcome.reason
+        is WebSearchOutcome.Empty -> {
+            val parts = buildList {
+                add(outcome.reason)
+                outcome.localeNote?.takeIf { it.isNotBlank() }?.let { add(it) }
+                if (outcome.providerFailures.isNotEmpty()) {
+                    add("Unavailable source(s): ${outcome.providerFailures.joinToString("; ")}.")
+                }
+            }
+            parts.joinToString(" | ").ifBlank { null }
+        }
+        is WebSearchOutcome.Failed -> outcome.reason
+    }
+
+    private fun classifySearchError(e: Exception): String {
+        val msg = e.message.orEmpty()
+        return when {
+            msg.contains("503") -> "HTTP 503"
+            msg.contains("429") -> "HTTP 429 rate-limited"
+            msg.contains("cirrussearch-too-busy", ignoreCase = true) -> "Wikipedia search busy"
+            e is java.net.SocketTimeoutException || msg.contains("timed out", ignoreCase = true) -> "timeout"
+            else -> e.localizedMessage?.take(80)?.ifBlank { null } ?: e.javaClass.simpleName
+        }
+    }
+
+    internal fun resolveSearchLocale(
+        query: String,
+        defaultWikipediaUrl: String = "https://en.wikipedia.org/w/api.php"
+    ): SearchLocaleConfig {
+        val hasPashtoSpecific = query.any { it in setOf('ښ', 'ږ', 'ټ', 'ډ', 'ړ', 'ڼ', 'ځ', 'څ', 'ې', 'ۍ', 'ګ') }
+        val hasArabicScript = query.any { it in '\u0600'..'\u06FF' }
+        val isCustomLoopback = defaultWikipediaUrl != "https://en.wikipedia.org/w/api.php"
+        return when {
+            hasPashtoSpecific -> SearchLocaleConfig(
+                languageLabel = "Pashto",
+                newsHl = "en-US",
+                newsGl = "PK",
+                newsCeid = "PK:en",
+                wikipediaBaseUrl = if (isCustomLoopback) defaultWikipediaUrl else "https://ps.wikipedia.org/w/api.php",
+                localeNote = "Pashto queries use Pashto Wikipedia when available; Google News RSS does not provide a dedicated Pashto edition, so regional Pakistan/English news feeds are used."
+            )
+            hasArabicScript -> SearchLocaleConfig(
+                languageLabel = "Urdu",
+                newsHl = "ur",
+                newsGl = "PK",
+                newsCeid = "PK:ur",
+                wikipediaBaseUrl = if (isCustomLoopback) defaultWikipediaUrl else "https://ur.wikipedia.org/w/api.php",
+                localeNote = "Using Urdu Pakistan feeds (ur.wikipedia.org & Google News Pakistan Urdu RSS) with English fallback if empty."
+            )
+            else -> SearchLocaleConfig(
+                languageLabel = "English",
+                newsHl = "en-US",
+                newsGl = "US",
+                newsCeid = "US:en",
+                wikipediaBaseUrl = defaultWikipediaUrl,
+                localeNote = null
+            )
+        }
+    }
+
+    private fun saveCacheEntry(cacheKey: String, entry: CachedSearchEntry) {
+        if (searchCache.size >= MAX_CACHE_ENTRIES && !searchCache.containsKey(cacheKey)) {
+            val oldestKey = searchCache.entries.minByOrNull { it.value.cachedAtMillis }?.key
+            if (oldestKey != null) searchCache.remove(oldestKey)
+        }
+        searchCache[cacheKey] = entry
+        persistCacheToPrefs()
+    }
+
+    private fun persistCacheToPrefs() {
+        val prefs = persistentPrefs ?: return
+        try {
+            val root = JSONObject()
+            for ((key, entry) in searchCache) {
+                val arr = JSONArray()
+                entry.results.forEach { res ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("title", res.title)
+                            put("snippet", res.snippet)
+                            put("link", res.link)
+                            put("source", res.source)
+                            if (res.publishedDate != null) put("publishedDate", res.publishedDate)
+                        }
+                    )
+                }
+                root.put(
+                    key,
+                    JSONObject().apply {
+                        put("providerLabel", entry.providerLabel)
+                        put("cachedAtMillis", entry.cachedAtMillis)
+                        if (!entry.localeNote.isNullOrBlank()) put("localeNote", entry.localeNote)
+                        put("results", arr)
+                    }
+                )
+            }
+            prefs.edit().putString(PREFS_KEY_ENTRIES, root.toString()).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist search cache: ${e.message}")
+        }
+    }
+
+    private fun loadCacheFromPrefs(prefs: SharedPreferences) {
+        val raw = prefs.getString(PREFS_KEY_ENTRIES, null) ?: return
+        try {
+            val root = JSONObject(raw)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.optJSONObject(key) ?: continue
+                val arr = obj.optJSONArray("results") ?: continue
+                val list = mutableListOf<SearchResult>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val title = item.optString("title").trim()
+                    val link = item.optString("link").trim()
+                    if (title.isBlank() || link.isBlank()) continue
+                    list.add(
+                        SearchResult(
+                            title = title,
+                            snippet = item.optString("snippet"),
+                            link = link,
+                            source = item.optString("source", "Web"),
+                            publishedDate = item.optString("publishedDate").takeIf { it.isNotBlank() }
+                        )
+                    )
+                }
+                if (list.isNotEmpty()) {
+                    searchCache[key] = CachedSearchEntry(
+                        results = list,
+                        providerLabel = obj.optString("providerLabel", "Public Web Sources"),
+                        cachedAtMillis = obj.optLong("cachedAtMillis", 0L),
+                        localeNote = obj.optString("localeNote").takeIf { it.isNotBlank() }
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load persisted search cache: ${e.message}")
+        }
+    }
 
     private val TECH_QUERY_KEYWORDS = listOf(
         "android", "kotlin", "java", "python", "javascript", "typescript", "compose",
@@ -120,7 +357,8 @@ object RealTimeSearchService {
     suspend fun searchWebDetailed(
         query: String,
         count: Int = 5,
-        config: SearchBackendConfig = currentConfigFromBuild()
+        config: SearchBackendConfig = currentConfigFromBuild(),
+        nowMillis: Long = System.currentTimeMillis()
     ): WebSearchOutcome = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) {
@@ -133,6 +371,7 @@ object RealTimeSearchService {
         }
 
         val safeCount = count.coerceIn(1, 10)
+        val locale = resolveSearchLocale(trimmed, config.wikipediaApiBaseUrl)
         val lower = trimmed.lowercase()
         val isNewsFocused = NEWS_QUERY_KEYWORDS.any { lower.contains(it) }
         val isTechFocused = TECH_QUERY_KEYWORDS.any { lower.contains(it) }
@@ -140,6 +379,7 @@ object RealTimeSearchService {
 
         val merged = mutableListOf<SearchResult>()
         val usedSources = mutableListOf<String>()
+        val providerFailures = mutableListOf<String>()
         val seenKeys = mutableSetOf<String>()
         var succeededSources = 0
         var lastError: Exception? = null
@@ -172,45 +412,95 @@ object RealTimeSearchService {
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                providerFailures.add("MDN Web Docs (${classifySearchError(e)})")
                 Log.w(TAG, "MDN docs lookup failed: ${e.message}")
             }
         }
 
         if (isNewsFocused) {
             try {
-                val news = executeGoogleNewsRss(trimmed, newsTargetCount, config.googleNewsRssBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
+                val news = executeGoogleNewsRss(
+                    query = trimmed,
+                    limit = newsTargetCount,
+                    baseUrl = config.googleNewsRssBaseUrl,
+                    hl = locale.newsHl,
+                    gl = locale.newsGl,
+                    ceid = locale.newsCeid,
+                    connectTimeoutMs = config.newsConnectTimeoutMs,
+                    readTimeoutMs = config.newsReadTimeoutMs
+                )
                 succeededSources++
-                addUnique(news, "Google News RSS")
+                val newsLabel = when (locale.languageLabel) {
+                    "Urdu" -> "Google News RSS (Urdu/PK)"
+                    "Pashto" -> "Google News RSS (Pakistan/English)"
+                    else -> "Google News RSS"
+                }
+                addUnique(news, newsLabel)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                providerFailures.add("Google News RSS (${classifySearchError(e)})")
                 Log.w(TAG, "Google News RSS lookup failed: ${e.message}")
             }
         }
 
         if (merged.size < safeCount) {
             try {
-                val wiki = executeWikipediaSearch(trimmed, wikiTargetCount, config.wikipediaApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
+                val wiki = executeWikipediaSearch(trimmed, wikiTargetCount, locale.wikipediaBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
                 succeededSources++
-                addUnique(wiki, "Wikipedia")
+                val wikiLabel = when {
+                    locale.wikipediaBaseUrl.contains("ur.wikipedia.org") -> "Wikipedia (Urdu)"
+                    locale.wikipediaBaseUrl.contains("ps.wikipedia.org") -> "Wikipedia (Pashto)"
+                    else -> "Wikipedia"
+                }
+                addUnique(wiki, wikiLabel)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                providerFailures.add("Wikipedia (${classifySearchError(e)})")
                 Log.w(TAG, "Wikipedia lookup failed: ${e.message}")
+            }
+            if (merged.size < safeCount && locale.wikipediaBaseUrl != config.wikipediaApiBaseUrl) {
+                try {
+                    val enWiki = executeWikipediaSearch(trimmed, wikiTargetCount, config.wikipediaApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
+                    succeededSources++
+                    addUnique(enWiki, "Wikipedia (English Fallback)")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    providerFailures.add("Wikipedia EN fallback (${classifySearchError(e)})")
+                    Log.w(TAG, "English Wikipedia fallback failed: ${e.message}")
+                }
             }
         }
 
         if (!isNewsFocused && merged.size < safeCount) {
             try {
-                val news = executeGoogleNewsRss(trimmed, newsTargetCount, config.googleNewsRssBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
+                val news = executeGoogleNewsRss(
+                    query = trimmed,
+                    limit = newsTargetCount,
+                    baseUrl = config.googleNewsRssBaseUrl,
+                    hl = locale.newsHl,
+                    gl = locale.newsGl,
+                    ceid = locale.newsCeid,
+                    connectTimeoutMs = config.newsConnectTimeoutMs,
+                    readTimeoutMs = config.newsReadTimeoutMs
+                )
                 succeededSources++
-                addUnique(news, "Google News RSS")
+                val newsLabel = when (locale.languageLabel) {
+                    "Urdu" -> "Google News RSS (Urdu/PK)"
+                    "Pashto" -> "Google News RSS (Pakistan/English)"
+                    else -> "Google News RSS"
+                }
+                addUnique(news, newsLabel)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                providerFailures.add("Google News RSS (${classifySearchError(e)})")
                 Log.w(TAG, "Google News RSS fallback lookup failed: ${e.message}")
             }
         }
@@ -224,23 +514,68 @@ object RealTimeSearchService {
                 throw e
             } catch (e: Exception) {
                 lastError = e
+                providerFailures.add("Hacker News (${classifySearchError(e)})")
                 Log.w(TAG, "Hacker News lookup failed: ${e.message}")
             }
         }
 
+        val cacheKey = "${trimmed.lowercase()}::$safeCount"
         when {
-            merged.isNotEmpty() -> WebSearchOutcome.Success(
-                results = merged.take(safeCount),
-                providerLabel = usedSources.joinToString(" + ").ifBlank { "Public Web Sources" }
-            )
+            merged.isNotEmpty() -> {
+                val finalResults = merged.take(safeCount)
+                val label = usedSources.joinToString(" + ").ifBlank { "Public Web Sources" }
+                saveCacheEntry(
+                    cacheKey,
+                    CachedSearchEntry(
+                        results = finalResults,
+                        providerLabel = label,
+                        cachedAtMillis = nowMillis,
+                        localeNote = locale.localeNote
+                    )
+                )
+                WebSearchOutcome.Success(
+                    results = finalResults,
+                    providerLabel = label,
+                    isCached = false,
+                    cachedAtMillis = null,
+                    localeNote = locale.localeNote,
+                    providerFailures = providerFailures.toList()
+                )
+            }
             succeededSources > 0 -> WebSearchOutcome.Empty(
                 reason = "No live public results were found for \"$trimmed\".",
-                providerLabel = "Public Web Sources"
+                providerLabel = "Public Web Sources",
+                localeNote = locale.localeNote,
+                providerFailures = providerFailures.toList()
             )
-            else -> WebSearchOutcome.Failed(
-                reason = "Live web lookup couldn't reach public sources right now (${lastError?.localizedMessage ?: "network unavailable"}).",
-                providerLabel = null
-            )
+            else -> {
+                val cached = searchCache[cacheKey]
+                if (cached != null && nowMillis - cached.cachedAtMillis <= config.cacheTtlMs) {
+                    WebSearchOutcome.Success(
+                        results = cached.results,
+                        providerLabel = "${cached.providerLabel} (Cached)",
+                        isCached = true,
+                        cachedAtMillis = cached.cachedAtMillis,
+                        localeNote = cached.localeNote ?: locale.localeNote,
+                        providerFailures = providerFailures.toList()
+                    )
+                } else {
+                    if (cached != null) {
+                        searchCache.remove(cacheKey)
+                        persistCacheToPrefs()
+                    }
+                    val failureDetail = if (providerFailures.isNotEmpty()) {
+                        providerFailures.joinToString("; ")
+                    } else {
+                        lastError?.localizedMessage ?: "network unavailable"
+                    }
+                    WebSearchOutcome.Failed(
+                        reason = "Live web lookup couldn't reach public sources right now ($failureDetail) and no unexpired cache entry was available.",
+                        providerLabel = null,
+                        providerFailures = providerFailures.toList()
+                    )
+                }
+            }
         }
     }
 
@@ -288,11 +623,14 @@ object RealTimeSearchService {
         query: String,
         limit: Int,
         baseUrl: String,
+        hl: String = "en-US",
+        gl: String = "US",
+        ceid: String = "US:en",
         connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = READ_TIMEOUT_MS
     ): List<SearchResult> {
         val encodedQ = URLEncoder.encode(query, "UTF-8")
-        val url = "${baseUrl.trimEnd('/')}?q=$encodedQ&hl=en-US&gl=US&ceid=US:en"
+        val url = "${baseUrl.trimEnd('/')}?q=$encodedQ&hl=$hl&gl=$gl&ceid=$ceid"
         val xml = httpGet(urlString = url, accept = "application/rss+xml, application/xml, text/xml", connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
         return parseGoogleNewsRss(xml, limit)
     }
@@ -307,7 +645,7 @@ object RealTimeSearchService {
         val encodedQ = URLEncoder.encode(query, "UTF-8")
         val url = "${baseUrl.trimEnd('/')}?action=query&list=search&format=json&utf8=1&srlimit=$limit&srsearch=$encodedQ"
         val json = httpGet(urlString = url, accept = "application/json", connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
-        return parseWikipediaSearchResponse(json, limit)
+        return parseWikipediaSearchResponse(json, limit, baseUrl)
     }
 
     private fun executeHackerNewsSearch(
@@ -463,9 +801,41 @@ object RealTimeSearchService {
         return results
     }
 
-    internal fun parseWikipediaSearchResponse(jsonStr: String, limit: Int): List<SearchResult> {
+    internal fun extractWikipediaOrigin(wikipediaBaseUrl: String): String {
+        return try {
+            val uri = java.net.URI(wikipediaBaseUrl.trim())
+            val scheme = uri.scheme?.lowercase()?.takeIf { it == "https" || it == "http" } ?: "https"
+            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return "https://en.wikipedia.org"
+            val portPart = if (uri.port > 0 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+            "$scheme://$host$portPart"
+        } catch (_: Exception) {
+            "https://en.wikipedia.org"
+        }
+    }
+
+    internal fun parseWikipediaSearchResponse(
+        jsonStr: String,
+        limit: Int,
+        wikipediaBaseUrl: String = "https://en.wikipedia.org/w/api.php"
+    ): List<SearchResult> {
         val obj = JSONObject(jsonStr)
+        val errorObj = obj.optJSONObject("error")
+        if (errorObj != null) {
+            val code = errorObj.optString("code", "api_error").ifBlank { "api_error" }
+            val info = errorObj.optString("info", "Wikipedia API returned an error.").ifBlank { "Wikipedia API returned an error." }
+            throw IllegalStateException("Wikipedia API error ($code): $info")
+        }
+        if (obj.has("error") && !obj.isNull("error")) {
+            val rawError = obj.optString("error", "Wikipedia API error").trim().ifBlank { "Wikipedia API error" }
+            throw IllegalStateException("Wikipedia API error: $rawError")
+        }
         val items = obj.optJSONObject("query")?.optJSONArray("search") ?: return emptyList()
+        val origin = extractWikipediaOrigin(wikipediaBaseUrl)
+        val sourceLabel = when {
+            origin.contains("ur.wikipedia.org") -> "Wikipedia (Urdu)"
+            origin.contains("ps.wikipedia.org") -> "Wikipedia (Pashto)"
+            else -> "Wikipedia"
+        }
         val results = mutableListOf<SearchResult>()
         for (i in 0 until items.length()) {
             if (results.size >= limit) break
@@ -479,8 +849,8 @@ object RealTimeSearchService {
                     SearchResult(
                         title = title,
                         snippet = snippet.ifBlank { "Wikipedia article on $title." },
-                        link = "https://en.wikipedia.org/?curid=$pageId",
-                        source = "Wikipedia",
+                        link = "$origin/?curid=$pageId",
+                        source = sourceLabel,
                         publishedDate = timestamp
                     )
                 )
@@ -787,18 +1157,22 @@ object RealTimeSearchService {
     ): String {
         val url = URL(urlString)
         val connection = url.openConnection() as HttpURLConnection
-        connection.requestMethod = "GET"
-        connection.connectTimeout = connectTimeoutMs
-        connection.readTimeout = readTimeoutMs
-        connection.setRequestProperty("User-Agent", "AlphaAI/1.0 (Android; contact: alphaai)")
-        connection.setRequestProperty("Accept", accept)
+        return try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
+            connection.setRequestProperty("User-Agent", "AlphaAI/1.0 (Android; contact: alphaai)")
+            connection.setRequestProperty("Accept", accept)
 
-        val responseCode = connection.responseCode
-        val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
-        val responseBody = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
-        if (responseCode !in 200..299) {
-            throw IllegalStateException("Search HTTP $responseCode: ${responseBody.take(180)}")
+            val responseCode = connection.responseCode
+            val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+            val responseBody = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+            if (responseCode !in 200..299) {
+                throw IllegalStateException("Search HTTP $responseCode: ${responseBody.take(180)}")
+            }
+            responseBody
+        } finally {
+            connection.disconnect()
         }
-        return responseBody
     }
 }

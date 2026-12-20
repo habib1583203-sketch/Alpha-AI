@@ -77,6 +77,7 @@ fun ChatScreen(
     taskHistory: List<AutonomousTask> = emptyList(),
     statusBannerEvent: Flow<String> = emptyFlow(),
     openVoiceConversationEvent: Flow<String?> = emptyFlow(),
+    openQrScannerEvent: Flow<Unit> = emptyFlow(),
     onAttachUri: (Uri) -> Unit = {},
     onClearAttachment: () -> Unit = {},
     onOpenDrawer: () -> Unit,
@@ -92,6 +93,7 @@ fun ChatScreen(
     onCancelTask: (String) -> Unit = {},
     onClearTaskHistory: () -> Unit = {},
     onOpenCamera: () -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
     onOpenCreatorInfo: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     onOpenLiveVoice: () -> Unit,
@@ -133,6 +135,12 @@ fun ChatScreen(
         openVoiceConversationEvent.collect { langHint ->
             suggestedVoiceLanguage = langHint
             showVoiceLaunchBanner = true
+        }
+    }
+
+    LaunchedEffect(openQrScannerEvent) {
+        openQrScannerEvent.collect {
+            onOpenQrScanner()
         }
     }
 
@@ -921,6 +929,7 @@ fun ChatScreen(
                 filePickerLauncher.launch(arrayOf("*/*"))
             },
             onCaptureCamera = onOpenCamera,
+            onOpenQrScanner = onOpenQrScanner,
             onShareScreen = { startScreenShareWithConsent() },
             onStartLiveVoice = onOpenLiveVoice
         )

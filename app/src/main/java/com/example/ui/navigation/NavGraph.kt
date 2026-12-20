@@ -14,6 +14,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ui.components.AppDrawer
 import com.example.ui.screens.auth.AuthScreen
 import com.example.ui.screens.camera.CameraCaptureScreen
+import com.example.ui.screens.camera.QrScannerScreen
 import com.example.ui.screens.chat.ChatScreen
 import com.example.ui.screens.creator.CreatorInfoScreen
 import com.example.ui.screens.files.ImagesFilesScreen
@@ -59,6 +60,7 @@ fun AlphaNavHost(
     val taskQueue by chatViewModel.taskQueue.collectAsStateWithLifecycle()
     val taskHistory by chatViewModel.taskHistory.collectAsStateWithLifecycle()
     val memorySyncState by chatViewModel.memorySyncState.collectAsStateWithLifecycle()
+    val cloudBackupState by chatViewModel.cloudBackupState.collectAsStateWithLifecycle()
     val userProfile by authViewModel.userProfile.collectAsStateWithLifecycle()
     val authUiState by authViewModel.authUiState.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
@@ -114,6 +116,7 @@ fun AlphaNavHost(
                 onOpenSettings = { navController.navigate(Screen.Settings.route) },
                 onOpenProfile = { navController.navigate(Screen.Profile.route) },
                 onOpenStudentMode = { navController.navigate(Screen.StudentDashboard.route) },
+                onOpenQrScanner = { navController.navigate(Screen.QrScanner.route) },
                 onLogout = { authViewModel.signOut(context) },
                 onCloseDrawer = { coroutineScope.launch { drawerState.close() } }
             )
@@ -153,6 +156,7 @@ fun AlphaNavHost(
                     taskHistory = taskHistory,
                     statusBannerEvent = chatViewModel.statusBannerEvent,
                     openVoiceConversationEvent = chatViewModel.openVoiceConversationEvent,
+                    openQrScannerEvent = chatViewModel.openQrScannerEvent,
                     onAttachUri = { uri -> chatViewModel.attachUri(uri) },
                     onClearAttachment = { chatViewModel.clearPendingAttachment() },
                     onOpenDrawer = { coroutineScope.launch { drawerState.open() } },
@@ -205,6 +209,7 @@ fun AlphaNavHost(
                     onCancelTask = { id -> chatViewModel.cancelTask(id) },
                     onClearTaskHistory = { chatViewModel.clearTaskHistory() },
                     onOpenCamera = { navController.navigate(Screen.CameraCapture.route) },
+                    onOpenQrScanner = { navController.navigate(Screen.QrScanner.route) },
                     onOpenCreatorInfo = { navController.navigate(Screen.CreatorInfo.route) },
                     onOpenSettings = { navController.navigate(Screen.Settings.route) },
                     onOpenLiveVoice = { navController.navigate(Screen.Voice.route) },
@@ -220,6 +225,15 @@ fun AlphaNavHost(
                     onPhotoCaptured = { uri ->
                         chatViewModel.attachUri(uri)
                         navController.popBackStack()
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+            composable(Screen.QrScanner.route) {
+                QrScannerScreen(
+                    onUseScannedInChat = { scannedText ->
+                        navController.popBackStack()
+                        chatViewModel.sendMessage("Explain this scanned QR/barcode content: $scannedText", settings.memoryEnabled, settings)
                     },
                     onBack = { navController.popBackStack() }
                 )
@@ -360,11 +374,15 @@ fun AlphaNavHost(
                     userProfile = userProfile,
                     authUiState = authUiState,
                     memorySyncState = memorySyncState,
+                    cloudBackupState = cloudBackupState,
                     onSignIn = {
                         authViewModel.signInWithGoogle(context)
                     },
                     onSyncMemories = {
                         chatViewModel.syncMemoriesNow()
+                    },
+                    onBackupNotesAndChats = {
+                        chatViewModel.backupNotesAndChatsNow()
                     },
                     onLogout = {
                         authViewModel.signOut(context)

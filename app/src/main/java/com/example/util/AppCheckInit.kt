@@ -93,16 +93,43 @@ private fun buildFirebaseOptionsFromPackageResources(context: Context): Firebase
     return builder.build()
 }
 
+internal enum class AppCheckProviderKind {
+    DEBUG,
+    RECAPTCHA_ENTERPRISE,
+    UNCONFIGURED
+}
+
+internal data class AppCheckConfigurationResult(
+    val firebaseInitialized: Boolean,
+    val providerKind: AppCheckProviderKind,
+    val isDebugBuildEffective: Boolean,
+    val recaptchaSiteKeyPresent: Boolean
+)
+
 fun configureAppCheck(context: Context, intent: Intent?) {
-    try {
+    configureAppCheckWithResult(context, intent, BuildConfig.DEBUG)
+}
+
+internal fun configureAppCheckWithResult(
+    context: Context,
+    intent: Intent?,
+    allowDebugProvider: Boolean = BuildConfig.DEBUG
+): AppCheckConfigurationResult {
+    val useDebugProvider = BuildConfig.DEBUG && allowDebugProvider
+    return try {
         // 1. Ensure FirebaseApp is initialized before accessing FirebaseApp or FirebaseAppCheck
         if (!ensureFirebaseInitialized(context)) {
             Log.e(TAG, "Skipping App Check setup: default FirebaseApp is not initialized.")
-            return
+            return AppCheckConfigurationResult(
+                firebaseInitialized = false,
+                providerKind = AppCheckProviderKind.UNCONFIGURED,
+                isDebugBuildEffective = useDebugProvider,
+                recaptchaSiteKeyPresent = false
+            )
         }
 
-        if (BuildConfig.DEBUG) {
-            // 2. Debug: Read debug token from Intent extra
+        if (BuildConfig.DEBUG && useDebugProvider) {
+            // 2. Debug only: Read debug token from Intent extra (never active in release builds)
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
             if (!debugToken.isNullOrEmpty()) {
                 val persistenceKey = FirebaseApp.getInstance().persistenceKey
@@ -124,6 +151,12 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 DebugAppCheckProviderFactory.getInstance()
             )
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            AppCheckConfigurationResult(
+                firebaseInitialized = true,
+                providerKind = AppCheckProviderKind.DEBUG,
+                isDebugBuildEffective = true,
+                recaptchaSiteKeyPresent = false
+            )
         } else {
             // 3. Release: Look up recaptcha_site_key safely without throwing Resources.NotFoundException
             val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
@@ -134,15 +167,40 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    AppCheckConfigurationResult(
+                        firebaseInitialized = true,
+                        providerKind = AppCheckProviderKind.RECAPTCHA_ENTERPRISE,
+                        isDebugBuildEffective = false,
+                        recaptchaSiteKeyPresent = true
+                    )
                 } else {
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    AppCheckConfigurationResult(
+                        firebaseInitialized = true,
+                        providerKind = AppCheckProviderKind.UNCONFIGURED,
+                        isDebugBuildEffective = false,
+                        recaptchaSiteKeyPresent = false
+                    )
                 }
             } else {
                 Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                AppCheckConfigurationResult(
+                    firebaseInitialized = true,
+                    providerKind = AppCheckProviderKind.UNCONFIGURED,
+                    isDebugBuildEffective = false,
+                    recaptchaSiteKeyPresent = false
+                )
             }
         }
     } catch (e: Exception) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
+        val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
+        val hasKey = resId != 0 && runCatching { context.getString(resId).isNotBlank() }.getOrDefault(false)
+        AppCheckConfigurationResult(
+            firebaseInitialized = FirebaseApp.getApps(context).isNotEmpty(),
+            providerKind = AppCheckProviderKind.UNCONFIGURED,
+            isDebugBuildEffective = useDebugProvider,
+            recaptchaSiteKeyPresent = hasKey
+        )
     }
 }
-

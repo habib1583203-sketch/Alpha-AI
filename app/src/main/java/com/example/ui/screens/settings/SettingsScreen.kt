@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aistudio.alphaai.phrone.BuildConfig
 import com.example.model.AppSettings
 import com.example.model.SmartPersonality
 import com.example.model.SupportedLanguages
@@ -274,92 +275,14 @@ fun SettingsScreen(
             }
 
             item {
-                SettingsCategoryHeader(title = "Developer & Security")
-                ShowDebugTokenCard()
-                if (showAdminPanelEntry) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    SettingsItem(
-                        icon = Icons.Default.AdminPanelSettings,
-                        title = "Admin Panel",
-                        subtitle = "Manage creator knowledge, media library, and security",
-                        onClick = onOpenAdminPanel,
-                        modifier = Modifier.testTag("admin_panel_settings_entry")
-                    )
-                } else if (isCheckingAdminRole) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .testTag("admin_verification_loading"),
-                        color = AlphaSurface
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CircularProgressIndicator(
-                                color = AlphaGold,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = "Verifying owner access…",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = AlphaTextSecondary
-                            )
-                        }
-                    }
-                } else if (!adminVerificationDiagnostic.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .testTag("admin_verification_diagnostic"),
-                        color = AlphaSurface
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Info,
-                                contentDescription = "Owner verification status",
-                                tint = AlphaGold,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Owner verification incomplete",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = AlphaTextPrimary
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = adminVerificationDiagnostic,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = AlphaTextSecondary
-                                )
-                            }
-                            TextButton(
-                                onClick = onRetryAdminVerification,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("admin_verification_retry_button")
-                            ) {
-                                Text("Retry", color = AlphaGold, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                }
+                SettingsDeveloperSecuritySection(
+                    showAdminPanelEntry = showAdminPanelEntry,
+                    isCheckingAdminRole = isCheckingAdminRole,
+                    adminVerificationDiagnostic = adminVerificationDiagnostic,
+                    onRetryAdminVerification = onRetryAdminVerification,
+                    onOpenAdminPanel = onOpenAdminPanel,
+                    allowDebugTokenCard = BuildConfig.DEBUG
+                )
             }
 
             item {
@@ -617,6 +540,124 @@ fun SettingsScreen(
             },
             containerColor = AlphaSurface
         )
+    }
+}
+
+internal fun isDebugTokenCardAllowed(allowDebugTokenCard: Boolean = BuildConfig.DEBUG): Boolean {
+    return BuildConfig.DEBUG && allowDebugTokenCard
+}
+
+@Composable
+internal fun SettingsDeveloperSecuritySection(
+    showAdminPanelEntry: Boolean,
+    isCheckingAdminRole: Boolean,
+    adminVerificationDiagnostic: String?,
+    onRetryAdminVerification: () -> Unit,
+    onOpenAdminPanel: () -> Unit,
+    allowDebugTokenCard: Boolean = BuildConfig.DEBUG
+) {
+    val showDebugCard = isDebugTokenCardAllowed(allowDebugTokenCard)
+    val hasContent = showDebugCard ||
+        showAdminPanelEntry ||
+        isCheckingAdminRole ||
+        !adminVerificationDiagnostic.isNullOrBlank()
+    if (!hasContent) return
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        SettingsCategoryHeader(title = "Developer & Security")
+        if (BuildConfig.DEBUG && showDebugCard) {
+            ShowDebugTokenCard()
+        }
+        if (showAdminPanelEntry) {
+            if (showDebugCard) {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+            SettingsItem(
+                icon = Icons.Default.AdminPanelSettings,
+                title = "Admin Panel",
+                subtitle = "Manage creator knowledge, media library, and security",
+                onClick = onOpenAdminPanel,
+                modifier = Modifier.testTag("admin_panel_settings_entry")
+            )
+        } else if (isCheckingAdminRole) {
+            if (showDebugCard) {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .testTag("admin_verification_loading"),
+                color = AlphaSurface
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        color = AlphaGold,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "Verifying owner access…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AlphaTextSecondary
+                    )
+                }
+            }
+        } else if (!adminVerificationDiagnostic.isNullOrBlank()) {
+            if (showDebugCard) {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .testTag("admin_verification_diagnostic"),
+                color = AlphaSurface
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = "Owner verification status",
+                        tint = AlphaGold,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Owner verification incomplete",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AlphaTextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = adminVerificationDiagnostic,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaTextSecondary
+                        )
+                    }
+                    TextButton(
+                        onClick = onRetryAdminVerification,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("admin_verification_retry_button")
+                    ) {
+                        Text("Retry", color = AlphaGold, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
     }
 }
 

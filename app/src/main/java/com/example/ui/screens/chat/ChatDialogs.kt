@@ -31,6 +31,7 @@ fun AttachmentOptionsBottomSheet(
     onPickFile: () -> Unit,
     onPickVideo: () -> Unit = {},
     onCaptureCamera: () -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
     onShareScreen: () -> Unit = {},
     onStartLiveVoice: () -> Unit
 ) {
@@ -103,6 +104,18 @@ fun AttachmentOptionsBottomSheet(
                 onClick = {
                     onDismiss()
                     onCaptureCamera()
+                }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            AttachmentSheetRow(
+                icon = Icons.Default.QrCodeScanner,
+                title = "Scan QR / Barcode",
+                subtitle = "On-device ML Kit scanner (confirms external links)",
+                tag = "attach_qr_scanner_option",
+                onClick = {
+                    onDismiss()
+                    onOpenQrScanner()
                 }
             )
             Spacer(modifier = Modifier.height(8.dp))

@@ -32,7 +32,10 @@ data class OrchestrationPlan(
     val automationAction: AutomationActionKind?,
     val codingTaskKind: CodingTaskKind?,
     val detectedCodingLanguages: List<CodingLanguageSpec>,
-    val voiceConversationIntent: VoiceHelper.VoiceConversationIntent?
+    val voiceConversationIntent: VoiceHelper.VoiceConversationIntent?,
+    val conversionQuery: com.example.data.network.CurrencyAndUnitConverterService.ParsedConversionQuery? = null,
+    val funContentKind: com.example.data.network.FunContentKind? = null,
+    val wantsQrScanner: Boolean = false
 )
 
 /**
@@ -73,7 +76,17 @@ class CentralAiOrchestrator(
         val codingTaskKind = UniversalCodingEngine.detectCodingTaskKind(prompt)
         val detectedCodingLanguages = UniversalCodingEngine.detectLanguagesInPrompt(prompt)
         val voiceIntent = VoiceHelper.detectVoiceConversationRequest(prompt)
-        val shouldRunWebLookup = !shouldSearchRealPhotos && creativeMode == null && shouldRunWebOrUrlLookup(prompt, intent)
+        val conversionQuery = com.example.data.network.CurrencyAndUnitConverterService.parseConversionQuery(prompt)
+        val funContentKind = if (conversionQuery == null) {
+            com.example.data.network.QuotesJokesFactsService.detectKind(prompt)
+        } else null
+        val wantsQrScanner = com.example.util.QrLinkSafetyHelper.isQrScannerPrompt(prompt)
+        val shouldRunWebLookup = !shouldSearchRealPhotos &&
+            creativeMode == null &&
+            conversionQuery == null &&
+            funContentKind == null &&
+            !wantsQrScanner &&
+            shouldRunWebOrUrlLookup(prompt, intent)
 
         return OrchestrationPlan(
             intent = intent,
@@ -84,7 +97,10 @@ class CentralAiOrchestrator(
             automationAction = automationAction,
             codingTaskKind = codingTaskKind,
             detectedCodingLanguages = detectedCodingLanguages,
-            voiceConversationIntent = voiceIntent
+            voiceConversationIntent = voiceIntent,
+            conversionQuery = conversionQuery,
+            funContentKind = funContentKind,
+            wantsQrScanner = wantsQrScanner
         )
     }
 
@@ -156,13 +172,25 @@ class CentralAiOrchestrator(
 
     fun extractCityForWeather(prompt: String): String {
         val inRegex = Regex(
-            "(?:weather|temperature|forecast|mausam)\\s+(?:in|of|for|at)\\s+([A-Za-z\\s]+)",
+            "(?:weather|temperature|forecast|mausam|barish|موسم|هوا)\\s+(?:in|of|for|at|mein|me|ke|ka|ki|په)?\\s*([A-Za-z\\u0600-\\u06FF\\s]{2,40})",
             RegexOption.IGNORE_CASE
         )
         val match = inRegex.find(prompt)
         if (match != null) {
-            val city = match.groupValues[1].trim().trimEnd('?', '.', '!')
-            if (city.isNotBlank()) return city
+            val raw = match.groupValues[1]
+                .replace(Regex("\\s+(?:ka|ki|ke|kya|hai|mein|me|batao|today|aaj|tomorrow|now)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .trimEnd('?', '.', '!', '؟')
+            if (raw.isNotBlank() && raw.lowercase() !in setOf("today", "now", "here", "kya", "hai", "aaj", "tomorrow")) {
+                return raw
+            }
+        }
+        val beforeRegex = Regex("([A-Za-z]{2,30})\\s+(?:ka|ki|ke|mein|me)?\\s*(?:weather|temperature|mausam)", RegexOption.IGNORE_CASE)
+        beforeRegex.find(prompt)?.let { bm ->
+            val candidate = bm.groupValues[1].trim()
+            if (candidate.isNotBlank() && candidate.lowercase() !in setOf("the", "what", "whats", "what's", "current", "live", "today", "aaj", "show", "tell", "check", "my")) {
+                return candidate
+            }
         }
         return "Islamabad"
     }

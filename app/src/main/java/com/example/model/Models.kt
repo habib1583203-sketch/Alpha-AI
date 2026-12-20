@@ -56,7 +56,14 @@ data class WeatherInfo(
     val windSpeed: Double,
     val weatherCode: Int,
     val conditionDescription: String,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val humidityPercent: Int? = null,
+    val apparentTempC: Double? = null,
+    val country: String? = null,
+    val adminArea: String? = null,
+    val observedTime: String? = null,
+    val isCached: Boolean = false,
+    val fetchedAtMillis: Long = timestamp
 )
 
 data class PendingAttachment(

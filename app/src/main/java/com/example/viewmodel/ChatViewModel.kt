@@ -26,8 +26,16 @@ import com.example.data.repository.ChatRepository
 import com.example.data.repository.IntentType
 import com.example.data.repository.MemoryRepository
 import com.example.data.repository.MemorySyncState
+import com.example.data.network.CurrencyAndUnitConverterService
+import com.example.data.network.OnlineTranslationOutcome
+import com.example.data.network.OnlineTranslatorService
+import com.example.data.network.QuotesJokesFactsService
+import com.example.data.remote.CloudBackupService
+import com.example.data.remote.CloudBackupState
 import com.example.data.remote.FirebaseCreatorRepository
+import com.example.data.remote.FirestoreCloudBackupAdapter
 import com.example.data.remote.FirestoreMemorySyncService
+import com.example.data.remote.SharedPrefsBackupCursorStore
 import com.example.model.AppSettings
 import com.example.model.AssistantRichPayload
 import com.example.model.EmailDraftPayload
@@ -167,6 +175,7 @@ object SmartMemoryExtractor {
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatRepository: ChatRepository
     private val memoryRepository: MemoryRepository
+    private val cloudBackupService: CloudBackupService
     private val database: AlphaDatabase
     private val aiRepository = AiRepository(application)
     private val orchestrator: CentralAiOrchestrator
@@ -209,11 +218,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
         memoryRepository = MemoryRepository(database.alphaDao(), cloudSync)
+        val backupAdapter = try {
+            if (ensureFirebaseInitialized(application)) {
+                FirestoreCloudBackupAdapter(application)
+            } else null
+        } catch (e: Exception) {
+            Log.w(CHAT_VM_TAG, "Cloud backup adapter unavailable at startup: ${e.message}")
+            null
+        }
+        cloudBackupService = CloudBackupService(
+            alphaDao = database.alphaDao(),
+            studentDao = database.studentDao(),
+            remote = backupAdapter,
+            cursorStore = SharedPrefsBackupCursorStore(application)
+        )
         orchestrator = CentralAiOrchestrator(
             aiRepository = aiRepository,
             alphaDao = database.alphaDao(),
             studentDao = database.studentDao()
         )
+        RealTimeSearchService.initPersistentCache(application)
+        WeatherService.initPersistentCache(application)
+        CurrencyAndUnitConverterService.initPersistentCache(application)
     }
 
     suspend fun refreshPublicCreatorData() {
@@ -227,6 +253,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val memorySyncState: StateFlow<MemorySyncState> = memoryRepository.syncState
+    val cloudBackupState: StateFlow<CloudBackupState> = cloudBackupService.state
 
     val conversations: StateFlow<List<ConversationEntity>> = _userId
         .flatMapLatest { uid -> chatRepository.getConversations(uid) }
@@ -257,6 +284,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _openVoiceConversationEvent = MutableSharedFlow<String?>(extraBufferCapacity = 2)
     val openVoiceConversationEvent: SharedFlow<String?> = _openVoiceConversationEvent.asSharedFlow()
+
+    private val _openQrScannerEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val openQrScannerEvent: SharedFlow<Unit> = _openQrScannerEvent.asSharedFlow()
 
     private val _preferredName = MutableStateFlow("")
     val preferredName: StateFlow<String> = _preferredName.asStateFlow()
@@ -345,6 +375,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         if (uid == MemoryRepository.LOCAL_USER_ID || uid == "guest_session") {
             memoryRepository.setLocalOnlyState()
+            cloudBackupService.setLocalOnly()
             return
         }
 
@@ -416,6 +447,33 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 refreshPreferredName(uid)
                 res
             }
+        }
+    }
+
+    fun backupNotesAndChatsNow() {
+        val uid = _userId.value
+        if (uid == MemoryRepository.LOCAL_USER_ID || uid == "guest_session") {
+            cloudBackupService.setLocalOnly()
+            _statusBannerEvent.tryEmit("Sign in with Google to enable cloud notes & chat backup.")
+            return
+        }
+        val online = networkMonitor?.isCurrentlyConnected() ?: true
+        viewModelScope.launch {
+            val result = cloudBackupService.syncBackup(userId = uid, isOnline = online)
+            result.fold(
+                onSuccess = { summary ->
+                    val deferredNote = if (summary.deferredConversations > 0 || summary.deferredMessages > 0) {
+                        " (${summary.deferredConversations} chat(s), ${summary.deferredMessages} msg(s) deferred to next sync)"
+                    } else ""
+                    val warnNote = summary.warnings.firstOrNull()?.let { " Warning: $it" }.orEmpty()
+                    _statusBannerEvent.tryEmit(
+                        "Backup done: ${summary.notesPushed} note(s) up, ${summary.notesPulled} pulled, ${summary.notesDeletedSynced} deleted, ${summary.conversationsPulled} chat(s) & ${summary.messagesPulled} msg(s) restored, ${summary.messagesPushed} msg(s) up$deferredNote.$warnNote"
+                    )
+                },
+                onFailure = { err ->
+                    _statusBannerEvent.tryEmit(err.localizedMessage ?: "Cloud backup failed.")
+                }
+            )
         }
     }
 
@@ -917,9 +975,141 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            // Feature 8 — QR & Barcode Scanner intent (works offline & online via on-device ML Kit)
+            if (com.example.util.QrLinkSafetyHelper.isQrScannerPrompt(effectivePrompt)) {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "Opening the **QR & Barcode Scanner** (free on-device Google ML Kit). External links will always ask for your confirmation before opening.",
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                _openQrScannerEvent.tryEmit(Unit)
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
+            // Feature 5 — Currency & Unit Converter (units work 100% offline; currency uses live API with cached fallback)
+            val parsedConversion = CurrencyAndUnitConverterService.parseConversionQuery(effectivePrompt)
+            if (parsedConversion != null) {
+                val reply = when (parsedConversion) {
+                    is CurrencyAndUnitConverterService.ParsedConversionQuery.Unit -> {
+                        val unitRes = CurrencyAndUnitConverterService.convertUnit(
+                            parsedConversion.amount,
+                            parsedConversion.from,
+                            parsedConversion.to
+                        )
+                        CurrencyAndUnitConverterService.formatUnitReply(unitRes)
+                    }
+                    is CurrencyAndUnitConverterService.ParsedConversionQuery.Currency -> {
+                        val currRes = CurrencyAndUnitConverterService.convertCurrency(
+                            parsedConversion.amount,
+                            parsedConversion.from,
+                            parsedConversion.to
+                        )
+                        CurrencyAndUnitConverterService.formatCurrencyReply(currRes)
+                    }
+                }
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = reply,
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
+            // Feature 6 — Quotes, Jokes & Tech Facts (Live free APIs with clearly labeled Urdu, Pashto & English curated fallback)
+            val funKind = QuotesJokesFactsService.detectKind(effectivePrompt)
+            if (funKind != null) {
+                val detectedLang = QuotesJokesFactsService.detectRequestedLanguage(effectivePrompt)
+                val item = QuotesJokesFactsService.fetch(
+                    kind = funKind,
+                    preferUrdu = detectedLang == com.example.data.network.FunContentLanguage.URDU,
+                    language = detectedLang
+                )
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = QuotesJokesFactsService.formatReply(item),
+                    userId = _userId.value,
+                    detectedLanguage = item.language
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
+
             // Offline Local Intelligence route when device has no internet capability
             val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
             if (!isOnline) {
+                val offlineIntent = orchestrator.detectIntent(effectivePrompt, historyContext)
+                if (offlineIntent == IntentType.WEATHER) {
+                    val city = orchestrator.extractCityForWeather(effectivePrompt)
+                    val cachedWeather = WeatherService.getCachedWeather(city)
+                    if (cachedWeather != null) {
+                        val ageMin = ((System.currentTimeMillis() - cachedWeather.fetchedAtMillis) / 60_000L).coerceAtLeast(0L)
+                        val humidityPart = cachedWeather.humidityPercent?.let { "\n- **Humidity:** $it%" }.orEmpty()
+                        val feelsPart = cachedWeather.apparentTempC?.let { "\n- **Feels Like:** ${"%.1f".format(it)}°C" }.orEmpty()
+                        val text = buildString {
+                            if (!attachmentWarning.isNullOrBlank()) {
+                                append("**Attachment Notice:** ").append(attachmentWarning).append("\n\n")
+                            }
+                            append("### Cached Weather — ${cachedWeather.cityName}")
+                            if (!cachedWeather.country.isNullOrBlank()) append(", ${cachedWeather.country}")
+                            append("\n- **Condition:** ${cachedWeather.conditionDescription}")
+                            append("\n- **Temperature:** ${"%.1f".format(cachedWeather.temperatureC)}°C")
+                            append(feelsPart)
+                            append(humidityPart)
+                            append("\n- **Wind:** ${"%.1f".format(cachedWeather.windSpeed)} km/h")
+                            append("\n- _Offline CACHED result (saved ~${ageMin} min ago, within 15-minute freshness window)._")
+                        }
+                        chatRepository.addMessage(
+                            conversationId = convId,
+                            role = "assistant",
+                            content = text,
+                            userId = _userId.value,
+                            detectedLanguage = "Offline Cached Mode"
+                        )
+                        _chatUiState.value = ChatUiState.Idle
+                        return@launch
+                    }
+                } else if (orchestrator.shouldRunWebOrUrlLookup(effectivePrompt, offlineIntent)) {
+                    val cachedSearch = RealTimeSearchService.getCachedSearch(effectivePrompt, count = 5)
+                    if (cachedSearch != null && cachedSearch.results.isNotEmpty()) {
+                        val ageMin = cachedSearch.cachedAtMillis?.let {
+                            ((System.currentTimeMillis() - it) / 60_000L).coerceAtLeast(0L)
+                        } ?: 0L
+                        val text = buildString {
+                            if (!attachmentWarning.isNullOrBlank()) {
+                                append("**Attachment Notice:** ").append(attachmentWarning).append("\n\n")
+                            }
+                            append("### Cached Web Search Results\n")
+                            append("_Offline CACHED results (${cachedSearch.providerLabel}, saved ~${ageMin} min ago)._\n")
+                            cachedSearch.localeNote?.takeIf { it.isNotBlank() }?.let {
+                                append("_Note: ${it}_\n")
+                            }
+                            append("\n")
+                            cachedSearch.results.forEachIndexed { idx, res ->
+                                append("${idx + 1}. **${res.title}**\n")
+                                if (res.snippet.isNotBlank()) append("   ${res.snippet}\n")
+                                if (!res.publishedDate.isNullOrBlank()) append("   _Date:_ ${res.publishedDate}\n")
+                                append("   ${res.link}\n\n")
+                            }
+                        }
+                        chatRepository.addMessage(
+                            conversationId = convId,
+                            role = "assistant",
+                            content = text,
+                            userId = _userId.value,
+                            detectedLanguage = "Offline Cached Mode"
+                        )
+                        _chatUiState.value = ChatUiState.Idle
+                        return@launch
+                    }
+                }
+
                 val offlineReply = orchestrator.answerOffline(
                     query = effectivePrompt,
                     userId = _userId.value,
@@ -1257,10 +1447,146 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            // Feature 4 — Free Online Multilingual Translator (MyMemory API with honest quota note & AI fallback)
+            if (intent == IntentType.TRANSLATION && prepared == null) {
+                val transReq = aiRepository.detectTranslationRequest(effectivePrompt)
+                val phrase = OnlineTranslatorService.extractPhraseToTranslate(effectivePrompt)
+                if (transReq != null && !phrase.isNullOrBlank()) {
+                    val onlineOutcome = OnlineTranslatorService.translate(
+                        text = phrase,
+                        sourceLanguage = transReq.sourceLanguage,
+                        targetLanguage = transReq.targetLanguage
+                    )
+                    when (onlineOutcome) {
+                        is OnlineTranslationOutcome.Success -> {
+                            val r = onlineOutcome.result
+                            val detectedLine = r.detectedSourceLabel?.let { "\n- **Detected Source:** $it" }.orEmpty()
+                            val romanNote = if (r.isRomanUrduNotice) {
+                                "\n- _Note: MyMemory returns Urdu script for Urdu; Roman Urdu transliteration requires AI fallback._"
+                            } else ""
+
+                            if (r.isRomanUrduNotice) {
+                                val aiTranslit = aiRepository.translateText(
+                                    text = phrase,
+                                    sourceLanguageName = transReq.sourceLanguage,
+                                    targetLanguageName = "Roman Urdu",
+                                    dataSaving = settings.dataSaving
+                                )
+                                val content = aiTranslit.fold(
+                                    onSuccess = { roman ->
+                                        buildString {
+                                            append("### Translation (Roman Urdu via AI)\n")
+                                            append("**$roman**\n")
+                                            append("\n- **Urdu Script Reference (${r.providerLabel}):** ${r.translatedText}")
+                                            append(detectedLine)
+                                            append("\n- _${r.usageNote}_")
+                                        }
+                                    },
+                                    onFailure = { err ->
+                                        buildString {
+                                            append("### Online Translation (Urdu Script)\n")
+                                            append("**${r.translatedText}**\n")
+                                            append(detectedLine)
+                                            append("\n- **Source:** ${r.providerLabel}")
+                                            append("\n- _${r.usageNote}_")
+                                            append(romanNote)
+                                            append("\n- _AI Roman Urdu transliteration unavailable: ${err.localizedMessage ?: "service unavailable"}._")
+                                        }
+                                    }
+                                )
+                                val finalTranslated = aiTranslit.getOrNull() ?: r.translatedText
+                                chatRepository.addMessage(
+                                    conversationId = convId,
+                                    role = "assistant",
+                                    content = content,
+                                    userId = _userId.value,
+                                    detectedLanguage = transReq.targetLanguage,
+                                    translatedContent = finalTranslated,
+                                    translationTargetLanguage = transReq.targetLanguage,
+                                    personalityLabel = plan.activePersonality.displayName
+                                )
+                                _chatUiState.value = ChatUiState.Idle
+                                return@launch
+                            }
+
+                            chatRepository.addMessage(
+                                conversationId = convId,
+                                role = "assistant",
+                                content = buildString {
+                                    append("### Online Translation\n")
+                                    append("**${r.translatedText}**\n")
+                                    append(detectedLine)
+                                    append("\n- **Source:** ${r.providerLabel}")
+                                    append("\n- _${r.usageNote}_")
+                                    append(romanNote)
+                                },
+                                userId = _userId.value,
+                                detectedLanguage = transReq.targetLanguage,
+                                translatedContent = r.translatedText,
+                                translationTargetLanguage = transReq.targetLanguage,
+                                personalityLabel = plan.activePersonality.displayName
+                            )
+                            _chatUiState.value = ChatUiState.Idle
+                            return@launch
+                        }
+                        is OnlineTranslationOutcome.QuotaExceeded -> {
+                            val aiFallback = aiRepository.translateText(
+                                text = phrase,
+                                sourceLanguageName = transReq.sourceLanguage,
+                                targetLanguageName = transReq.targetLanguage,
+                                dataSaving = settings.dataSaving
+                            )
+                            val fallbackText = aiFallback.fold(
+                                onSuccess = { translated ->
+                                    "### Translation (AI Fallback)\n**$translated**\n\n- _${onlineOutcome.reason}_"
+                                },
+                                onFailure = { err ->
+                                    "Translation could not be completed: ${onlineOutcome.reason} Fallback AI translation also failed (${err.localizedMessage ?: "service unavailable"})."
+                                }
+                            )
+                            chatRepository.addMessage(
+                                conversationId = convId,
+                                role = "assistant",
+                                content = fallbackText,
+                                userId = _userId.value,
+                                detectedLanguage = transReq.targetLanguage,
+                                personalityLabel = plan.activePersonality.displayName
+                            )
+                            _chatUiState.value = ChatUiState.Idle
+                            return@launch
+                        }
+                        is OnlineTranslationOutcome.Failed -> {
+                            // Fall through to Firebase AI translation path honestly; never fake success
+                            Log.w(CHAT_VM_TAG, "MyMemory translator unavailable, falling back to AI: ${onlineOutcome.reason}")
+                        }
+                    }
+                }
+            }
+
+            // Feature 2 — Live Weather (Open-Meteo with humidity, wind, apparent temp, cache fallback & honest failure)
+            var weatherFailureMessage: String? = null
             val weatherContext = if (intent == IntentType.WEATHER) {
                 val city = orchestrator.extractCityForWeather(effectivePrompt)
-                WeatherService.fetchWeather(city).getOrNull()
+                val res = WeatherService.fetchWeather(city)
+                if (res.isFailure) {
+                    weatherFailureMessage = res.exceptionOrNull()?.localizedMessage
+                        ?: "Could not reach Open-Meteo weather service for $city."
+                }
+                res.getOrNull()
             } else null
+
+            if (intent == IntentType.WEATHER && weatherContext == null && weatherFailureMessage != null) {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "### Weather Unavailable\n$weatherFailureMessage\n\nPlease check the city name and internet connection, then try again.",
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return@launch
+            }
 
             var liveSearchResults: List<SearchResult> = emptyList()
             var fetchedWebPages: List<WebPageContent> = emptyList()
@@ -1318,9 +1644,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     val bundle = bundleDeferred.await()
                     fetchedWebPages = bundle.fetchedPages
                     when (val outcome = bundle.searchOutcome) {
-                        is WebSearchOutcome.Success -> liveSearchResults = outcome.results
+                        is WebSearchOutcome.Success -> {
+                            liveSearchResults = outcome.results
+                            liveSearchStatusNote = RealTimeSearchService.formatStatusNote(outcome)
+                        }
                         is WebSearchOutcome.Unconfigured -> liveSearchStatusNote = outcome.reason
-                        is WebSearchOutcome.Empty -> if (fetchedWebPages.isEmpty()) liveSearchStatusNote = outcome.reason
+                        is WebSearchOutcome.Empty -> if (fetchedWebPages.isEmpty()) liveSearchStatusNote = RealTimeSearchService.formatStatusNote(outcome)
                         is WebSearchOutcome.Failed -> if (fetchedWebPages.isEmpty()) liveSearchStatusNote = outcome.reason
                     }
                     if (bundle.fetchErrors.isNotEmpty() && fetchedWebPages.isEmpty()) {
@@ -1499,10 +1828,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         htmlPreview = htmlBlock
                     )
 
+                    val displayedReply = if (liveSearchResults.isNotEmpty() && !liveSearchStatusNote.isNullOrBlank()) {
+                        "$assistantReply\n\n---\n_Search note: $liveSearchStatusNote" + "_"
+                    } else {
+                        assistantReply
+                    }
+
                     chatRepository.addMessage(
                         conversationId = convId,
                         role = "assistant",
-                        content = assistantReply,
+                        content = displayedReply,
                         userId = _userId.value,
                         hasCreatorPhoto = hasCreatorPhoto,
                         detectedLanguage = replyLangProfile.displayName,
@@ -1520,7 +1855,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     _chatUiState.value = ChatUiState.Error("Model returned an empty response.")
                 }
             } catch (e: Exception) {
-                _chatUiState.value = ChatUiState.Error(e.localizedMessage ?: "Failed to generate AI response.")
+                val honestError = AiRepository.formatServiceFailureMessage(
+                    e = e,
+                    isImageRequest = prepared?.isImage == true
+                )
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = honestError,
+                    userId = _userId.value,
+                    detectedLanguage = "English"
+                )
+                _chatUiState.value = ChatUiState.Error(honestError)
             }
         }
     }
