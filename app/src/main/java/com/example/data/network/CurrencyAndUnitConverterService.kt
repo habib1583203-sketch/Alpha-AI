@@ -153,6 +153,61 @@ object CurrencyAndUnitConverterService {
             ?: cleaned.uppercase().takeIf { it.matches(Regex("^[A-Z]{3}$")) }
     }
 
+    fun getCachedCurrency(
+        amount: Double,
+        fromCurrency: String,
+        toCurrency: String,
+        maxAgeMs: Long = 60L * 60L * 1000L,
+        nowMillis: Long = System.currentTimeMillis()
+    ): CurrencyConversionOutcome? {
+        if (amount.isNaN() || amount.isInfinite() || amount < 0.0) return null
+        val from = resolveCurrencyCode(fromCurrency) ?: return null
+        val to = resolveCurrencyCode(toCurrency) ?: return null
+        if (from == to) {
+            return CurrencyConversionOutcome.Success(
+                CurrencyConversionResult(
+                    amount = amount,
+                    fromCurrency = from,
+                    toCurrency = to,
+                    convertedAmount = amount,
+                    rate = 1.0,
+                    rateDateUtc = "Identity rate",
+                    isCached = false,
+                    cachedAtMillis = null,
+                    providerLabel = "Local"
+                )
+            )
+        }
+        val directCached = rateCache[from]
+        val candidateCached = when {
+            directCached != null && nowMillis - directCached.fetchedAtMillis <= maxAgeMs -> directCached
+            else -> {
+                val usdCached = rateCache["USD"]
+                if (usdCached != null && nowMillis - usdCached.fetchedAtMillis <= maxAgeMs) {
+                    deriveCrossRates(usdCached, from)
+                } else null
+            }
+        }
+        if (directCached != null && nowMillis - directCached.fetchedAtMillis > maxAgeMs) {
+            rateCache.remove(from)
+            persistCacheToPrefs()
+        }
+        val rate = candidateCached?.rates?.get(to) ?: return null
+        return CurrencyConversionOutcome.Success(
+            CurrencyConversionResult(
+                amount = amount,
+                fromCurrency = from,
+                toCurrency = to,
+                convertedAmount = amount * rate,
+                rate = rate,
+                rateDateUtc = candidateCached.rateDateUtc,
+                isCached = true,
+                cachedAtMillis = candidateCached.fetchedAtMillis,
+                providerLabel = "${candidateCached.providerLabel} (Cached)"
+            )
+        )
+    }
+
     suspend fun convertCurrency(
         amount: Double,
         fromCurrency: String,

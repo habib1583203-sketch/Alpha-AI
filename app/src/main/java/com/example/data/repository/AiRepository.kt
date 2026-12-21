@@ -472,8 +472,13 @@ class AiRepository(context: Context? = null) {
             return IntentType.TIME_DATE
         }
 
-        // 4. Weather queries
-        if (lower.contains("weather") || lower.contains("temperature") || lower.contains("forecast") || lower.contains("mausam") || lower.contains("barish")) {
+        // 4. Weather queries (English, Roman Urdu, Urdu, Pashto)
+        if (lower.contains("weather") || lower.contains("temperature") || lower.contains("forecast") ||
+            lower.contains("mausam") || lower.contains("mosam") || lower.contains("barish") ||
+            lower.contains("موسم") || lower.contains("بارش") || lower.contains("درجہ حرارت") ||
+            lower.contains("باران") || lower.contains("ګرمي") || lower.contains("يخني") ||
+            (lower.contains("هوا") && (lower.contains("څنګه") || lower.contains("نن") || lower.contains("سړه") || lower.contains("ګرمه")))
+        ) {
             return IntentType.WEATHER
         }
 

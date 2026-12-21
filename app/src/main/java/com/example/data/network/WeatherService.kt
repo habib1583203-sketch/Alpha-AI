@@ -11,6 +11,7 @@ import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 data class WeatherEndpointConfig(
@@ -290,6 +291,119 @@ object WeatherService {
             85, 86 -> "Snow showers"
             95, 96, 99 -> "Thunderstorm"
             else -> "Partly cloudy"
+        }
+    }
+
+    fun formatWeatherReply(
+        info: WeatherInfo,
+        userPrompt: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): String {
+        val profile = com.example.model.SupportedLanguages.detectLanguageProfile(userPrompt)
+        val locationLabel = listOfNotNull(
+            info.cityName,
+            info.adminArea,
+            info.country
+        ).distinct().joinToString(", ")
+        val ageMin = ((nowMillis - info.fetchedAtMillis) / 60_000L).coerceAtLeast(0L)
+        val tempStr = String.format(Locale.US, "%.1f°C", info.temperatureC)
+        val feelsStr = info.apparentTempC?.let { String.format(Locale.US, "%.1f°C", it) }
+        val windStr = String.format(Locale.US, "%.1f km/h", info.windSpeed)
+
+        return when {
+            profile.languageId == "ur" -> buildString {
+                append(if (info.isCached) "### محفوظ شدہ موسم — $locationLabel\n" else "### براہِ راست موسم — $locationLabel\n")
+                append("- **کیفیت:** ${info.conditionDescription}\n")
+                append("- **درجہ حرارت:** $tempStr\n")
+                if (feelsStr != null) append("- **محسوس درجہ حرارت:** $feelsStr\n")
+                if (info.humidityPercent != null) append("- **نمی:** ${info.humidityPercent}%\n")
+                append("- **ہوا:** $windStr\n")
+                if (!info.observedTime.isNullOrBlank()) append("- **وقت:** ${info.observedTime}\n")
+                append(
+                    if (info.isCached) {
+                        "- **حیثیت:** Cached (مقامی محفوظ شدہ ڈیٹا، ~$ageMin منٹ پہلے — لائیو سروس دستیاب نہیں)"
+                    } else {
+                        "- **حیثیت:** Success • **ذریعہ:** Open-Meteo"
+                    }
+                )
+            }
+            profile.languageId == "ur-roman" || profile.languageId == "ur-en" -> buildString {
+                append(if (info.isCached) "### Cached Mausam — $locationLabel\n" else "### Live Mausam — $locationLabel\n")
+                append("- **Halat:** ${info.conditionDescription}\n")
+                append("- **Temperature:** $tempStr\n")
+                if (feelsStr != null) append("- **Feels Like:** $feelsStr\n")
+                if (info.humidityPercent != null) append("- **Nami (Humidity):** ${info.humidityPercent}%\n")
+                append("- **Hawa:** $windStr\n")
+                if (!info.observedTime.isNullOrBlank()) append("- **Observed:** ${info.observedTime}\n")
+                append(
+                    if (info.isCached) {
+                        "- **Status:** Cached (~$ageMin min pehle save hua — live Open-Meteo abhi reachable nahi)"
+                    } else {
+                        "- **Status:** Success • **Source:** Open-Meteo (Direct Tool)"
+                    }
+                )
+            }
+            profile.languageId == "ps" && !profile.isRomanized -> buildString {
+                append(if (info.isCached) "### خوندي شوې هوا — $locationLabel\n" else "### ژوندۍ هوا — $locationLabel\n")
+                append("- **حالت:** ${info.conditionDescription}\n")
+                append("- **تودوخه:** $tempStr\n")
+                if (feelsStr != null) append("- **احساسېدونکې تودوخه:** $feelsStr\n")
+                if (info.humidityPercent != null) append("- **رطوبت:** ${info.humidityPercent}%\n")
+                append("- **باد:** $windStr\n")
+                if (!info.observedTime.isNullOrBlank()) append("- **وخت:** ${info.observedTime}\n")
+                append(
+                    if (info.isCached) {
+                        "- **حالت:** Cached (~$ageMin دقیقې مخکې خوندي شوی — ژوندی API اوس مهال نشته)"
+                    } else {
+                        "- **حالت:** Success • **سرچینه:** Open-Meteo"
+                    }
+                )
+            }
+            profile.languageId == "ps" && profile.isRomanized -> buildString {
+                append(if (info.isCached) "### Cached Hawa — $locationLabel\n" else "### Live Hawa — $locationLabel\n")
+                append("- **Halat:** ${info.conditionDescription}\n")
+                append("- **Temperature:** $tempStr\n")
+                if (feelsStr != null) append("- **Feels Like:** $feelsStr\n")
+                if (info.humidityPercent != null) append("- **Humidity:** ${info.humidityPercent}%\n")
+                append("- **Bad:** $windStr\n")
+                append(
+                    if (info.isCached) {
+                        "- **Status:** Cached (~$ageMin min makhke save shaway)"
+                    } else {
+                        "- **Status:** Success • **Source:** Open-Meteo"
+                    }
+                )
+            }
+            else -> buildString {
+                append(if (info.isCached) "### Cached Weather — $locationLabel\n" else "### Live Weather — $locationLabel\n")
+                append("- **Condition:** ${info.conditionDescription}\n")
+                append("- **Temperature:** $tempStr\n")
+                if (feelsStr != null) append("- **Feels Like:** $feelsStr\n")
+                if (info.humidityPercent != null) append("- **Humidity:** ${info.humidityPercent}%\n")
+                append("- **Wind:** $windStr\n")
+                if (!info.observedTime.isNullOrBlank()) append("- **Observed:** ${info.observedTime}\n")
+                append(
+                    if (info.isCached) {
+                        "- **Status:** Cached (saved ~$ageMin min ago, within 15-minute freshness window — live Open-Meteo unavailable)."
+                    } else {
+                        "- **Status:** Success • **Source:** Open-Meteo Free Weather API"
+                    }
+                )
+            }
+        }
+    }
+
+    fun formatWeatherUnavailableReply(city: String, reason: String, userPrompt: String): String {
+        val profile = com.example.model.SupportedLanguages.detectLanguageProfile(userPrompt)
+        return when {
+            profile.languageId == "ur" ->
+                "### موسم دستیاب نہیں ($city)\n$reason\n\nبراہِ کرم شہر کا نام اور انٹرنیٹ کنکشن چیک کر کے دوبارہ کوشش کریں۔"
+            profile.languageId == "ur-roman" || profile.languageId == "ur-en" ->
+                "### Mausam Unavailable ($city)\n$reason\n\nShehar ka naam aur internet connection check kar ke dobara koshish karein."
+            profile.languageId == "ps" && !profile.isRomanized ->
+                "### د هوا مالومات نشته ($city)\n$reason\n\nمهرباني وکړئ د ښار نوم او انټرنېټ وګورئ او بیا هڅه وکړئ."
+            else ->
+                "### Weather Unavailable ($city)\n$reason\n\nPlease check the city name and internet connection, then try again."
         }
     }
 }

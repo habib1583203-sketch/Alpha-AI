@@ -25,6 +25,7 @@ enum class FunContentLanguage(val displayName: String) {
 data class FunContentConfig(
     val jokeApiBaseUrl: String = "https://v2.jokeapi.dev/joke/Programming,Misc,Pun?safe-mode&type=single,twopart",
     val quoteApiBaseUrl: String = "https://zenquotes.io/api/random",
+    val quotableApiBaseUrl: String = "https://api.quotable.io/random",
     val factApiBaseUrl: String = "https://uselessfacts.jsph.pl/api/v2/facts/random?language=en",
     val connectTimeoutMs: Int = 7000,
     val readTimeoutMs: Int = 8000
@@ -37,7 +38,8 @@ data class FunContentItem(
     val language: String,
     val providerLabel: String,
     val isLive: Boolean,
-    val fallbackNote: String? = null
+    val fallbackNote: String? = null,
+    val status: ExternalApiStatus = if (isLive) ExternalApiStatus.SUCCESS else ExternalApiStatus.FAILED
 )
 
 object QuotesJokesFactsService {
@@ -179,7 +181,8 @@ object QuotesJokesFactsService {
         preferUrdu: Boolean = false,
         config: FunContentConfig = FunContentConfig(),
         seedIndex: Int = (System.currentTimeMillis() / 1000L).toInt().let { if (it < 0) -it else it },
-        language: FunContentLanguage = if (preferUrdu) FunContentLanguage.URDU else FunContentLanguage.ENGLISH
+        language: FunContentLanguage = if (preferUrdu) FunContentLanguage.URDU else FunContentLanguage.ENGLISH,
+        allowNetwork: Boolean = true
     ): FunContentItem = withContext(Dispatchers.IO) {
         if (language == FunContentLanguage.URDU) {
             return@withContext curatedFallback(
@@ -195,6 +198,15 @@ object QuotesJokesFactsService {
                 language = FunContentLanguage.PASHTO,
                 seedIndex = seedIndex,
                 reason = "Live public APIs provide English only — showing curated Pashto collection."
+            )
+        }
+        if (!allowNetwork) {
+            return@withContext curatedFallback(
+                kind = kind,
+                language = FunContentLanguage.ENGLISH,
+                seedIndex = seedIndex,
+                reason = "Device is offline — showing offline curated collection.",
+                status = ExternalApiStatus.CACHED
             )
         }
 
@@ -213,16 +225,46 @@ object QuotesJokesFactsService {
                     )
                 }
                 FunContentKind.QUOTE -> {
-                    val body = httpGet(config.quoteApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
-                    val (quote, author) = parseZenQuotesResponse(body)
-                    FunContentItem(
-                        kind = FunContentKind.QUOTE,
-                        text = quote,
-                        attribution = author,
-                        language = "English",
-                        providerLabel = "ZenQuotes API (Live)",
-                        isLive = true
-                    )
+                    try {
+                        val body = httpGet(config.quoteApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
+                        val (quote, author) = parseZenQuotesResponse(body)
+                        FunContentItem(
+                            kind = FunContentKind.QUOTE,
+                            text = quote,
+                            attribution = author,
+                            language = "English",
+                            providerLabel = "ZenQuotes API (Live)",
+                            isLive = true,
+                            status = ExternalApiStatus.SUCCESS
+                        )
+                    } catch (zenErr: CancellationException) {
+                        throw zenErr
+                    } catch (zenErr: Exception) {
+                        Log.w(TAG, "ZenQuotes failed (${zenErr.message}); trying Quotable fallback")
+                        if (config.quotableApiBaseUrl.isBlank()) {
+                            throw zenErr
+                        }
+                        try {
+                            val quotableBody = httpGet(config.quotableApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
+                            val (quote, author) = parseQuotableResponse(quotableBody)
+                            FunContentItem(
+                                kind = FunContentKind.QUOTE,
+                                text = quote,
+                                attribution = author,
+                                language = "English",
+                                providerLabel = "Quotable API (Live Fallback)",
+                                isLive = true,
+                                status = ExternalApiStatus.SUCCESS
+                            )
+                        } catch (quotableErr: CancellationException) {
+                            throw quotableErr
+                        } catch (quotableErr: Exception) {
+                            throw IllegalStateException(
+                                "ZenQuotes (${zenErr.localizedMessage ?: "error"}) and Quotable (${quotableErr.localizedMessage ?: "error"}) failed",
+                                quotableErr
+                            )
+                        }
+                    }
                 }
                 FunContentKind.TECH_FACT -> {
                     val body = httpGet(config.factApiBaseUrl, config.connectTimeoutMs, config.readTimeoutMs)
@@ -233,7 +275,8 @@ object QuotesJokesFactsService {
                         attribution = source,
                         language = "English",
                         providerLabel = "Useless Facts API (Live)",
-                        isLive = true
+                        isLive = true,
+                        status = ExternalApiStatus.SUCCESS
                     )
                 }
             }
@@ -241,11 +284,18 @@ object QuotesJokesFactsService {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Live ${kind.label} fetch failed: ${e.message}")
+            val msg = e.message.orEmpty().lowercase()
+            val status = if ("429" in msg || "rate limit" in msg || "too many requests" in msg) {
+                ExternalApiStatus.QUOTA_EXCEEDED
+            } else {
+                ExternalApiStatus.FAILED
+            }
             curatedFallback(
                 kind = kind,
                 language = FunContentLanguage.ENGLISH,
                 seedIndex = seedIndex,
-                reason = "Live public API is currently unreachable or rate-limited (${e.localizedMessage ?: "network unavailable"}) — showing offline curated content."
+                reason = "Live public API is currently unreachable or rate-limited (${e.localizedMessage ?: "network unavailable"}) — showing offline curated content.",
+                status = status
             )
         }
     }
@@ -277,6 +327,21 @@ object QuotesJokesFactsService {
         return quote to author
     }
 
+    internal fun parseQuotableResponse(jsonStr: String): Pair<String, String?> {
+        val trimmed = jsonStr.trim()
+        val obj = if (trimmed.startsWith("[")) {
+            val arr = JSONArray(trimmed)
+            if (arr.length() == 0) throw IllegalStateException("Quotable returned empty array")
+            arr.getJSONObject(0)
+        } else {
+            JSONObject(trimmed)
+        }
+        val content = obj.getString("content").trim()
+        if (content.isBlank()) throw IllegalStateException("Quotable returned empty quote")
+        val author = obj.optString("author").trim().ifBlank { null }
+        return content to author
+    }
+
     internal fun parseUselessFactResponse(jsonStr: String): Pair<String, String?> {
         val obj = JSONObject(jsonStr)
         val text = obj.getString("text").trim()
@@ -288,7 +353,8 @@ object QuotesJokesFactsService {
         kind: FunContentKind,
         language: FunContentLanguage,
         seedIndex: Int,
-        reason: String
+        reason: String,
+        status: ExternalApiStatus = ExternalApiStatus.FAILED
     ): FunContentItem {
         val safeIdx = if (seedIndex < 0) -seedIndex else seedIndex
         return when (kind) {
@@ -306,7 +372,8 @@ object QuotesJokesFactsService {
                     language = language.displayName,
                     providerLabel = "Curated Offline Collection",
                     isLive = false,
-                    fallbackNote = reason
+                    fallbackNote = reason,
+                    status = status
                 )
             }
             FunContentKind.JOKE -> {
@@ -323,7 +390,8 @@ object QuotesJokesFactsService {
                     language = language.displayName,
                     providerLabel = "Curated Offline Collection",
                     isLive = false,
-                    fallbackNote = reason
+                    fallbackNote = reason,
+                    status = status
                 )
             }
             FunContentKind.TECH_FACT -> {
@@ -340,7 +408,8 @@ object QuotesJokesFactsService {
                     language = language.displayName,
                     providerLabel = "Curated Offline Collection",
                     isLive = false,
-                    fallbackNote = reason
+                    fallbackNote = reason,
+                    status = status
                 )
             }
         }

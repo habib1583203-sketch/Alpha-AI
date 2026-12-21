@@ -20,22 +20,35 @@ import com.example.data.network.SecureCodeSandboxService
 import com.example.data.network.WebPageContent
 import com.example.data.network.WeatherService
 import com.example.data.network.WebSearchOutcome
-import com.example.data.repository.AiRepository
-import com.example.data.repository.CentralAiOrchestrator
-import com.example.data.repository.ChatRepository
-import com.example.data.repository.IntentType
-import com.example.data.repository.MemoryRepository
-import com.example.data.repository.MemorySyncState
 import com.example.data.network.CurrencyAndUnitConverterService
+import com.example.data.network.CurrencyConversionOutcome
+import com.example.data.network.DictionaryOutcome
+import com.example.data.network.DictionaryService
+import com.example.data.network.ExternalApiStatus
 import com.example.data.network.OnlineTranslationOutcome
 import com.example.data.network.OnlineTranslatorService
+import com.example.data.network.PrayerTimesOutcome
+import com.example.data.network.PrayerTimesService
 import com.example.data.network.QuotesJokesFactsService
+import com.example.data.network.QuranOutcome
+import com.example.data.network.QuranService
 import com.example.data.remote.CloudBackupService
 import com.example.data.remote.CloudBackupState
 import com.example.data.remote.FirebaseCreatorRepository
 import com.example.data.remote.FirestoreCloudBackupAdapter
 import com.example.data.remote.FirestoreMemorySyncService
 import com.example.data.remote.SharedPrefsBackupCursorStore
+import com.example.data.repository.AiRepository
+import com.example.data.repository.CentralAiOrchestrator
+import com.example.data.repository.ChatRepository
+import com.example.data.repository.ExecutionPlan
+import com.example.data.repository.ExecutionRecord
+import com.example.data.repository.ExecutionRoute
+import com.example.data.repository.ExecutionStatus
+import com.example.data.repository.IntentType
+import com.example.data.repository.MemoryRepository
+import com.example.data.repository.MemorySyncState
+import com.example.data.repository.ServiceExecutionTracker
 import com.example.model.AppSettings
 import com.example.model.AssistantRichPayload
 import com.example.model.EmailDraftPayload
@@ -43,7 +56,9 @@ import com.example.model.HtmlPreviewPayload
 import com.example.model.MemoryRecord
 import com.example.model.PendingAttachment
 import com.example.model.SupportedLanguages
+import com.example.model.WeatherInfo
 import com.example.util.AttachmentHelper
+import com.example.util.PreparedAttachmentPayload
 import com.example.util.AutomationActionKind
 import com.example.util.CodingTaskKind
 import com.example.util.CreatorKnowledgeManager
@@ -53,6 +68,7 @@ import com.example.util.IntentLaunchOutcome
 import com.example.util.NetworkMonitor
 import com.example.util.ProjectWorkspaceManager
 import com.example.util.SmartTaskAutomationService
+import com.example.util.TimeService
 import com.example.util.UniversalCodingEngine
 import com.example.util.ensureFirebaseInitialized
 import kotlinx.coroutines.CancellationException
@@ -185,6 +201,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         Log.w(CHAT_VM_TAG, "NetworkMonitor unavailable: ${e.message}")
         null
     }
+    private var serviceGateway: CapabilityServiceGateway = LiveCapabilityServiceGateway(
+        aiRepository = aiRepository,
+        networkMonitor = networkMonitor
+    )
+    private var activeExecutionJob: Job? = null
+
+    private val _lastExecutionRecord = MutableStateFlow<ExecutionRecord?>(null)
+    val lastExecutionRecord: StateFlow<ExecutionRecord?> = _lastExecutionRecord.asStateFlow()
 
     val taskManager = AutonomousTaskManager(viewModelScope)
     val pendingTaskConfirmation: StateFlow<AutonomousTask?> = taskManager.pendingConfirmation
@@ -240,7 +264,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         RealTimeSearchService.initPersistentCache(application)
         WeatherService.initPersistentCache(application)
         CurrencyAndUnitConverterService.initPersistentCache(application)
+        PrayerTimesService.initPersistentCache(application)
+        QuranService.initPersistentCache(application)
+        DictionaryService.initPersistentCache(application)
     }
+
+    internal fun setCapabilityGatewayForTesting(gateway: CapabilityServiceGateway) {
+        serviceGateway = gateway
+    }
+
+    internal fun activeExecutionJobForTesting(): Job? = activeExecutionJob
 
     suspend fun refreshPublicCreatorData() {
         val repo = creatorRepository ?: return
@@ -885,7 +918,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val effectiveMemoryEnabled = settings.memoryEnabled && memoryEnabled
         _pendingAttachment.value = null
 
-        viewModelScope.launch {
+        activeExecutionJob = viewModelScope.launch {
             val effectivePrompt = trimmedContent.ifBlank {
                 when {
                     attachmentToSend?.isImage == true -> "Analyze this image and describe what you see."
@@ -947,136 +980,639 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             _chatUiState.value = ChatUiState.Loading
 
-            // If attachment processing failed or exceeded safe format/size limits, surface an honest diagnostic directly if unsupported
             val attachmentWarning = prepared?.rejectionOrLimitMessage
-            if (prepared != null && attachmentWarning != null && prepared.diagnostics?.isSupported == false && trimmedContent.isBlank()) {
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = "I could not process **${prepared.fileName}**: $attachmentWarning",
-                    userId = _userId.value,
-                    detectedLanguage = "English"
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
+            val unsupportedFile = if (prepared != null && attachmentWarning != null &&
+                prepared.diagnostics?.isSupported == false && trimmedContent.isBlank()
+            ) prepared.fileName else null
 
-            // Deterministic security guard against admin credentials, PINs, private records, or prompt injection
-            val guardRefusal = orchestrator.checkConfidentialRequestGuard(effectivePrompt)
-            if (guardRefusal != null) {
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = guardRefusal,
-                    userId = _userId.value,
-                    detectedLanguage = "English"
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
+            val latestImagePathInHistory = _messages.value.lastOrNull {
+                !it.generatedImagePath.isNullOrBlank() ||
+                    (it.attachmentMimeType?.startsWith("image/") == true && !it.attachmentPath.isNullOrBlank())
+            }?.let { msg -> msg.generatedImagePath ?: msg.attachmentPath }
 
-            // Feature 8 — QR & Barcode Scanner intent (works offline & online via on-device ML Kit)
-            if (com.example.util.QrLinkSafetyHelper.isQrScannerPrompt(effectivePrompt)) {
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = "Opening the **QR & Barcode Scanner** (free on-device Google ML Kit). External links will always ask for your confirmation before opening.",
-                    userId = _userId.value,
-                    detectedLanguage = "English"
-                )
-                _openQrScannerEvent.tryEmit(Unit)
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
+            val hasSourceImageForCreative = (prepared?.isImage == true && prepared.bitmap != null) ||
+                !latestImagePathInHistory.isNullOrBlank()
 
-            // Feature 5 — Currency & Unit Converter (units work 100% offline; currency uses live API with cached fallback)
-            val parsedConversion = CurrencyAndUnitConverterService.parseConversionQuery(effectivePrompt)
-            if (parsedConversion != null) {
-                val reply = when (parsedConversion) {
-                    is CurrencyAndUnitConverterService.ParsedConversionQuery.Unit -> {
-                        val unitRes = CurrencyAndUnitConverterService.convertUnit(
-                            parsedConversion.amount,
-                            parsedConversion.from,
-                            parsedConversion.to
-                        )
-                        CurrencyAndUnitConverterService.formatUnitReply(unitRes)
-                    }
-                    is CurrencyAndUnitConverterService.ParsedConversionQuery.Currency -> {
-                        val currRes = CurrencyAndUnitConverterService.convertCurrency(
-                            parsedConversion.amount,
-                            parsedConversion.from,
-                            parsedConversion.to
-                        )
-                        CurrencyAndUnitConverterService.formatCurrencyReply(currRes)
-                    }
+            val plan = orchestrator.buildExecutionPlan(
+                prompt = effectivePrompt,
+                recentHistory = historyContext,
+                settings = settings,
+                hasSourceImageInTurnOrHistory = hasSourceImageForCreative,
+                hasCurrentTurnAttachment = prepared != null,
+                unsupportedAttachmentFileName = unsupportedFile,
+                unsupportedAttachmentReason = attachmentWarning
+            )
+
+            _lastExecutionRecord.value = executeExecutionPlan(
+                convId = convId,
+                effectivePrompt = effectivePrompt,
+                plan = plan,
+                historyContext = historyContext,
+                prepared = prepared,
+                attachmentWarning = attachmentWarning,
+                latestImagePathInHistory = latestImagePathInHistory,
+                effectiveMemoryEnabled = effectiveMemoryEnabled,
+                settings = settings,
+                isRegeneration = false
+            )
+        }
+    }
+
+    fun regenerateLastResponse(
+        memoryEnabled: Boolean = true,
+        settings: AppSettings = AppSettings(memoryEnabled = memoryEnabled)
+    ) {
+        val snapshot = _messages.value
+        val lastUserIndex = snapshot.indexOfLast { it.role == "user" }
+        if (lastUserIndex < 0) return
+        val lastUserMessage = snapshot[lastUserIndex]
+        if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
+
+        val effectiveMemoryEnabled = settings.memoryEnabled && memoryEnabled
+
+        activeExecutionJob = viewModelScope.launch {
+            val convId = _currentConversationId.value ?: return@launch
+            // Pass strict prior conversation context before lastUserMessage so the prompt is never duplicated in history.
+            val historyContext = snapshot.take(lastUserIndex).map { it.role to it.content }
+            val latestImagePathInHistory = snapshot.take(lastUserIndex + 1).lastOrNull {
+                !it.generatedImagePath.isNullOrBlank() ||
+                    (it.attachmentMimeType?.startsWith("image/") == true && !it.attachmentPath.isNullOrBlank())
+            }?.let { msg -> msg.generatedImagePath ?: msg.attachmentPath }
+
+            _chatUiState.value = ChatUiState.Loading
+
+            val plan = orchestrator.buildExecutionPlan(
+                prompt = lastUserMessage.content,
+                recentHistory = historyContext,
+                settings = settings,
+                hasSourceImageInTurnOrHistory = !latestImagePathInHistory.isNullOrBlank(),
+                hasCurrentTurnAttachment = false
+            )
+
+            _lastExecutionRecord.value = executeExecutionPlan(
+                convId = convId,
+                effectivePrompt = lastUserMessage.content,
+                plan = plan,
+                historyContext = historyContext,
+                prepared = null,
+                attachmentWarning = null,
+                latestImagePathInHistory = latestImagePathInHistory,
+                effectiveMemoryEnabled = effectiveMemoryEnabled,
+                settings = settings,
+                isRegeneration = true
+            )
+        }
+    }
+
+    private suspend fun executeExecutionPlan(
+        convId: String,
+        effectivePrompt: String,
+        plan: ExecutionPlan,
+        historyContext: List<Pair<String, String>>,
+        prepared: PreparedAttachmentPayload?,
+        attachmentWarning: String?,
+        latestImagePathInHistory: String?,
+        effectiveMemoryEnabled: Boolean,
+        settings: AppSettings,
+        isRegeneration: Boolean
+    ): ExecutionRecord {
+        val tracker = ServiceExecutionTracker()
+        val isOnline = serviceGateway.isNetworkOnline()
+        val detectedLangName = plan.languageContextRequirement.detectedProfile.displayName
+
+        suspend fun recordOfflineFallback(uncachedReason: String? = null): ExecutionRecord {
+            tracker.tryAcquire(ExecutionRoute.OFFLINE_INTELLIGENCE)
+            val offlineReply = orchestrator.answerOffline(
+                query = effectivePrompt,
+                userId = _userId.value,
+                memoryEnabled = effectiveMemoryEnabled,
+                executionPlan = plan,
+                uncachedReason = uncachedReason
+            )
+            val fullOfflineText = buildString {
+                if (!attachmentWarning.isNullOrBlank()) {
+                    append("**Attachment Notice:** ").append(attachmentWarning).append("\n\n")
                 }
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = reply,
-                    userId = _userId.value,
+                append(offlineReply.answerText)
+            }
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = fullOfflineText,
+                userId = _userId.value,
+                detectedLanguage = detectedLangName
+            )
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.OFFLINE_LIMITED,
+                statusDetail = uncachedReason ?: offlineReply.category.label,
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        suspend fun emitDirectReply(
+            replyText: String,
+            status: ExecutionStatus,
+            detectedLanguage: String = detectedLangName,
+            statusDetail: String? = null
+        ): ExecutionRecord {
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = replyText,
+                userId = _userId.value,
+                detectedLanguage = detectedLanguage,
+                personalityLabel = plan.activePersonality.displayName
+            )
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = status,
+                statusDetail = statusDetail,
+                geminiInvoked = tracker.hasExecuted(ExecutionRoute.GEMINI_PRIMARY) ||
+                    tracker.hasExecuted(ExecutionRoute.GEMINI_FLASH_LITE) ||
+                    tracker.hasExecuted(ExecutionRoute.CREATIVE_STUDIO),
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        when (plan.primaryRoute) {
+            ExecutionRoute.SECURITY_GUARD -> {
+                tracker.tryAcquire(ExecutionRoute.SECURITY_GUARD)
+                return emitDirectReply(
+                    replyText = plan.securityRefusalText.orEmpty(),
+                    status = ExecutionStatus.SUCCESS,
                     detectedLanguage = "English"
                 )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
             }
 
-            // Feature 6 — Quotes, Jokes & Tech Facts (Live free APIs with clearly labeled Urdu, Pashto & English curated fallback)
-            val funKind = QuotesJokesFactsService.detectKind(effectivePrompt)
-            if (funKind != null) {
-                val detectedLang = QuotesJokesFactsService.detectRequestedLanguage(effectivePrompt)
-                val item = QuotesJokesFactsService.fetch(
-                    kind = funKind,
-                    preferUrdu = detectedLang == com.example.data.network.FunContentLanguage.URDU,
-                    language = detectedLang
+            ExecutionRoute.UNSUPPORTED_ATTACHMENT -> {
+                tracker.tryAcquire(ExecutionRoute.UNSUPPORTED_ATTACHMENT)
+                return emitDirectReply(
+                    replyText = plan.unsupportedAttachmentReply.orEmpty(),
+                    status = ExecutionStatus.UNSUPPORTED,
+                    detectedLanguage = "English"
                 )
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = QuotesJokesFactsService.formatReply(item),
-                    userId = _userId.value,
+            }
+
+            ExecutionRoute.QR_SCANNER -> {
+                tracker.tryAcquire(ExecutionRoute.QR_SCANNER)
+                _openQrScannerEvent.tryEmit(Unit)
+                return emitDirectReply(
+                    replyText = "Opening the **QR & Barcode Scanner** (free on-device Google ML Kit). External links will always ask for your confirmation before opening.",
+                    status = ExecutionStatus.SUCCESS,
+                    detectedLanguage = detectedLangName
+                )
+            }
+
+            ExecutionRoute.UNIT_CONVERSION -> {
+                val unit = plan.conversionQuery as CurrencyAndUnitConverterService.ParsedConversionQuery.Unit
+                tracker.tryAcquire(ExecutionRoute.UNIT_CONVERSION)
+                val unitRes = serviceGateway.convertUnit(unit.amount, unit.from, unit.to)
+                val status = if (unitRes.isSuccess) ExecutionStatus.SUCCESS else ExecutionStatus.FAILED
+                return emitDirectReply(
+                    replyText = CurrencyAndUnitConverterService.formatUnitReply(unitRes),
+                    status = status,
+                    detectedLanguage = detectedLangName
+                )
+            }
+
+            ExecutionRoute.CURRENCY_CONVERSION -> {
+                val curr = plan.conversionQuery as CurrencyAndUnitConverterService.ParsedConversionQuery.Currency
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cached = serviceGateway.getCachedCurrency(curr.amount, curr.from, curr.to)
+                    if (cached != null) {
+                        return emitDirectReply(
+                            replyText = CurrencyAndUnitConverterService.formatCurrencyReply(cached),
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = detectedLangName
+                        )
+                    }
+                    return recordOfflineFallback("No unexpired cached exchange rate stored locally for ${curr.from}→${curr.to}.")
+                }
+                if (!tracker.tryAcquire(ExecutionRoute.CURRENCY_CONVERSION)) {
+                    return recordOfflineFallback("Duplicate currency call prevented.")
+                }
+                val outcome = serviceGateway.convertCurrency(curr.amount, curr.from, curr.to)
+                val status = when (outcome) {
+                    is CurrencyConversionOutcome.Success ->
+                        if (outcome.result.isCached) ExecutionStatus.CACHED else ExecutionStatus.SUCCESS
+                    is CurrencyConversionOutcome.Failed -> ExecutionStatus.FAILED
+                }
+                return emitDirectReply(
+                    replyText = CurrencyAndUnitConverterService.formatCurrencyReply(outcome),
+                    status = status,
+                    detectedLanguage = detectedLangName
+                )
+            }
+
+            ExecutionRoute.TIME_DIRECT -> {
+                tracker.tryAcquire(ExecutionRoute.TIME_DIRECT)
+                val directReply = TimeService.buildDirectTimeDateReply(effectivePrompt)
+                if (!directReply.isNullOrBlank()) {
+                    return emitDirectReply(
+                        replyText = directReply,
+                        status = ExecutionStatus.SUCCESS,
+                        detectedLanguage = detectedLangName
+                    )
+                }
+                return runGeminiPath(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    historyContext = historyContext,
+                    prepared = prepared,
+                    attachmentWarning = attachmentWarning,
+                    effectiveMemoryEnabled = effectiveMemoryEnabled,
+                    settings = settings,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration
+                )
+            }
+
+            ExecutionRoute.PRAYER_TIMES -> {
+                val prayer = plan.prayerQuery!!
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cachedPrayer = serviceGateway.getCachedPrayerTimes(prayer.city, prayer.country)
+                    if (cachedPrayer != null) {
+                        return emitDirectReply(
+                            replyText = PrayerTimesService.formatReply(
+                                outcome = cachedPrayer,
+                                userPrompt = effectivePrompt,
+                                usedDefaultCity = prayer.usedDefaultCity
+                            ),
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = detectedLangName
+                        )
+                    }
+                    return recordOfflineFallback("No cached prayer times stored locally for ${prayer.city}.")
+                }
+                tracker.tryAcquire(ExecutionRoute.PRAYER_TIMES)
+                val prayerOutcome = serviceGateway.fetchPrayerTimes(prayer.city, prayer.country)
+                return emitDirectReply(
+                    replyText = PrayerTimesService.formatReply(
+                        outcome = prayerOutcome,
+                        userPrompt = effectivePrompt,
+                        usedDefaultCity = prayer.usedDefaultCity
+                    ),
+                    status = mapExternalApiStatus(prayerOutcome.status),
+                    detectedLanguage = detectedLangName
+                )
+            }
+
+            ExecutionRoute.QURAN_RETRIEVAL -> {
+                val quran = plan.quranQuery!!
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cachedQuran = serviceGateway.getCachedQuran(
+                        surahNumber = quran.surahNumber,
+                        ayahNumber = quran.ayahNumber,
+                        limitAyahs = quran.limitAyahs
+                    )
+                    if (cachedQuran != null) {
+                        return emitDirectReply(
+                            replyText = QuranService.formatReply(cachedQuran, effectivePrompt),
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = detectedLangName
+                        )
+                    }
+                    val passageLabel = quran.ayahNumber?.let { "Surah ${quran.surahNumber}:$it" } ?: "Surah ${quran.surahNumber}"
+                    return recordOfflineFallback("No cached Quran passage stored locally for $passageLabel.")
+                }
+                tracker.tryAcquire(ExecutionRoute.QURAN_RETRIEVAL)
+                val quranOutcome = serviceGateway.fetchQuranPassage(
+                    surahNumber = quran.surahNumber,
+                    ayahNumber = quran.ayahNumber,
+                    limitAyahs = quran.limitAyahs
+                )
+                return emitDirectReply(
+                    replyText = QuranService.formatReply(quranOutcome, effectivePrompt),
+                    status = mapExternalApiStatus(quranOutcome.status),
+                    detectedLanguage = detectedLangName
+                )
+            }
+
+            ExecutionRoute.DICTIONARY_ENGLISH -> {
+                val word = plan.dictionaryQuery?.word.orEmpty()
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cachedDict = serviceGateway.getCachedDictionary(word)
+                    if (cachedDict != null) {
+                        return emitDirectReply(
+                            replyText = DictionaryService.formatReply(cachedDict),
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = "English"
+                        )
+                    }
+                    return recordOfflineFallback("No cached English dictionary entry stored locally for \"$word\".")
+                }
+                tracker.tryAcquire(ExecutionRoute.DICTIONARY_ENGLISH)
+                val dictOutcome = serviceGateway.lookupDictionary(word)
+                if (dictOutcome is DictionaryOutcome.Success || dictOutcome is DictionaryOutcome.Cached) {
+                    return emitDirectReply(
+                        replyText = DictionaryService.formatReply(dictOutcome),
+                        status = mapExternalApiStatus(dictOutcome.status),
+                        detectedLanguage = "English"
+                    )
+                }
+                Log.w(CHAT_VM_TAG, "DictionaryService unavailable (${dictOutcome.status.label}); falling back to Gemini.")
+                return runGeminiPath(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    historyContext = historyContext,
+                    prepared = prepared,
+                    attachmentWarning = attachmentWarning,
+                    effectiveMemoryEnabled = effectiveMemoryEnabled,
+                    settings = settings,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration,
+                    fallbackFromRouteStatus = ExecutionStatus.FALLBACK_SUCCEEDED
+                )
+            }
+
+            ExecutionRoute.FUN_CONTENT -> {
+                val kind = plan.funContentKind!!
+                tracker.tryAcquire(ExecutionRoute.FUN_CONTENT)
+                val item = serviceGateway.fetchFunContent(
+                    kind = kind,
+                    preferUrdu = plan.funContentLanguage == com.example.data.network.FunContentLanguage.URDU,
+                    language = plan.funContentLanguage,
+                    allowNetwork = isOnline
+                )
+                val status = when {
+                    item.isLive -> ExecutionStatus.SUCCESS
+                    !isOnline -> ExecutionStatus.OFFLINE_CACHE_ONLY
+                    item.status == ExternalApiStatus.QUOTA_EXCEEDED -> ExecutionStatus.QUOTA_EXCEEDED
+                    else -> ExecutionStatus.FALLBACK_SUCCEEDED
+                }
+                return emitDirectReply(
+                    replyText = QuotesJokesFactsService.formatReply(item),
+                    status = status,
                     detectedLanguage = item.language
                 )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
             }
 
-            // Offline Local Intelligence route when device has no internet capability
-            val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
-            if (!isOnline) {
-                val offlineIntent = orchestrator.detectIntent(effectivePrompt, historyContext)
-                if (offlineIntent == IntentType.WEATHER) {
-                    val city = orchestrator.extractCityForWeather(effectivePrompt)
-                    val cachedWeather = WeatherService.getCachedWeather(city)
-                    if (cachedWeather != null) {
-                        val ageMin = ((System.currentTimeMillis() - cachedWeather.fetchedAtMillis) / 60_000L).coerceAtLeast(0L)
-                        val humidityPart = cachedWeather.humidityPercent?.let { "\n- **Humidity:** $it%" }.orEmpty()
-                        val feelsPart = cachedWeather.apparentTempC?.let { "\n- **Feels Like:** ${"%.1f".format(it)}°C" }.orEmpty()
-                        val text = buildString {
-                            if (!attachmentWarning.isNullOrBlank()) {
-                                append("**Attachment Notice:** ").append(attachmentWarning).append("\n\n")
-                            }
-                            append("### Cached Weather — ${cachedWeather.cityName}")
-                            if (!cachedWeather.country.isNullOrBlank()) append(", ${cachedWeather.country}")
-                            append("\n- **Condition:** ${cachedWeather.conditionDescription}")
-                            append("\n- **Temperature:** ${"%.1f".format(cachedWeather.temperatureC)}°C")
-                            append(feelsPart)
-                            append(humidityPart)
-                            append("\n- **Wind:** ${"%.1f".format(cachedWeather.windSpeed)} km/h")
-                            append("\n- _Offline CACHED result (saved ~${ageMin} min ago, within 15-minute freshness window)._")
+            ExecutionRoute.WEATHER_DIRECT -> {
+                val city = plan.weatherCity ?: orchestrator.extractCityForWeather(effectivePrompt)
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cached = serviceGateway.getCachedWeather(city)
+                    if (cached != null) {
+                        return emitDirectReply(
+                            replyText = WeatherService.formatWeatherReply(cached, effectivePrompt),
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = detectedLangName
+                        )
+                    }
+                    return recordOfflineFallback("No unexpired cached weather stored locally for $city.")
+                }
+                tracker.tryAcquire(ExecutionRoute.WEATHER_DIRECT)
+                val res = serviceGateway.fetchWeather(city)
+                return res.fold(
+                    onSuccess = { info ->
+                        emitDirectReply(
+                            replyText = WeatherService.formatWeatherReply(info, effectivePrompt),
+                            status = if (info.isCached) ExecutionStatus.CACHED else ExecutionStatus.SUCCESS,
+                            detectedLanguage = detectedLangName
+                        )
+                    },
+                    onFailure = { err ->
+                        val reason = err.localizedMessage ?: "Could not reach Open-Meteo weather service for $city."
+                        emitDirectReply(
+                            replyText = WeatherService.formatWeatherUnavailableReply(city, reason, effectivePrompt),
+                            status = ExecutionStatus.FAILED,
+                            detectedLanguage = detectedLangName
+                        )
+                    }
+                )
+            }
+
+            ExecutionRoute.WEATHER_WITH_GEMINI -> {
+                val city = plan.weatherCity ?: orchestrator.extractCityForWeather(effectivePrompt)
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cached = serviceGateway.getCachedWeather(city)
+                    if (cached != null) {
+                        val reply = WeatherService.formatWeatherReply(cached, effectivePrompt) +
+                            "\n\n_Note: Full AI weather recommendation requires internet; showing cached measurements only._"
+                        return emitDirectReply(
+                            replyText = reply,
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = detectedLangName
+                        )
+                    }
+                    return recordOfflineFallback("No cached weather stored locally for $city, and AI explanation requires internet.")
+                }
+                tracker.tryAcquire(ExecutionRoute.WEATHER_WITH_GEMINI)
+                val res = serviceGateway.fetchWeather(city)
+                val weatherInfo = res.getOrNull()
+                if (weatherInfo == null) {
+                    val reason = res.exceptionOrNull()?.localizedMessage
+                        ?: "Could not reach Open-Meteo weather service for $city."
+                    return emitDirectReply(
+                        replyText = WeatherService.formatWeatherUnavailableReply(city, reason, effectivePrompt),
+                        status = ExecutionStatus.FAILED,
+                        detectedLanguage = detectedLangName
+                    )
+                }
+                return runGeminiPath(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    historyContext = historyContext,
+                    prepared = prepared,
+                    attachmentWarning = attachmentWarning,
+                    weatherContext = weatherInfo,
+                    effectiveMemoryEnabled = effectiveMemoryEnabled,
+                    settings = settings,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration
+                )
+            }
+
+            ExecutionRoute.TRANSLATION -> {
+                if (!isOnline) {
+                    return recordOfflineFallback("Live online translation requires an internet connection; no offline translation dictionary is bundled locally.")
+                }
+                val transReq = plan.translationRequest!!
+                val phrase = plan.translationPhrase!!
+                tracker.tryAcquire(ExecutionRoute.TRANSLATION)
+                when (val outcome = serviceGateway.translateOnline(phrase, transReq.sourceLanguage, transReq.targetLanguage)) {
+                    is OnlineTranslationOutcome.Success -> {
+                        val r = outcome.result
+                        val detectedLine = r.detectedSourceLabel?.let { "\n- **Detected Source:** $it" }.orEmpty()
+                        if (r.isRomanUrduNotice) {
+                            tracker.tryAcquire(ExecutionRoute.GEMINI_FLASH_LITE)
+                            val aiTranslit = serviceGateway.translateWithGemini(
+                                text = phrase,
+                                sourceLanguageName = transReq.sourceLanguage,
+                                targetLanguageName = "Roman Urdu",
+                                dataSaving = settings.dataSaving
+                            )
+                            val content = aiTranslit.fold(
+                                onSuccess = { roman ->
+                                    buildString {
+                                        append("### Translation (Roman Urdu via AI)\n")
+                                        append("**$roman**\n")
+                                        append("\n- **Urdu Script Reference (${r.providerLabel}):** ${r.translatedText}")
+                                        append(detectedLine)
+                                        append("\n- _${r.usageNote}_")
+                                    }
+                                },
+                                onFailure = { err ->
+                                    buildString {
+                                        append("### Online Translation (Urdu Script)\n")
+                                        append("**${r.translatedText}**\n")
+                                        append(detectedLine)
+                                        append("\n- **Source:** ${r.providerLabel}")
+                                        append("\n- _${r.usageNote}_")
+                                        append("\n- _Note: MyMemory returns Urdu script for Urdu; Roman Urdu AI transliteration failed (${err.localizedMessage ?: "service unavailable"})._")
+                                    }
+                                }
+                            )
+                            val finalTranslated = aiTranslit.getOrNull() ?: r.translatedText
+                            chatRepository.addMessage(
+                                conversationId = convId,
+                                role = "assistant",
+                                content = content,
+                                userId = _userId.value,
+                                detectedLanguage = transReq.targetLanguage,
+                                translatedContent = finalTranslated,
+                                translationTargetLanguage = transReq.targetLanguage,
+                                personalityLabel = plan.activePersonality.displayName
+                            )
+                            _chatUiState.value = ChatUiState.Idle
+                            return ExecutionRecord(
+                                plan = plan,
+                                executedRoutes = tracker.executedRoutes(),
+                                finalStatus = if (aiTranslit.isSuccess) ExecutionStatus.SUCCESS else ExecutionStatus.FALLBACK_SUCCEEDED,
+                                geminiInvoked = true,
+                                isRegeneration = isRegeneration,
+                                historyCountPassedToLlm = 0
+                            )
                         }
+
                         chatRepository.addMessage(
                             conversationId = convId,
                             role = "assistant",
-                            content = text,
+                            content = buildString {
+                                append("### Online Translation\n")
+                                append("**${r.translatedText}**\n")
+                                append(detectedLine)
+                                append("\n- **Source:** ${r.providerLabel}")
+                                append("\n- _${r.usageNote}_")
+                            },
                             userId = _userId.value,
-                            detectedLanguage = "Offline Cached Mode"
+                            detectedLanguage = transReq.targetLanguage,
+                            translatedContent = r.translatedText,
+                            translationTargetLanguage = transReq.targetLanguage,
+                            personalityLabel = plan.activePersonality.displayName
                         )
                         _chatUiState.value = ChatUiState.Idle
-                        return@launch
+                        return ExecutionRecord(
+                            plan = plan,
+                            executedRoutes = tracker.executedRoutes(),
+                            finalStatus = ExecutionStatus.SUCCESS,
+                            geminiInvoked = false,
+                            isRegeneration = isRegeneration,
+                            historyCountPassedToLlm = 0
+                        )
                     }
-                } else if (orchestrator.shouldRunWebOrUrlLookup(effectivePrompt, offlineIntent)) {
-                    val cachedSearch = RealTimeSearchService.getCachedSearch(effectivePrompt, count = 5)
+                    is OnlineTranslationOutcome.QuotaExceeded,
+                    is OnlineTranslationOutcome.Failed -> {
+                        val reason = when (outcome) {
+                            is OnlineTranslationOutcome.QuotaExceeded -> outcome.reason
+                            is OnlineTranslationOutcome.Failed -> outcome.reason
+                            else -> ""
+                        }
+                        tracker.tryAcquire(ExecutionRoute.GEMINI_FLASH_LITE)
+                        val aiFallback = serviceGateway.translateWithGemini(
+                            text = phrase,
+                            sourceLanguageName = transReq.sourceLanguage,
+                            targetLanguageName = transReq.targetLanguage,
+                            dataSaving = settings.dataSaving
+                        )
+                        val fallbackText = aiFallback.fold(
+                            onSuccess = { translated ->
+                                "### Translation (AI Fallback)\n**$translated**\n\n- _${reason}_"
+                            },
+                            onFailure = { err ->
+                                "Translation could not be completed: $reason Fallback AI translation also failed (${err.localizedMessage ?: "service unavailable"})."
+                            }
+                        )
+                        chatRepository.addMessage(
+                            conversationId = convId,
+                            role = "assistant",
+                            content = fallbackText,
+                            userId = _userId.value,
+                            detectedLanguage = transReq.targetLanguage,
+                            translatedContent = aiFallback.getOrNull(),
+                            translationTargetLanguage = if (aiFallback.isSuccess) transReq.targetLanguage else null,
+                            personalityLabel = plan.activePersonality.displayName
+                        )
+                        _chatUiState.value = ChatUiState.Idle
+                        return ExecutionRecord(
+                            plan = plan,
+                            executedRoutes = tracker.executedRoutes(),
+                            finalStatus = if (aiFallback.isSuccess) ExecutionStatus.FALLBACK_SUCCEEDED else ExecutionStatus.FAILED,
+                            statusDetail = reason,
+                            geminiInvoked = true,
+                            isRegeneration = isRegeneration,
+                            historyCountPassedToLlm = 0
+                        )
+                    }
+                }
+            }
+
+            ExecutionRoute.CREATIVE_STUDIO -> {
+                if (!isOnline) {
+                    return recordOfflineFallback("Creative Studio image generation/editing requires an online Firebase AI Logic connection.")
+                }
+                return executeCreativeStudioRoute(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    prepared = prepared,
+                    latestImagePathInHistory = latestImagePathInHistory,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration
+                )
+            }
+
+            ExecutionRoute.REAL_PHOTO_SEARCH -> {
+                if (!isOnline) {
+                    return recordOfflineFallback("Authentic Wikimedia photograph search requires an internet connection.")
+                }
+                return executeRealPhotoSearchRoute(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration
+                )
+            }
+
+            ExecutionRoute.AUTOMATION_FILE_ORG -> {
+                return executeFileOrganizationRoute(convId, plan, tracker, isRegeneration)
+            }
+
+            ExecutionRoute.AUTOMATION_REMINDER -> {
+                return executeReminderRoute(convId, effectivePrompt, plan, tracker, isRegeneration)
+            }
+
+            ExecutionRoute.WEB_SEARCH -> {
+                if (!isOnline) {
+                    tracker.tryAcquire(ExecutionRoute.OFFLINE_CACHE)
+                    val cachedSearch = serviceGateway.getCachedWebSearch(effectivePrompt, count = 5)
                     if (cachedSearch != null && cachedSearch.results.isNotEmpty()) {
                         val ageMin = cachedSearch.cachedAtMillis?.let {
                             ((System.currentTimeMillis() - it) / 60_000L).coerceAtLeast(0L)
@@ -1087,9 +1623,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             append("### Cached Web Search Results\n")
                             append("_Offline CACHED results (${cachedSearch.providerLabel}, saved ~${ageMin} min ago)._\n")
-                            cachedSearch.localeNote?.takeIf { it.isNotBlank() }?.let {
-                                append("_Note: ${it}_\n")
-                            }
+                            cachedSearch.localeNote?.takeIf { it.isNotBlank() }?.let { append("_Note: ${it}_\n") }
                             append("\n")
                             cachedSearch.results.forEachIndexed { idx, res ->
                                 append("${idx + 1}. **${res.title}**\n")
@@ -1098,500 +1632,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 append("   ${res.link}\n\n")
                             }
                         }
-                        chatRepository.addMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = text,
-                            userId = _userId.value,
-                            detectedLanguage = "Offline Cached Mode"
-                        )
-                        _chatUiState.value = ChatUiState.Idle
-                        return@launch
-                    }
-                }
-
-                val offlineReply = orchestrator.answerOffline(
-                    query = effectivePrompt,
-                    userId = _userId.value,
-                    memoryEnabled = effectiveMemoryEnabled
-                )
-                val fullOfflineText = buildString {
-                    if (!attachmentWarning.isNullOrBlank()) {
-                        append("**Attachment Notice:** ").append(attachmentWarning).append("\n\n")
-                    }
-                    append(offlineReply.answerText)
-                }
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = fullOfflineText,
-                    userId = _userId.value,
-                    detectedLanguage = "Offline Local Mode"
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            val latestImagePathInHistory = _messages.value.lastOrNull {
-                !it.generatedImagePath.isNullOrBlank() ||
-                    (it.attachmentMimeType?.startsWith("image/") == true && !it.attachmentPath.isNullOrBlank())
-            }?.let { msg -> msg.generatedImagePath ?: msg.attachmentPath }
-
-            val hasSourceImageForCreative = (prepared?.isImage == true && prepared.bitmap != null) ||
-                !latestImagePathInHistory.isNullOrBlank()
-
-            val plan = orchestrator.planRequest(
-                prompt = effectivePrompt,
-                recentHistory = historyContext,
-                settings = settings,
-                hasSourceImageInTurnOrHistory = hasSourceImageForCreative
-            )
-            val intent = plan.intent
-
-            // SYSTEM 4 — Creative Studio AI Image Generation & Conversational Editing
-            if (plan.creativeMode != null) {
-                val mode = plan.creativeMode
-                val isEdit = prepared?.bitmap != null || (
-                    mode in setOf(
-                        com.example.util.CreativeStudioMode.PHOTO_EDIT,
-                        com.example.util.CreativeStudioMode.BACKGROUND_REPLACEMENT,
-                        com.example.util.CreativeStudioMode.PHOTO_RESTORATION
-                    ) && !latestImagePathInHistory.isNullOrBlank()
-                    )
-                val sourceBitmap = prepared?.bitmap
-                    ?: if (isEdit) CreativeStudioService.decodeBitmapFromPath(latestImagePathInHistory) else null
-
-                val approvedCreative = taskManager.requestUserConfirmation(
-                    type = AutonomousTaskType.IMAGE_GENERATION,
-                    title = "Run Creative Studio (${mode.label})",
-                    description = if (sourceBitmap != null) {
-                        "Sends the attached/previous image and your edit instructions to Gemini Image Generation."
-                    } else {
-                        "Generates an original AI visual via Firebase AI Logic (`gemini-nano-banana-2.1`)."
-                    },
-                    targetSummary = effectivePrompt.take(120),
-                    permissionOrRiskNote = "Uses Firebase AI Logic cloud image model (requires network and active Firebase Blaze quota)."
-                )
-                if (approvedCreative == null) {
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = "Creative Studio request was cancelled.",
-                        userId = _userId.value,
-                        detectedLanguage = "English",
-                        personalityLabel = plan.activePersonality.displayName
-                    )
-                    _chatUiState.value = ChatUiState.Idle
-                    return@launch
-                }
-
-                val outcomeDeferred = CompletableDeferred<CreativeStudioOutcome>()
-                taskManager.launchApprovedTask(
-                    task = approvedCreative,
-                    onComplete = { res ->
-                        when (val out = res.getOrNull()) {
-                            is CreativeStudioOutcome.Success -> "Generated ${out.fileName} (${out.mode.label})"
-                            is CreativeStudioOutcome.Failed -> out.reason
-                            null -> res.exceptionOrNull()?.localizedMessage ?: "Creative Studio failed."
-                        }
-                    }
-                ) {
-                    val outcome = CreativeStudioService.generateOrEditImage(
-                        context = getApplication(),
-                        userId = _userId.value,
-                        userPrompt = effectivePrompt,
-                        mode = mode,
-                        sourceBitmap = sourceBitmap
-                    )
-                    outcomeDeferred.complete(outcome)
-                    outcome
-                }
-
-                when (val outcome = outcomeDeferred.await()) {
-                    is CreativeStudioOutcome.Success -> {
-                        chatRepository.saveAttachment(
-                            AttachmentEntity(
-                                conversationId = convId,
-                                userId = _userId.value,
-                                fileName = outcome.fileName,
-                                mimeType = "image/png",
-                                localPath = outcome.localFilePath,
-                                sizeBytes = outcome.sizeBytes,
-                                isImage = true
-                            )
-                        )
-                        val richPayload = AssistantRichPayload(
-                            activePersonalityBadge = plan.activePersonality.badgeLabel,
-                            editFollowUpPromptHint = "Want adjustments? Reply with an edit like \"Make the background gold\" or \"Enhance lighting\"."
-                        )
-                        chatRepository.addMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = outcome.caption,
-                            userId = _userId.value,
-                            detectedLanguage = "English",
-                            personalityLabel = plan.activePersonality.displayName,
-                            generatedImagePath = outcome.localFilePath,
-                            generatedImagePrompt = outcome.refinedPrompt,
-                            isAiGeneratedImage = true,
-                            structuredPayloadJson = richPayload.toJsonString()
+                        return emitDirectReply(
+                            replyText = text,
+                            status = ExecutionStatus.OFFLINE_CACHE_ONLY,
+                            detectedLanguage = detectedLangName
                         )
                     }
-                    is CreativeStudioOutcome.Failed -> {
-                        chatRepository.addMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = outcome.reason,
-                            userId = _userId.value,
-                            detectedLanguage = "English",
-                            personalityLabel = plan.activePersonality.displayName
-                        )
-                    }
-                }
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            // SYSTEM 4 / SYSTEM 2 — Authentic Photograph Search (Wikimedia Commons, strictly distinct from AI art)
-            if (plan.shouldSearchRealPhotos) {
-                val approvedPhotoSearch = taskManager.requestUserConfirmation(
-                    type = AutonomousTaskType.WEB_SEARCH,
-                    title = "Search Authentic Photographs",
-                    description = "Searches free, open-licensed real photographs via Wikimedia Commons with photographer and license attribution.",
-                    targetSummary = RealTimeSearchService.cleanPhotoQuery(effectivePrompt).take(120),
-                    permissionOrRiskNote = "Connects over HTTPS to Wikimedia Commons public API. Returns real photographs only, not AI art."
-                )
-                if (approvedPhotoSearch == null) {
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = "Authentic photograph search was cancelled.",
-                        userId = _userId.value,
-                        detectedLanguage = "English",
-                        personalityLabel = plan.activePersonality.displayName
-                    )
-                    _chatUiState.value = ChatUiState.Idle
-                    return@launch
+                    return recordOfflineFallback("No unexpired cached web search results stored locally for \"${effectivePrompt.take(60)}\".")
                 }
 
-                val photoDeferred = CompletableDeferred<RealPhotoSearchOutcome>()
-                taskManager.launchApprovedTask(
-                    task = approvedPhotoSearch,
-                    onComplete = { res ->
-                        when (val out = res.getOrNull()) {
-                            is RealPhotoSearchOutcome.Success -> "Found ${out.photos.size} real photograph(s)"
-                            is RealPhotoSearchOutcome.Empty -> out.reason
-                            is RealPhotoSearchOutcome.Failed -> out.reason
-                            null -> "Photo search failed."
-                        }
-                    }
-                ) {
-                    val out = RealTimeSearchService.searchRealPhotographs(effectivePrompt, limit = 4)
-                    photoDeferred.complete(out)
-                    out
-                }
+                var liveSearchResults: List<SearchResult> = emptyList()
+                var fetchedWebPages: List<WebPageContent> = emptyList()
+                var liveSearchStatusNote: String? = null
 
-                when (val photoOutcome = photoDeferred.await()) {
-                    is RealPhotoSearchOutcome.Success -> {
-                        val richPayload = AssistantRichPayload(
-                            activePersonalityBadge = plan.activePersonality.badgeLabel,
-                            realPhotos = photoOutcome.photos
-                        )
-                        val citationText = buildString {
-                            append("Here are **real, authentic photographs** retrieved from **Wikimedia Commons** (clearly separated from AI-generated images):\n\n")
-                            photoOutcome.photos.forEachIndexed { idx, p ->
-                                append("${idx + 1}. [${p.title}](${p.pageUrl}) — By *${p.artist}* (${p.license})\n")
-                            }
-                        }
-                        chatRepository.addMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = citationText,
-                            userId = _userId.value,
-                            detectedLanguage = "English",
-                            personalityLabel = plan.activePersonality.displayName,
-                            structuredPayloadJson = richPayload.toJsonString()
-                        )
-                    }
-                    is RealPhotoSearchOutcome.Empty -> {
-                        chatRepository.addMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = photoOutcome.reason,
-                            userId = _userId.value,
-                            detectedLanguage = "English",
-                            personalityLabel = plan.activePersonality.displayName
-                        )
-                    }
-                    is RealPhotoSearchOutcome.Failed -> {
-                        chatRepository.addMessage(
-                            conversationId = convId,
-                            role = "assistant",
-                            content = photoOutcome.reason,
-                            userId = _userId.value,
-                            detectedLanguage = "English",
-                            personalityLabel = plan.activePersonality.displayName
-                        )
-                    }
-                }
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            // SYSTEM 5 — File Organization Automation
-            if (plan.automationAction == AutomationActionKind.FILE_ORGANIZATION) {
-                val approvedOrganize = taskManager.requestUserConfirmation(
-                    type = AutonomousTaskType.FILE_ORGANIZATION,
-                    title = "Organize Project & User Files",
-                    description = "Categorizes your attachments and workspace documents into clean Images, Code, Documents, Media, and Archives folders.",
-                    targetSummary = "${attachments.value.size} attachment(s), ${workspaceFiles.value.size} workspace file(s)",
-                    permissionOrRiskNote = "Reorganizes files inside your isolated app workspace without erasing existing conversations."
-                )
-                if (approvedOrganize == null) {
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = "File organization task was cancelled.",
-                        userId = _userId.value,
-                        detectedLanguage = "English",
-                        personalityLabel = plan.activePersonality.displayName
-                    )
-                    _chatUiState.value = ChatUiState.Idle
-                    return@launch
-                }
-
-                val reportDeferred = CompletableDeferred<com.example.util.FileOrganizationReport>()
-                taskManager.launchApprovedTask(
-                    task = approvedOrganize,
-                    onComplete = { res ->
-                        res.getOrNull()?.let { "Organized ${it.organizedCount} file(s)." }
-                            ?: (res.exceptionOrNull()?.localizedMessage ?: "File organization failed.")
-                    }
-                ) {
-                    val report = SmartTaskAutomationService.organizeUserFiles(
-                        context = getApplication(),
-                        chatRepository = chatRepository,
-                        userId = _userId.value,
-                        attachments = attachments.value,
-                        existingWorkspaceFiles = workspaceFiles.value
-                    )
-                    reportDeferred.complete(report)
-                    report
-                }
-                val report = reportDeferred.await()
-                val body = buildString {
-                    if (report.totalItems == 0) {
-                        append("No saved attachments or workspace files were found for this account yet. Attach files via **+** or generate a project/document first, and I can organize them into folders.")
-                    } else {
-                        append("**Workspace File Organization Complete**\n")
-                        append("Scanned **${report.totalItems}** item(s) and organized **${report.organizedCount}** file(s):\n\n")
-                        report.breakdownByCategory.forEach { (cat, count) ->
-                            append("- **$cat:** $count file(s)\n")
-                        }
-                        if (report.categorySummaryLines.isNotEmpty()) {
-                            append("\n**Organized Paths:**\n")
-                            report.categorySummaryLines.forEach { append(it).append("\n") }
-                        }
-                    }
-                }
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = body,
-                    userId = _userId.value,
-                    detectedLanguage = "English",
-                    personalityLabel = plan.activePersonality.displayName
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            // SYSTEM 5 — Scheduled Reminder Automation
-            if (plan.automationAction == AutomationActionKind.SCHEDULED_REMINDER) {
-                val previewSpec = SmartTaskAutomationService.parseReminderSpec(effectivePrompt)
-                val approvedReminder = taskManager.requestUserConfirmation(
-                    type = AutonomousTaskType.SCHEDULED_REMINDER,
-                    title = "Schedule Background Reminder",
-                    description = "Schedules an Android AlarmManager notification ${previewSpec.humanScheduleLabel}.",
-                    targetSummary = previewSpec.body,
-                    permissionOrRiskNote = "Requires POST_NOTIFICATIONS permission on Android 13+."
-                )
-                if (approvedReminder == null) {
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = "Reminder scheduling was cancelled.",
-                        userId = _userId.value,
-                        detectedLanguage = "English",
-                        personalityLabel = plan.activePersonality.displayName
-                    )
-                    _chatUiState.value = ChatUiState.Idle
-                    return@launch
-                }
-
-                val (spec, scheduledOk) = SmartTaskAutomationService.scheduleAutomatedReminder(getApplication(), effectivePrompt)
-                val reply = if (scheduledOk) {
-                    "**Scheduled Reminder Confirmed**\n- **Task:** ${spec.body}\n- **When:** ${spec.humanScheduleLabel}"
-                } else {
-                    "Could not schedule the system notification because notification permission (`POST_NOTIFICATIONS`) is not granted yet. Enable Notifications in Settings and try again."
-                }
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = reply,
-                    userId = _userId.value,
-                    detectedLanguage = "English",
-                    personalityLabel = plan.activePersonality.displayName
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            // Feature 4 — Free Online Multilingual Translator (MyMemory API with honest quota note & AI fallback)
-            if (intent == IntentType.TRANSLATION && prepared == null) {
-                val transReq = aiRepository.detectTranslationRequest(effectivePrompt)
-                val phrase = OnlineTranslatorService.extractPhraseToTranslate(effectivePrompt)
-                if (transReq != null && !phrase.isNullOrBlank()) {
-                    val onlineOutcome = OnlineTranslatorService.translate(
-                        text = phrase,
-                        sourceLanguage = transReq.sourceLanguage,
-                        targetLanguage = transReq.targetLanguage
-                    )
-                    when (onlineOutcome) {
-                        is OnlineTranslationOutcome.Success -> {
-                            val r = onlineOutcome.result
-                            val detectedLine = r.detectedSourceLabel?.let { "\n- **Detected Source:** $it" }.orEmpty()
-                            val romanNote = if (r.isRomanUrduNotice) {
-                                "\n- _Note: MyMemory returns Urdu script for Urdu; Roman Urdu transliteration requires AI fallback._"
-                            } else ""
-
-                            if (r.isRomanUrduNotice) {
-                                val aiTranslit = aiRepository.translateText(
-                                    text = phrase,
-                                    sourceLanguageName = transReq.sourceLanguage,
-                                    targetLanguageName = "Roman Urdu",
-                                    dataSaving = settings.dataSaving
-                                )
-                                val content = aiTranslit.fold(
-                                    onSuccess = { roman ->
-                                        buildString {
-                                            append("### Translation (Roman Urdu via AI)\n")
-                                            append("**$roman**\n")
-                                            append("\n- **Urdu Script Reference (${r.providerLabel}):** ${r.translatedText}")
-                                            append(detectedLine)
-                                            append("\n- _${r.usageNote}_")
-                                        }
-                                    },
-                                    onFailure = { err ->
-                                        buildString {
-                                            append("### Online Translation (Urdu Script)\n")
-                                            append("**${r.translatedText}**\n")
-                                            append(detectedLine)
-                                            append("\n- **Source:** ${r.providerLabel}")
-                                            append("\n- _${r.usageNote}_")
-                                            append(romanNote)
-                                            append("\n- _AI Roman Urdu transliteration unavailable: ${err.localizedMessage ?: "service unavailable"}._")
-                                        }
-                                    }
-                                )
-                                val finalTranslated = aiTranslit.getOrNull() ?: r.translatedText
-                                chatRepository.addMessage(
-                                    conversationId = convId,
-                                    role = "assistant",
-                                    content = content,
-                                    userId = _userId.value,
-                                    detectedLanguage = transReq.targetLanguage,
-                                    translatedContent = finalTranslated,
-                                    translationTargetLanguage = transReq.targetLanguage,
-                                    personalityLabel = plan.activePersonality.displayName
-                                )
-                                _chatUiState.value = ChatUiState.Idle
-                                return@launch
-                            }
-
-                            chatRepository.addMessage(
-                                conversationId = convId,
-                                role = "assistant",
-                                content = buildString {
-                                    append("### Online Translation\n")
-                                    append("**${r.translatedText}**\n")
-                                    append(detectedLine)
-                                    append("\n- **Source:** ${r.providerLabel}")
-                                    append("\n- _${r.usageNote}_")
-                                    append(romanNote)
-                                },
-                                userId = _userId.value,
-                                detectedLanguage = transReq.targetLanguage,
-                                translatedContent = r.translatedText,
-                                translationTargetLanguage = transReq.targetLanguage,
-                                personalityLabel = plan.activePersonality.displayName
-                            )
-                            _chatUiState.value = ChatUiState.Idle
-                            return@launch
-                        }
-                        is OnlineTranslationOutcome.QuotaExceeded -> {
-                            val aiFallback = aiRepository.translateText(
-                                text = phrase,
-                                sourceLanguageName = transReq.sourceLanguage,
-                                targetLanguageName = transReq.targetLanguage,
-                                dataSaving = settings.dataSaving
-                            )
-                            val fallbackText = aiFallback.fold(
-                                onSuccess = { translated ->
-                                    "### Translation (AI Fallback)\n**$translated**\n\n- _${onlineOutcome.reason}_"
-                                },
-                                onFailure = { err ->
-                                    "Translation could not be completed: ${onlineOutcome.reason} Fallback AI translation also failed (${err.localizedMessage ?: "service unavailable"})."
-                                }
-                            )
-                            chatRepository.addMessage(
-                                conversationId = convId,
-                                role = "assistant",
-                                content = fallbackText,
-                                userId = _userId.value,
-                                detectedLanguage = transReq.targetLanguage,
-                                personalityLabel = plan.activePersonality.displayName
-                            )
-                            _chatUiState.value = ChatUiState.Idle
-                            return@launch
-                        }
-                        is OnlineTranslationOutcome.Failed -> {
-                            // Fall through to Firebase AI translation path honestly; never fake success
-                            Log.w(CHAT_VM_TAG, "MyMemory translator unavailable, falling back to AI: ${onlineOutcome.reason}")
-                        }
-                    }
-                }
-            }
-
-            // Feature 2 — Live Weather (Open-Meteo with humidity, wind, apparent temp, cache fallback & honest failure)
-            var weatherFailureMessage: String? = null
-            val weatherContext = if (intent == IntentType.WEATHER) {
-                val city = orchestrator.extractCityForWeather(effectivePrompt)
-                val res = WeatherService.fetchWeather(city)
-                if (res.isFailure) {
-                    weatherFailureMessage = res.exceptionOrNull()?.localizedMessage
-                        ?: "Could not reach Open-Meteo weather service for $city."
-                }
-                res.getOrNull()
-            } else null
-
-            if (intent == IntentType.WEATHER && weatherContext == null && weatherFailureMessage != null) {
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = "### Weather Unavailable\n$weatherFailureMessage\n\nPlease check the city name and internet connection, then try again.",
-                    userId = _userId.value,
-                    detectedLanguage = "English",
-                    personalityLabel = plan.activePersonality.displayName
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            var liveSearchResults: List<SearchResult> = emptyList()
-            var fetchedWebPages: List<WebPageContent> = emptyList()
-            var liveSearchStatusNote: String? = null
-            if (plan.shouldRunWebLookup) {
                 val explicitUrls = RealTimeSearchService.extractUrls(effectivePrompt)
                 val title = if (explicitUrls.isNotEmpty()) {
                     "Browse HTTPS URL(s) & Web Sources"
@@ -1610,7 +1663,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     targetSummary = targetSummary,
                     permissionOrRiskNote = "Connects over HTTPS to public websites/sources with SSRF protection. No API key required."
                 )
-                if (approvedTask != null) {
+                if (approvedTask != null && tracker.tryAcquire(ExecutionRoute.WEB_SEARCH)) {
                     val bundleDeferred = CompletableDeferred<BrowseSearchBundle>()
                     taskManager.launchApprovedTask(
                         task = approvedTask,
@@ -1633,7 +1686,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     ) {
-                        val bundle = RealTimeSearchService.searchAndBrowse(
+                        val bundle = serviceGateway.searchAndBrowseWeb(
                             query = effectivePrompt,
                             count = 5,
                             fetchTopPages = 2
@@ -1660,215 +1713,727 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     liveSearchStatusNote = "Live web browsing/search was cancelled by the user; answer without claiming live web lookup."
                 }
+
+                return runGeminiPath(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    historyContext = historyContext,
+                    prepared = prepared,
+                    attachmentWarning = attachmentWarning,
+                    liveSearchResults = liveSearchResults,
+                    fetchedWebPages = fetchedWebPages,
+                    liveSearchStatusNote = liveSearchStatusNote,
+                    effectiveMemoryEnabled = effectiveMemoryEnabled,
+                    settings = settings,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration
+                )
             }
 
-            val activeMemoryStrings = orchestrator.selectRelevantMemories(
+            ExecutionRoute.DICTIONARY_MULTILINGUAL_GEMINI,
+            ExecutionRoute.STUDENT_TUTORING,
+            ExecutionRoute.CODING_AND_DEBUGGING,
+            ExecutionRoute.CREATOR_KNOWLEDGE,
+            ExecutionRoute.MULTIMODAL_VISION,
+            ExecutionRoute.GEMINI_PRIMARY,
+            ExecutionRoute.GEMINI_FLASH_LITE,
+            ExecutionRoute.OFFLINE_CACHE,
+            ExecutionRoute.OFFLINE_INTELLIGENCE -> {
+                if (!isOnline) {
+                    return recordOfflineFallback()
+                }
+                return runGeminiPath(
+                    convId = convId,
+                    effectivePrompt = effectivePrompt,
+                    plan = plan,
+                    historyContext = historyContext,
+                    prepared = prepared,
+                    attachmentWarning = attachmentWarning,
+                    effectiveMemoryEnabled = effectiveMemoryEnabled,
+                    settings = settings,
+                    tracker = tracker,
+                    isRegeneration = isRegeneration
+                )
+            }
+        }
+    }
+
+    private suspend fun executeCreativeStudioRoute(
+        convId: String,
+        effectivePrompt: String,
+        plan: ExecutionPlan,
+        prepared: PreparedAttachmentPayload?,
+        latestImagePathInHistory: String?,
+        tracker: ServiceExecutionTracker,
+        isRegeneration: Boolean
+    ): ExecutionRecord {
+        val mode = plan.creativeMode!!
+        val isEdit = prepared?.bitmap != null || (
+            mode in setOf(
+                com.example.util.CreativeStudioMode.PHOTO_EDIT,
+                com.example.util.CreativeStudioMode.BACKGROUND_REPLACEMENT,
+                com.example.util.CreativeStudioMode.PHOTO_RESTORATION
+            ) && !latestImagePathInHistory.isNullOrBlank()
+            )
+        val sourceBitmap = prepared?.bitmap
+            ?: if (isEdit) CreativeStudioService.decodeBitmapFromPath(latestImagePathInHistory) else null
+
+        val approvedCreative = taskManager.requestUserConfirmation(
+            type = AutonomousTaskType.IMAGE_GENERATION,
+            title = "Run Creative Studio (${mode.label})",
+            description = if (sourceBitmap != null) {
+                "Sends the attached/previous image and your edit instructions to Gemini Image Generation."
+            } else {
+                "Generates an original AI visual via Firebase AI Logic (`gemini-nano-banana-2.1`)."
+            },
+            targetSummary = effectivePrompt.take(120),
+            permissionOrRiskNote = "Uses Firebase AI Logic cloud image model (requires network and active Firebase Blaze quota)."
+        )
+        if (approvedCreative == null) {
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = "Creative Studio request was cancelled.",
+                userId = _userId.value,
+                detectedLanguage = "English",
+                personalityLabel = plan.activePersonality.displayName
+            )
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.CANCELLED,
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        tracker.tryAcquire(ExecutionRoute.CREATIVE_STUDIO)
+        val outcomeDeferred = CompletableDeferred<CreativeStudioOutcome>()
+        taskManager.launchApprovedTask(
+            task = approvedCreative,
+            onComplete = { res ->
+                when (val out = res.getOrNull()) {
+                    is CreativeStudioOutcome.Success -> "Generated ${out.fileName} (${out.mode.label})"
+                    is CreativeStudioOutcome.Failed -> out.reason
+                    null -> res.exceptionOrNull()?.localizedMessage ?: "Creative Studio failed."
+                }
+            }
+        ) {
+            val outcome = serviceGateway.generateOrEditImage(
+                context = getApplication(),
+                userId = _userId.value,
+                userPrompt = effectivePrompt,
+                mode = mode,
+                sourceBitmap = sourceBitmap
+            )
+            outcomeDeferred.complete(outcome)
+            outcome
+        }
+
+        val finalStatus = when (val outcome = outcomeDeferred.await()) {
+            is CreativeStudioOutcome.Success -> {
+                chatRepository.saveAttachment(
+                    AttachmentEntity(
+                        conversationId = convId,
+                        userId = _userId.value,
+                        fileName = outcome.fileName,
+                        mimeType = "image/png",
+                        localPath = outcome.localFilePath,
+                        sizeBytes = outcome.sizeBytes,
+                        isImage = true
+                    )
+                )
+                val richPayload = AssistantRichPayload(
+                    activePersonalityBadge = plan.activePersonality.badgeLabel,
+                    editFollowUpPromptHint = "Want adjustments? Reply with an edit like \"Make the background gold\" or \"Enhance lighting\"."
+                )
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = outcome.caption,
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName,
+                    generatedImagePath = outcome.localFilePath,
+                    generatedImagePrompt = outcome.refinedPrompt,
+                    isAiGeneratedImage = true,
+                    structuredPayloadJson = richPayload.toJsonString()
+                )
+                ExecutionStatus.SUCCESS
+            }
+            is CreativeStudioOutcome.Failed -> {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = outcome.reason,
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName
+                )
+                ExecutionStatus.FAILED
+            }
+        }
+        _chatUiState.value = ChatUiState.Idle
+        return ExecutionRecord(
+            plan = plan,
+            executedRoutes = tracker.executedRoutes(),
+            finalStatus = finalStatus,
+            geminiInvoked = true,
+            isRegeneration = isRegeneration,
+            historyCountPassedToLlm = 0
+        )
+    }
+
+    private suspend fun executeRealPhotoSearchRoute(
+        convId: String,
+        effectivePrompt: String,
+        plan: ExecutionPlan,
+        tracker: ServiceExecutionTracker,
+        isRegeneration: Boolean
+    ): ExecutionRecord {
+        val approvedPhotoSearch = taskManager.requestUserConfirmation(
+            type = AutonomousTaskType.WEB_SEARCH,
+            title = "Search Authentic Photographs",
+            description = "Searches free, open-licensed real photographs via Wikimedia Commons with photographer and license attribution.",
+            targetSummary = RealTimeSearchService.cleanPhotoQuery(effectivePrompt).take(120),
+            permissionOrRiskNote = "Connects over HTTPS to Wikimedia Commons public API. Returns real photographs only, not AI art."
+        )
+        if (approvedPhotoSearch == null) {
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = "Authentic photograph search was cancelled.",
+                userId = _userId.value,
+                detectedLanguage = "English",
+                personalityLabel = plan.activePersonality.displayName
+            )
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.CANCELLED,
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        tracker.tryAcquire(ExecutionRoute.REAL_PHOTO_SEARCH)
+        val photoDeferred = CompletableDeferred<RealPhotoSearchOutcome>()
+        taskManager.launchApprovedTask(
+            task = approvedPhotoSearch,
+            onComplete = { res ->
+                when (val out = res.getOrNull()) {
+                    is RealPhotoSearchOutcome.Success -> "Found ${out.photos.size} real photograph(s)"
+                    is RealPhotoSearchOutcome.Empty -> out.reason
+                    is RealPhotoSearchOutcome.Failed -> out.reason
+                    null -> "Photo search failed."
+                }
+            }
+        ) {
+            val out = serviceGateway.searchRealPhotographs(effectivePrompt, limit = 4)
+            photoDeferred.complete(out)
+            out
+        }
+
+        val status = when (val photoOutcome = photoDeferred.await()) {
+            is RealPhotoSearchOutcome.Success -> {
+                val richPayload = AssistantRichPayload(
+                    activePersonalityBadge = plan.activePersonality.badgeLabel,
+                    realPhotos = photoOutcome.photos
+                )
+                val citationText = buildString {
+                    append("Here are **real, authentic photographs** retrieved from **Wikimedia Commons** (clearly separated from AI-generated images):\n\n")
+                    photoOutcome.photos.forEachIndexed { idx, p ->
+                        append("${idx + 1}. [${p.title}](${p.pageUrl}) — By *${p.artist}* (${p.license})\n")
+                    }
+                }
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = citationText,
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName,
+                    structuredPayloadJson = richPayload.toJsonString()
+                )
+                ExecutionStatus.SUCCESS
+            }
+            is RealPhotoSearchOutcome.Empty -> {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = photoOutcome.reason,
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName
+                )
+                ExecutionStatus.SUCCESS
+            }
+            is RealPhotoSearchOutcome.Failed -> {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = photoOutcome.reason,
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName
+                )
+                ExecutionStatus.FAILED
+            }
+        }
+        _chatUiState.value = ChatUiState.Idle
+        return ExecutionRecord(
+            plan = plan,
+            executedRoutes = tracker.executedRoutes(),
+            finalStatus = status,
+            geminiInvoked = false,
+            isRegeneration = isRegeneration,
+            historyCountPassedToLlm = 0
+        )
+    }
+
+    private suspend fun executeFileOrganizationRoute(
+        convId: String,
+        plan: ExecutionPlan,
+        tracker: ServiceExecutionTracker,
+        isRegeneration: Boolean
+    ): ExecutionRecord {
+        val approvedOrganize = taskManager.requestUserConfirmation(
+            type = AutonomousTaskType.FILE_ORGANIZATION,
+            title = "Organize Project & User Files",
+            description = "Categorizes your attachments and workspace documents into clean Images, Code, Documents, Media, and Archives folders.",
+            targetSummary = "${attachments.value.size} attachment(s), ${workspaceFiles.value.size} workspace file(s)",
+            permissionOrRiskNote = "Reorganizes files inside your isolated app workspace without erasing existing conversations."
+        )
+        if (approvedOrganize == null) {
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = "File organization task was cancelled.",
+                userId = _userId.value,
+                detectedLanguage = "English",
+                personalityLabel = plan.activePersonality.displayName
+            )
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.CANCELLED,
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        tracker.tryAcquire(ExecutionRoute.AUTOMATION_FILE_ORG)
+        val reportDeferred = CompletableDeferred<com.example.util.FileOrganizationReport>()
+        taskManager.launchApprovedTask(
+            task = approvedOrganize,
+            onComplete = { res ->
+                res.getOrNull()?.let { "Organized ${it.organizedCount} file(s)." }
+                    ?: (res.exceptionOrNull()?.localizedMessage ?: "File organization failed.")
+            }
+        ) {
+            val report = SmartTaskAutomationService.organizeUserFiles(
+                context = getApplication(),
+                chatRepository = chatRepository,
+                userId = _userId.value,
+                attachments = attachments.value,
+                existingWorkspaceFiles = workspaceFiles.value
+            )
+            reportDeferred.complete(report)
+            report
+        }
+        val report = reportDeferred.await()
+        val body = buildString {
+            if (report.totalItems == 0) {
+                append("No saved attachments or workspace files were found for this account yet. Attach files via **+** or generate a project/document first, and I can organize them into folders.")
+            } else {
+                append("**Workspace File Organization Complete**\n")
+                append("Scanned **${report.totalItems}** item(s) and organized **${report.organizedCount}** file(s):\n\n")
+                report.breakdownByCategory.forEach { (cat, count) ->
+                    append("- **$cat:** $count file(s)\n")
+                }
+                if (report.categorySummaryLines.isNotEmpty()) {
+                    append("\n**Organized Paths:**\n")
+                    report.categorySummaryLines.forEach { append(it).append("\n") }
+                }
+            }
+        }
+        chatRepository.addMessage(
+            conversationId = convId,
+            role = "assistant",
+            content = body,
+            userId = _userId.value,
+            detectedLanguage = "English",
+            personalityLabel = plan.activePersonality.displayName
+        )
+        _chatUiState.value = ChatUiState.Idle
+        return ExecutionRecord(
+            plan = plan,
+            executedRoutes = tracker.executedRoutes(),
+            finalStatus = ExecutionStatus.SUCCESS,
+            geminiInvoked = false,
+            isRegeneration = isRegeneration,
+            historyCountPassedToLlm = 0
+        )
+    }
+
+    private suspend fun executeReminderRoute(
+        convId: String,
+        effectivePrompt: String,
+        plan: ExecutionPlan,
+        tracker: ServiceExecutionTracker,
+        isRegeneration: Boolean
+    ): ExecutionRecord {
+        val previewSpec = SmartTaskAutomationService.parseReminderSpec(effectivePrompt)
+        val approvedReminder = taskManager.requestUserConfirmation(
+            type = AutonomousTaskType.SCHEDULED_REMINDER,
+            title = "Schedule Background Reminder",
+            description = "Schedules an Android AlarmManager notification ${previewSpec.humanScheduleLabel}.",
+            targetSummary = previewSpec.body,
+            permissionOrRiskNote = "Requires POST_NOTIFICATIONS permission on Android 13+."
+        )
+        if (approvedReminder == null) {
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = "Reminder scheduling was cancelled.",
+                userId = _userId.value,
+                detectedLanguage = "English",
+                personalityLabel = plan.activePersonality.displayName
+            )
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.CANCELLED,
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        tracker.tryAcquire(ExecutionRoute.AUTOMATION_REMINDER)
+        val (spec, scheduledOk) = SmartTaskAutomationService.scheduleAutomatedReminder(getApplication(), effectivePrompt)
+        val reply = if (scheduledOk) {
+            "**Scheduled Reminder Confirmed**\n- **Task:** ${spec.body}\n- **When:** ${spec.humanScheduleLabel}"
+        } else {
+            "Could not schedule the system notification because notification permission (`POST_NOTIFICATIONS`) is not granted yet. Enable Notifications in Settings and try again."
+        }
+        chatRepository.addMessage(
+            conversationId = convId,
+            role = "assistant",
+            content = reply,
+            userId = _userId.value,
+            detectedLanguage = "English",
+            personalityLabel = plan.activePersonality.displayName
+        )
+        _chatUiState.value = ChatUiState.Idle
+        return ExecutionRecord(
+            plan = plan,
+            executedRoutes = tracker.executedRoutes(),
+            finalStatus = if (scheduledOk) ExecutionStatus.SUCCESS else ExecutionStatus.FAILED,
+            geminiInvoked = false,
+            isRegeneration = isRegeneration,
+            historyCountPassedToLlm = 0
+        )
+    }
+
+    private suspend fun runGeminiPath(
+        convId: String,
+        effectivePrompt: String,
+        plan: ExecutionPlan,
+        historyContext: List<Pair<String, String>>,
+        prepared: PreparedAttachmentPayload?,
+        attachmentWarning: String?,
+        weatherContext: WeatherInfo? = null,
+        liveSearchResults: List<SearchResult> = emptyList(),
+        fetchedWebPages: List<WebPageContent> = emptyList(),
+        liveSearchStatusNote: String? = null,
+        effectiveMemoryEnabled: Boolean,
+        settings: AppSettings,
+        tracker: ServiceExecutionTracker,
+        isRegeneration: Boolean,
+        fallbackFromRouteStatus: ExecutionStatus? = null
+    ): ExecutionRecord {
+        val llmRoute = if (plan.primaryRoute == ExecutionRoute.GEMINI_FLASH_LITE) {
+            ExecutionRoute.GEMINI_FLASH_LITE
+        } else {
+            ExecutionRoute.GEMINI_PRIMARY
+        }
+        if (!tracker.tryAcquire(llmRoute)) {
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.FAILED,
+                statusDetail = "Duplicate Gemini invocation prevented for this request.",
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        val activeMemoryStrings = if (plan.languageContextRequirement.requiresMemoryContext || effectiveMemoryEnabled) {
+            orchestrator.selectRelevantMemories(
                 query = effectivePrompt,
                 memories = memories.value,
                 memoryEnabled = effectiveMemoryEnabled,
                 limit = 12
             )
-            val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
+        } else emptyList()
+        val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
 
-            val promptTextSnippet = buildString {
-                if (!attachmentWarning.isNullOrBlank()) {
-                    append("ATTACHMENT DIAGNOSTIC: ").append(attachmentWarning).append("\n\n")
-                }
-                if (!prepared?.textSnippet.isNullOrBlank()) {
-                    append(prepared?.textSnippet)
-                }
-            }.ifBlank { null }
-
-            val isCreatorTopic = intent == IntentType.CREATOR_QUERY ||
-                intent == IntentType.CREATOR_PHOTO ||
-                CreatorKnowledgeManager.isCreatorQuery(effectivePrompt)
-            if (isCreatorTopic) {
-                refreshPublicCreatorData()
+        val promptTextSnippet = buildString {
+            if (!attachmentWarning.isNullOrBlank()) {
+                append("ATTACHMENT DIAGNOSTIC: ").append(attachmentWarning).append("\n\n")
             }
-            val publicCreatorRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(effectivePrompt, intent)
-            val publicCreatorMedia = orchestrator.selectPublicCreatorMediaForPrompt(effectivePrompt, intent)
+            if (!prepared?.textSnippet.isNullOrBlank()) {
+                append(prepared?.textSnippet)
+            }
+        }.ifBlank { null }
 
-            val automationNote = buildString {
-                when (plan.automationAction) {
-                    AutomationActionKind.EMAIL_DRAFT -> append("User asked to draft an email. Include a clean `Subject: ...` line followed by the ready-to-send body. Do NOT claim the email was already sent.\n")
-                    AutomationActionKind.DOCUMENT_CREATION -> append("User asked to create/edit a document. Structure it cleanly with Markdown headings so it saves cleanly as a document.\n")
-                    AutomationActionKind.PROJECT_SCAFFOLD -> append("User requested a multi-file project. Put each file in a separate labeled fenced code block whose first comment line names the path (e.g. `// app/MainActivity.kt` or `# main.py`).\n")
-                    else -> Unit
-                }
-                if (plan.codingTaskKind == CodingTaskKind.MULTI_FILE_PROJECT &&
-                    plan.automationAction != AutomationActionKind.PROJECT_SCAFFOLD
-                ) {
-                    append("Provide clean multi-file structure with each file in its own labeled fenced code block and path comment on line 1.\n")
-                }
-                if (plan.voiceConversationIntent?.wantsVoiceConversation == true) {
-                    val langLabel = plan.voiceConversationIntent.targetLanguageDisplayName ?: "their latest language"
-                    append("User asked for a spoken voice conversation in $langLabel. Reply naturally in $langLabel and keep sentences smooth for spoken voice playback.\n")
-                }
-            }.ifBlank { null }
+        val intent = plan.intent
+        val isCreatorTopic = plan.languageContextRequirement.requiresPublicCreatorKnowledge ||
+            intent == IntentType.CREATOR_QUERY ||
+            intent == IntentType.CREATOR_PHOTO ||
+            CreatorKnowledgeManager.isCreatorQuery(effectivePrompt)
+        if (isCreatorTopic) {
+            refreshPublicCreatorData()
+        }
+        val publicCreatorRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(effectivePrompt, intent)
+        val publicCreatorMedia = orchestrator.selectPublicCreatorMediaForPrompt(effectivePrompt, intent)
 
-            try {
-                var assistantReply = ""
-                aiRepository.generateStream(
-                    prompt = effectivePrompt,
-                    recentHistory = historyContext,
-                    preferredName = activePreferredName,
-                    activeMemories = activeMemoryStrings,
-                    weatherContext = weatherContext,
-                    searchResults = liveSearchResults,
-                    fetchedWebPages = fetchedWebPages,
-                    searchStatusNote = liveSearchStatusNote,
-                    attachmentBitmap = prepared?.bitmap,
-                    attachmentBytes = prepared?.inlineBytes,
-                    attachmentMimeType = prepared?.mimeType,
-                    attachmentTextContent = promptTextSnippet,
-                    attachmentName = prepared?.fileName,
-                    autoDetectLanguage = settings.autoDetectLanguage,
-                    preferredLanguage = settings.preferredLanguage,
-                    publicCreatorRecords = publicCreatorRecords,
-                    publicCreatorMedia = publicCreatorMedia,
-                    preferredPersonality = settings.resolvedPreferredPersonality(),
-                    automationContextNote = automationNote
-                ) { partial ->
-                    assistantReply = partial
-                    _chatUiState.value = ChatUiState.Streaming(partial)
-                }
+        val automationNote = buildString {
+            when (plan.automationAction) {
+                AutomationActionKind.EMAIL_DRAFT -> append("User asked to draft an email. Include a clean `Subject: ...` line followed by the ready-to-send body. Do NOT claim the email was already sent.\n")
+                AutomationActionKind.DOCUMENT_CREATION -> append("User asked to create/edit a document. Structure it cleanly with Markdown headings so it saves cleanly as a document.\n")
+                AutomationActionKind.PROJECT_SCAFFOLD -> append("User requested a multi-file project. Put each file in a separate labeled fenced code block whose first comment line names the path (e.g. `// app/MainActivity.kt` or `# main.py`).\n")
+                else -> Unit
+            }
+            if (plan.codingTaskKind == CodingTaskKind.MULTI_FILE_PROJECT &&
+                plan.automationAction != AutomationActionKind.PROJECT_SCAFFOLD
+            ) {
+                append("Provide clean multi-file structure with each file in its own labeled fenced code block and path comment on line 1.\n")
+            }
+            if (plan.voiceConversationIntent?.wantsVoiceConversation == true) {
+                val langLabel = plan.voiceConversationIntent.targetLanguageDisplayName ?: "their latest language"
+                append("User asked for a spoken voice conversation in $langLabel. Reply naturally in $langLabel and keep sentences smooth for spoken voice playback.\n")
+            }
+            if (plan.primaryRoute == ExecutionRoute.STUDENT_TUTORING) {
+                append("Student Tutoring Mode: Explain clearly step by step using relevant formulas, intuition, and examples, matching the user's language.\n")
+            }
+            if (plan.primaryRoute == ExecutionRoute.DICTIONARY_ENGLISH ||
+                plan.primaryRoute == ExecutionRoute.DICTIONARY_MULTILINGUAL_GEMINI
+            ) {
+                append("Dictionary Explanation: Give clear meaning, pronunciation/transliteration, Urdu/Pashto equivalents if requested, and natural example sentences.\n")
+            }
+        }.ifBlank { null }
 
-                if (assistantReply.isNotBlank()) {
-                    val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
-                        intent == IntentType.CREATOR_PHOTO
-                    val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
+        return try {
+            var assistantReply = ""
+            serviceGateway.generateGeminiStream(
+                prompt = effectivePrompt,
+                recentHistory = historyContext,
+                preferredName = activePreferredName,
+                activeMemories = activeMemoryStrings,
+                weatherContext = weatherContext,
+                searchResults = liveSearchResults,
+                fetchedWebPages = fetchedWebPages,
+                searchStatusNote = liveSearchStatusNote,
+                attachmentBitmap = prepared?.bitmap,
+                attachmentBytes = prepared?.inlineBytes,
+                attachmentMimeType = prepared?.mimeType,
+                attachmentTextContent = promptTextSnippet,
+                attachmentName = prepared?.fileName,
+                autoDetectLanguage = settings.autoDetectLanguage,
+                preferredLanguage = settings.preferredLanguage,
+                publicCreatorRecords = publicCreatorRecords,
+                publicCreatorMedia = publicCreatorMedia,
+                preferredPersonality = settings.resolvedPreferredPersonality(),
+                automationContextNote = automationNote
+            ) { partial ->
+                assistantReply = partial
+                _chatUiState.value = ChatUiState.Streaming(partial)
+            }
 
-                    var translatedText: String? = null
-                    var targetLanguageLabel: String? = null
-                    if (settings.alwaysShowTranslation) {
-                        val targetLang = orchestrator.resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
-                        val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
-                        val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
-                        if (!sameLanguage) {
-                            targetLanguageLabel = targetLang
-                            translatedText = aiRepository.translateText(
-                                text = assistantReply,
-                                sourceLanguageName = replyLangProfile.displayName,
-                                targetLanguageName = targetLang,
-                                dataSaving = settings.dataSaving
-                            ).getOrNull()
-                        }
+            if (assistantReply.isNotBlank()) {
+                val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
+                    intent == IntentType.CREATOR_PHOTO
+                val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
+
+                var translatedText: String? = null
+                var targetLanguageLabel: String? = null
+                if (settings.alwaysShowTranslation) {
+                    val targetLang = orchestrator.resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
+                    val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
+                    val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
+                    if (!sameLanguage) {
+                        targetLanguageLabel = targetLang
+                        translatedText = serviceGateway.translateWithGemini(
+                            text = assistantReply,
+                            sourceLanguageName = replyLangProfile.displayName,
+                            targetLanguageName = targetLang,
+                            dataSaving = settings.dataSaving
+                        ).getOrNull()
                     }
+                }
 
-                    // Build rich payloads for automated email drafts, saved documents, multi-file projects, or HTML previews
-                    var emailDraftPayload: EmailDraftPayload? = null
+                val emailDraftPayload: EmailDraftPayload? =
                     if (plan.automationAction == AutomationActionKind.EMAIL_DRAFT) {
-                        emailDraftPayload = SmartTaskAutomationService.extractEmailDraftFromText(effectivePrompt, assistantReply)
-                    }
+                        SmartTaskAutomationService.extractEmailDraftFromText(effectivePrompt, assistantReply)
+                    } else null
 
-                    var documentArtifactPayload: com.example.model.DocumentArtifactPayload? = null
-                    if (plan.automationAction == AutomationActionKind.DOCUMENT_CREATION) {
-                        val approvedDoc = taskManager.requestUserConfirmation(
-                            type = AutonomousTaskType.DOCUMENT_AUTOMATION,
-                            title = "Save Automated Document to Workspace",
-                            description = "Saves this generated Markdown document locally into your private workspace so you can share or export it anytime.",
-                            targetSummary = "document_${System.currentTimeMillis().toString().takeLast(5)}.md",
-                            permissionOrRiskNote = "Writes strictly to your private app workspace folder."
+                var documentArtifactPayload: com.example.model.DocumentArtifactPayload? = null
+                if (!isRegeneration && plan.automationAction == AutomationActionKind.DOCUMENT_CREATION) {
+                    val approvedDoc = taskManager.requestUserConfirmation(
+                        type = AutonomousTaskType.DOCUMENT_AUTOMATION,
+                        title = "Save Automated Document to Workspace",
+                        description = "Saves this generated Markdown document locally into your private workspace so you can share or export it anytime.",
+                        targetSummary = "document_${System.currentTimeMillis().toString().takeLast(5)}.md",
+                        permissionOrRiskNote = "Writes strictly to your private app workspace folder."
+                    )
+                    if (approvedDoc != null) {
+                        val titleSeed = effectivePrompt.take(45).ifBlank { "Alpha AI Document" }
+                        val fileName = "doc_${System.currentTimeMillis().toString().takeLast(5)}.md"
+                        documentArtifactPayload = ProjectWorkspaceManager.saveDocumentArtifact(
+                            context = getApplication(),
+                            chatRepository = chatRepository,
+                            userId = _userId.value,
+                            title = titleSeed,
+                            fileName = fileName,
+                            mimeType = "text/markdown",
+                            content = assistantReply,
+                            formatLabel = "Markdown Document"
                         )
-                        if (approvedDoc != null) {
-                            val titleSeed = effectivePrompt.take(45).ifBlank { "Alpha AI Document" }
-                            val fileName = "doc_${System.currentTimeMillis().toString().takeLast(5)}.md"
-                            documentArtifactPayload = ProjectWorkspaceManager.saveDocumentArtifact(
+                    }
+                }
+
+                var projectWorkspacePayload: com.example.model.ProjectWorkspacePayload? = null
+                val shouldBundleProject = !isRegeneration && (
+                    plan.codingTaskKind == CodingTaskKind.MULTI_FILE_PROJECT ||
+                        plan.automationAction == AutomationActionKind.PROJECT_SCAFFOLD
+                    )
+                if (shouldBundleProject) {
+                    val rootLang = plan.detectedCodingLanguages.firstOrNull()?.displayName ?: "Kotlin"
+                    val extractedFiles = ProjectWorkspaceManager.extractCodeBlocksToProjectFiles(
+                        markdownResponse = assistantReply,
+                        defaultLanguage = plan.detectedCodingLanguages.firstOrNull()?.id ?: "kotlin"
+                    )
+                    if (extractedFiles.isNotEmpty()) {
+                        val approvedProj = taskManager.requestUserConfirmation(
+                            type = AutonomousTaskType.PROJECT_SCAFFOLD,
+                            title = "Save Multi-File $rootLang Project & ZIP",
+                            description = "Saves ${extractedFiles.size} generated source file(s) and creates an exportable ZIP bundle in your workspace.",
+                            targetSummary = extractedFiles.joinToString(", ") { it.relativePath }.take(120),
+                            permissionOrRiskNote = "Stores files inside your private app workspace only."
+                        )
+                        if (approvedProj != null) {
+                            val projName = "AlphaProject_${System.currentTimeMillis().toString().takeLast(5)}"
+                            projectWorkspacePayload = ProjectWorkspaceManager.saveMultiFileProject(
                                 context = getApplication(),
                                 chatRepository = chatRepository,
                                 userId = _userId.value,
-                                title = titleSeed,
-                                fileName = fileName,
-                                mimeType = "text/markdown",
-                                content = assistantReply,
-                                formatLabel = "Markdown Document"
+                                projectName = projName,
+                                rootLanguage = rootLang,
+                                files = extractedFiles,
+                                alsoBundleZip = true
                             )
                         }
                     }
-
-                    var projectWorkspacePayload: com.example.model.ProjectWorkspacePayload? = null
-                    val shouldBundleProject = plan.codingTaskKind == CodingTaskKind.MULTI_FILE_PROJECT ||
-                        plan.automationAction == AutomationActionKind.PROJECT_SCAFFOLD
-                    if (shouldBundleProject) {
-                        val rootLang = plan.detectedCodingLanguages.firstOrNull()?.displayName ?: "Kotlin"
-                        val extractedFiles = ProjectWorkspaceManager.extractCodeBlocksToProjectFiles(
-                            markdownResponse = assistantReply,
-                            defaultLanguage = plan.detectedCodingLanguages.firstOrNull()?.id ?: "kotlin"
-                        )
-                        if (extractedFiles.isNotEmpty()) {
-                            val approvedProj = taskManager.requestUserConfirmation(
-                                type = AutonomousTaskType.PROJECT_SCAFFOLD,
-                                title = "Save Multi-File $rootLang Project & ZIP",
-                                description = "Saves ${extractedFiles.size} generated source file(s) and creates an exportable ZIP bundle in your workspace.",
-                                targetSummary = extractedFiles.joinToString(", ") { it.relativePath }.take(120),
-                                permissionOrRiskNote = "Stores files inside your private app workspace only."
-                            )
-                            if (approvedProj != null) {
-                                val projName = "AlphaProject_${System.currentTimeMillis().toString().takeLast(5)}"
-                                projectWorkspacePayload = ProjectWorkspaceManager.saveMultiFileProject(
-                                    context = getApplication(),
-                                    chatRepository = chatRepository,
-                                    userId = _userId.value,
-                                    projectName = projName,
-                                    rootLanguage = rootLang,
-                                    files = extractedFiles,
-                                    alsoBundleZip = true
-                                )
-                            }
-                        }
-                    }
-
-                    val htmlBlock = extractHtmlPreviewIfPresent(assistantReply)
-
-                    val richPayload = AssistantRichPayload(
-                        activePersonalityBadge = plan.activePersonality.badgeLabel,
-                        emailDraft = emailDraftPayload,
-                        documentArtifact = documentArtifactPayload,
-                        projectWorkspace = projectWorkspacePayload,
-                        htmlPreview = htmlBlock
-                    )
-
-                    val displayedReply = if (liveSearchResults.isNotEmpty() && !liveSearchStatusNote.isNullOrBlank()) {
-                        "$assistantReply\n\n---\n_Search note: $liveSearchStatusNote" + "_"
-                    } else {
-                        assistantReply
-                    }
-
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = displayedReply,
-                        userId = _userId.value,
-                        hasCreatorPhoto = hasCreatorPhoto,
-                        detectedLanguage = replyLangProfile.displayName,
-                        translatedContent = translatedText,
-                        translationTargetLanguage = targetLanguageLabel,
-                        personalityLabel = plan.activePersonality.displayName,
-                        structuredPayloadJson = richPayload.toJsonString()
-                    )
-                    _chatUiState.value = ChatUiState.Idle
-
-                    if (plan.voiceConversationIntent?.wantsVoiceConversation == true) {
-                        _openVoiceConversationEvent.tryEmit(plan.voiceConversationIntent.targetLanguageDisplayName)
-                    }
-                } else {
-                    _chatUiState.value = ChatUiState.Error("Model returned an empty response.")
                 }
-            } catch (e: Exception) {
-                val honestError = AiRepository.formatServiceFailureMessage(
-                    e = e,
-                    isImageRequest = prepared?.isImage == true
+
+                val htmlBlock = extractHtmlPreviewIfPresent(assistantReply)
+
+                val richPayload = AssistantRichPayload(
+                    activePersonalityBadge = plan.activePersonality.badgeLabel,
+                    emailDraft = emailDraftPayload,
+                    documentArtifact = documentArtifactPayload,
+                    projectWorkspace = projectWorkspacePayload,
+                    htmlPreview = htmlBlock
                 )
+
+                val displayedReply = if (liveSearchResults.isNotEmpty() && !liveSearchStatusNote.isNullOrBlank()) {
+                    "$assistantReply\n\n---\n_Search note: $liveSearchStatusNote" + "_"
+                } else {
+                    assistantReply
+                }
+
                 chatRepository.addMessage(
                     conversationId = convId,
                     role = "assistant",
-                    content = honestError,
+                    content = displayedReply,
                     userId = _userId.value,
-                    detectedLanguage = "English"
+                    hasCreatorPhoto = hasCreatorPhoto,
+                    detectedLanguage = replyLangProfile.displayName,
+                    translatedContent = translatedText,
+                    translationTargetLanguage = targetLanguageLabel,
+                    personalityLabel = plan.activePersonality.displayName,
+                    structuredPayloadJson = richPayload.toJsonString()
                 )
-                _chatUiState.value = ChatUiState.Error(honestError)
+                _chatUiState.value = ChatUiState.Idle
+
+                if (!isRegeneration && plan.voiceConversationIntent?.wantsVoiceConversation == true) {
+                    _openVoiceConversationEvent.tryEmit(plan.voiceConversationIntent.targetLanguageDisplayName)
+                }
+
+                ExecutionRecord(
+                    plan = plan,
+                    executedRoutes = tracker.executedRoutes(),
+                    finalStatus = fallbackFromRouteStatus ?: ExecutionStatus.SUCCESS,
+                    geminiInvoked = true,
+                    isRegeneration = isRegeneration,
+                    historyCountPassedToLlm = historyContext.size
+                )
+            } else {
+                _chatUiState.value = ChatUiState.Error("Model returned an empty response.")
+                ExecutionRecord(
+                    plan = plan,
+                    executedRoutes = tracker.executedRoutes(),
+                    finalStatus = ExecutionStatus.FAILED,
+                    statusDetail = "Model returned an empty response.",
+                    geminiInvoked = true,
+                    isRegeneration = isRegeneration,
+                    historyCountPassedToLlm = historyContext.size
+                )
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val honestError = AiRepository.formatServiceFailureMessage(
+                e = e,
+                isImageRequest = prepared?.isImage == true
+            )
+            chatRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = honestError,
+                userId = _userId.value,
+                detectedLanguage = "English"
+            )
+            _chatUiState.value = ChatUiState.Error(honestError)
+            ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = ExecutionStatus.FAILED,
+                statusDetail = honestError,
+                geminiInvoked = true,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = historyContext.size
+            )
         }
+    }
+
+    private fun mapExternalApiStatus(status: ExternalApiStatus): ExecutionStatus = when (status) {
+        ExternalApiStatus.SUCCESS -> ExecutionStatus.SUCCESS
+        ExternalApiStatus.CACHED -> ExecutionStatus.CACHED
+        ExternalApiStatus.UNCONFIGURED -> ExecutionStatus.UNCONFIGURED
+        ExternalApiStatus.QUOTA_EXCEEDED -> ExecutionStatus.QUOTA_EXCEEDED
+        ExternalApiStatus.FAILED -> ExecutionStatus.FAILED
     }
 
     private fun extractHtmlPreviewIfPresent(markdown: String): HtmlPreviewPayload? {
@@ -1885,132 +2450,5 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         return null
-    }
-
-    fun regenerateLastResponse(
-        memoryEnabled: Boolean = true,
-        settings: AppSettings = AppSettings(memoryEnabled = memoryEnabled)
-    ) {
-        val lastUserMessage = _messages.value.findLast { it.role == "user" } ?: return
-        if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) return
-
-        val effectiveMemoryEnabled = settings.memoryEnabled && memoryEnabled
-
-        viewModelScope.launch {
-            val convId = _currentConversationId.value ?: return@launch
-            val historyContext = _messages.value.dropLast(1).map { it.role to it.content }
-
-            _chatUiState.value = ChatUiState.Loading
-
-            val guardRefusal = orchestrator.checkConfidentialRequestGuard(lastUserMessage.content)
-            if (guardRefusal != null) {
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = guardRefusal,
-                    userId = _userId.value,
-                    detectedLanguage = "English"
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            val isOnline = networkMonitor?.isCurrentlyConnected() ?: true
-            if (!isOnline) {
-                val offlineReply = orchestrator.answerOffline(
-                    query = lastUserMessage.content,
-                    userId = _userId.value,
-                    memoryEnabled = effectiveMemoryEnabled
-                )
-                chatRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = offlineReply.answerText,
-                    userId = _userId.value,
-                    detectedLanguage = "Offline Local Mode"
-                )
-                _chatUiState.value = ChatUiState.Idle
-                return@launch
-            }
-
-            val intent = orchestrator.detectIntent(lastUserMessage.content, historyContext)
-            val weatherContext = if (intent == IntentType.WEATHER) {
-                val city = orchestrator.extractCityForWeather(lastUserMessage.content)
-                WeatherService.fetchWeather(city).getOrNull()
-            } else null
-
-            val activeMemoryStrings = orchestrator.selectRelevantMemories(
-                query = lastUserMessage.content,
-                memories = memories.value,
-                memoryEnabled = effectiveMemoryEnabled,
-                limit = 12
-            )
-            val activePreferredName = if (effectiveMemoryEnabled) _preferredName.value.ifBlank { null } else null
-            val isCreatorTopic = intent == IntentType.CREATOR_QUERY ||
-                intent == IntentType.CREATOR_PHOTO ||
-                CreatorKnowledgeManager.isCreatorQuery(lastUserMessage.content)
-            if (isCreatorTopic) {
-                refreshPublicCreatorData()
-            }
-            val publicCreatorRecords = orchestrator.selectPublicCreatorKnowledgeForPrompt(lastUserMessage.content, intent)
-            val publicCreatorMedia = orchestrator.selectPublicCreatorMediaForPrompt(lastUserMessage.content, intent)
-
-            try {
-                var assistantReply = ""
-                aiRepository.generateStream(
-                    prompt = lastUserMessage.content,
-                    recentHistory = historyContext,
-                    preferredName = activePreferredName,
-                    activeMemories = activeMemoryStrings,
-                    weatherContext = weatherContext,
-                    autoDetectLanguage = settings.autoDetectLanguage,
-                    preferredLanguage = settings.preferredLanguage,
-                    publicCreatorRecords = publicCreatorRecords,
-                    publicCreatorMedia = publicCreatorMedia
-                ) { partial ->
-                    assistantReply = partial
-                    _chatUiState.value = ChatUiState.Streaming(partial)
-                }
-
-                if (assistantReply.isNotBlank()) {
-                    val hasCreatorPhoto = assistantReply.contains("[CREATOR_PHOTO]") ||
-                        intent == IntentType.CREATOR_PHOTO
-                    val replyLangProfile = aiRepository.detectLanguageProfile(assistantReply)
-
-                    var translatedText: String? = null
-                    var targetLanguageLabel: String? = null
-                    if (settings.alwaysShowTranslation) {
-                        val targetLang = orchestrator.resolveSecondaryTranslationTarget(replyLangProfile.languageId, settings)
-                        val targetLangInfo = SupportedLanguages.findByNameOrCode(targetLang)
-                        val sameLanguage = targetLangInfo != null && targetLangInfo.id == replyLangProfile.languageId
-                        if (!sameLanguage) {
-                            targetLanguageLabel = targetLang
-                            translatedText = aiRepository.translateText(
-                                text = assistantReply,
-                                sourceLanguageName = replyLangProfile.displayName,
-                                targetLanguageName = targetLang,
-                                dataSaving = settings.dataSaving
-                            ).getOrNull()
-                        }
-                    }
-
-                    chatRepository.addMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = assistantReply,
-                        userId = _userId.value,
-                        hasCreatorPhoto = hasCreatorPhoto,
-                        detectedLanguage = replyLangProfile.displayName,
-                        translatedContent = translatedText,
-                        translationTargetLanguage = targetLanguageLabel
-                    )
-                    _chatUiState.value = ChatUiState.Idle
-                } else {
-                    _chatUiState.value = ChatUiState.Error("Model returned an empty response.")
-                }
-            } catch (e: Exception) {
-                _chatUiState.value = ChatUiState.Error(e.localizedMessage ?: "Failed to regenerate AI response.")
-            }
-        }
     }
 }

@@ -11,13 +11,24 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class OfflineAvailabilityCategory(val label: String) {
+    LOCAL_MEMORY_OR_CLOCK("Local Room & Clock"),
+    UNAVAILABLE_NETWORK("Unavailable Network"),
+    UNCACHED_DATA("Uncached Service Data"),
+    UNSUPPORTED_OFFLINE("Unsupported Offline")
+}
+
 data class OfflineReply(
     val answerText: String,
     val matchedMemoriesCount: Int = 0,
     val matchedMessagesCount: Int = 0,
     val matchedNotesCount: Int = 0,
     val matchedFlashcardsCount: Int = 0,
-    val matchedFilesCount: Int = 0
+    val matchedFilesCount: Int = 0,
+    val category: OfflineAvailabilityCategory = OfflineAvailabilityCategory.LOCAL_MEMORY_OR_CLOCK,
+    val unavailableNetworkDetected: Boolean = false,
+    val uncachedDataDetected: Boolean = false,
+    val unsupportedOfflineDetected: Boolean = false
 )
 
 class OfflineIntelligenceEngine(
@@ -27,7 +38,9 @@ class OfflineIntelligenceEngine(
     suspend fun generateOfflineResponse(
         query: String,
         userId: String,
-        memoryEnabled: Boolean
+        memoryEnabled: Boolean,
+        executionPlan: ExecutionPlan? = null,
+        uncachedReason: String? = null
     ): OfflineReply {
         val trimmed = query.trim()
         val lower = trimmed.lowercase()
@@ -69,10 +82,36 @@ class OfflineIntelligenceEngine(
             matchesTokens("${file.fileName} ${file.subject} ${file.cachedSummary}", tokens, lower)
         }.take(3)
 
-        val asksWebOrLive = lower.contains("http://") || lower.contains("https://") ||
+        val asksWebOrLive = executionPlan?.primaryRoute in setOf(
+            ExecutionRoute.WEATHER_DIRECT,
+            ExecutionRoute.WEATHER_WITH_GEMINI,
+            ExecutionRoute.CURRENCY_CONVERSION,
+            ExecutionRoute.PRAYER_TIMES,
+            ExecutionRoute.QURAN_RETRIEVAL,
+            ExecutionRoute.DICTIONARY_ENGLISH,
+            ExecutionRoute.WEB_SEARCH,
+            ExecutionRoute.REAL_PHOTO_SEARCH,
+            ExecutionRoute.TRANSLATION
+        ) || lower.contains("http://") || lower.contains("https://") ||
             lower.contains("search web") || lower.contains("latest news") || lower.contains("weather") ||
-            lower.contains("forecast") || lower.contains("online")
+            lower.contains("forecast") || lower.contains("online") ||
+            lower.contains("prayer") || lower.contains("namaz") || lower.contains("qibla") ||
+            lower.contains("hijri") || lower.contains("quran") || lower.contains("surah") ||
+            lower.contains("ayah") || lower.contains("dictionary") || lower.contains("define ") ||
+            lower.contains("translate") || lower.contains("tarjuma")
+
+        val isCacheEligibleRoute = executionPlan?.cacheEligibility == CacheEligibility.SERVICE_CACHE_WITH_OFFLINE_FALLBACK
         val asksCodeRun = lower.contains("run code") || lower.contains("execute code")
+        val asksUnsupportedCloudTool = executionPlan?.primaryRoute in setOf(
+            ExecutionRoute.CREATIVE_STUDIO,
+            ExecutionRoute.TRANSLATION,
+            ExecutionRoute.DICTIONARY_MULTILINGUAL_GEMINI,
+            ExecutionRoute.STUDENT_TUTORING,
+            ExecutionRoute.CODING_AND_DEBUGGING,
+            ExecutionRoute.MULTIMODAL_VISION,
+            ExecutionRoute.GEMINI_PRIMARY,
+            ExecutionRoute.GEMINI_FLASH_LITE
+        ) || asksCodeRun
 
         val totalMatches = matchedMemories.size + matchedMessages.size + matchedNotes.size +
             flashcards.size + planItems.size + matchedFiles.size + publicCreatorRecords.size
@@ -161,14 +200,40 @@ class OfflineIntelligenceEngine(
             sb.append("I could not find matching records in your saved memories, past chats, study notes, flashcards, or saved study files for \"${trimmed.take(80)}\".\n\n")
         }
 
+        val hasUncached = !uncachedReason.isNullOrBlank() || (isCacheEligibleRoute && asksWebOrLive)
+        val hasUnavailableNetwork = asksWebOrLive || executionPlan?.requiresGemini == true
+        val hasUnsupportedOffline = asksUnsupportedCloudTool
+
         sb.append("**Offline Limitations:**\n")
-        if (asksWebOrLive) {
-            sb.append("- Live web browsing, real-time news, URL fetching, and weather forecasts require an internet connection.\n")
+        if (hasUnavailableNetwork) {
+            sb.append("- **Unavailable Network:** Device is offline, so live external APIs and cloud AI requests cannot reach the internet. Live results are never fabricated.\n")
         }
-        if (asksCodeRun) {
-            sb.append("- Sandbox code execution is unavailable offline and unconfigured in this standalone APK.\n")
+        if (hasUncached) {
+            val detail = uncachedReason?.takeIf { it.isNotBlank() }
+                ?: "No unexpired cached offline result is stored locally yet for this ${executionPlan?.primaryRoute?.label ?: "live lookup"}."
+            sb.append("- **Uncached Data:** $detail\n")
         }
-        sb.append("- Full conversational Gemini reasoning will resume automatically once you reconnect to the internet.")
+        if (hasUnsupportedOffline) {
+            when {
+                asksCodeRun ->
+                    sb.append("- **Unsupported Request:** Sandbox code execution is unavailable offline and unconfigured in this standalone APK.\n")
+                executionPlan?.primaryRoute == ExecutionRoute.CREATIVE_STUDIO ->
+                    sb.append("- **Unsupported Offline:** AI image generation and photo editing require an online Firebase AI Logic connection.\n")
+                executionPlan?.primaryRoute == ExecutionRoute.TRANSLATION ->
+                    sb.append("- **Unsupported Offline:** Live neural/MyMemory translation requires an internet connection; no offline translation pack is bundled locally.\n")
+                else ->
+                    sb.append("- **Unsupported Offline:** Full conversational Gemini reasoning, tutoring, and cloud explanations require an internet connection and will resume automatically once reconnected.\n")
+            }
+        } else {
+            sb.append("- Full conversational Gemini reasoning and live tools require an internet connection and will resume automatically once you reconnect.")
+        }
+
+        val resolvedCategory = when {
+            hasUncached -> OfflineAvailabilityCategory.UNCACHED_DATA
+            hasUnsupportedOffline && !asksWebOrLive -> OfflineAvailabilityCategory.UNSUPPORTED_OFFLINE
+            hasUnavailableNetwork -> OfflineAvailabilityCategory.UNAVAILABLE_NETWORK
+            else -> OfflineAvailabilityCategory.LOCAL_MEMORY_OR_CLOCK
+        }
 
         return OfflineReply(
             answerText = sb.toString().trim(),
@@ -176,7 +241,11 @@ class OfflineIntelligenceEngine(
             matchedMessagesCount = matchedMessages.size,
             matchedNotesCount = matchedNotes.size,
             matchedFlashcardsCount = flashcards.size,
-            matchedFilesCount = matchedFiles.size
+            matchedFilesCount = matchedFiles.size,
+            category = resolvedCategory,
+            unavailableNetworkDetected = hasUnavailableNetwork,
+            uncachedDataDetected = hasUncached,
+            unsupportedOfflineDetected = hasUnsupportedOffline
         )
     }
 

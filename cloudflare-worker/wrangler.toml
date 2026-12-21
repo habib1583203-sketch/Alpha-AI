@@ -1,0 +1,36 @@
+name = "alpha-ai-worker-skeleton"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+# Conservative configurable daily UTC quotas per verified UID (adjustable before deployment)
+DAILY_QUOTA_SEARCH = "20"
+DAILY_QUOTA_IMAGE = "5"
+
+# Native Cloudflare Workers Rate Limiting Bindings (Workers Free compatible).
+# Allowed period values are strictly 10 or 60 seconds; counters are per-datacenter / eventually consistent.
+[[ratelimits]]
+name = "IP_BURST_LIMITER"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 30
+  period = 60
+
+[[ratelimits]]
+name = "UID_BURST_LIMITER"
+namespace_id = "1002"
+
+  [ratelimits.simple]
+  limit = 15
+  period = 60
+
+# SQLite-backed Durable Objects (Workers Free compatible; new_sqlite_classes required on Free tier).
+[[durable_objects.bindings]]
+name = "USER_QUOTA_DO"
+class_name = "UserQuotaDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UserQuotaDO"]
