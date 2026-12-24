@@ -1,11 +1,15 @@
 import {
   DEFAULT_STREAM_CANCEL_TIMEOUT_MS,
-  cancelWithTimeout
+  cancelWithTimeout,
+  raceWithAbort
 } from "./bounded-stream.ts";
 
 export const MAX_PROXY_BODY_BYTES = 8192; // Strict 8 KB limit
+export const DEFAULT_REQUEST_BODY_TIMEOUT_MS = 5_000;
 export const BURST_RETRY_AFTER_SECONDS = "60";
 
+const MIN_REQUEST_BODY_TIMEOUT_MS = 10;
+const MAX_REQUEST_BODY_TIMEOUT_MS = 15_000;
 const MAX_IP_HEADER_LENGTH = 64;
 // Conservative IPv4 / IPv6 character allowlist (blocks arbitrary log-injection / non-IP strings)
 const VALID_CLIENT_IP_REGEX = /^[0-9a-fA-F:.]+$/;
@@ -17,6 +21,7 @@ export interface RateLimitBinding {
 export interface RequestGuardConfig {
   readonly allowedOrigins?: readonly string[];
   readonly maxBodyBytes?: number;
+  readonly bodyReadTimeoutMs?: number;
 }
 
 export type RequestGuardResult =
@@ -26,7 +31,7 @@ export type RequestGuardResult =
     }
   | {
       readonly ok: false;
-      readonly status: 400 | 403 | 405 | 413 | 415;
+      readonly status: 400 | 403 | 405 | 408 | 413 | 415;
       readonly error: string;
       readonly extraHeaders?: Record<string, string>;
     };
@@ -42,6 +47,39 @@ export type RateLimitCheckResult =
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const name = (err as { name?: unknown }).name;
+  return name === "AbortError" || name === "TimeoutError";
+}
+
+function resolveMaxProxyBodyBytes(rawMaxBytes: number | undefined): number {
+  if (
+    typeof rawMaxBytes !== "number" ||
+    !Number.isFinite(rawMaxBytes) ||
+    rawMaxBytes <= 0
+  ) {
+    return MAX_PROXY_BODY_BYTES;
+  }
+  return Math.min(Math.max(1, Math.floor(rawMaxBytes)), MAX_PROXY_BODY_BYTES);
+}
+
+function resolveRequestBodyTimeoutMs(rawTimeoutMs: number | undefined): number {
+  if (
+    typeof rawTimeoutMs !== "number" ||
+    !Number.isFinite(rawTimeoutMs) ||
+    rawTimeoutMs <= 0
+  ) {
+    return DEFAULT_REQUEST_BODY_TIMEOUT_MS;
+  }
+  return Math.min(
+    Math.max(MIN_REQUEST_BODY_TIMEOUT_MS, rawTimeoutMs),
+    MAX_REQUEST_BODY_TIMEOUT_MS
+  );
 }
 
 function parseMediaType(contentTypeHeader: string | null): string | null {
@@ -68,8 +106,12 @@ function parsePositiveStrictInt(raw: string): number | null {
 
 async function readStreamWithinLimit(
   request: Request,
-  maxBytes: number
-): Promise<{ readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly status: 400 | 413; readonly error: string }> {
+  maxBytes: number,
+  bodyReadTimeoutMs: number
+): Promise<
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly status: 400 | 408 | 413; readonly error: string }
+> {
   const bodyStream = request.body;
   if (!bodyStream) {
     return { ok: false, status: 400, error: "invalid_json" };
@@ -78,10 +120,26 @@ async function readStreamWithinLimit(
   const reader = bodyStream.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
+  const controller = new AbortController();
+  const timeoutMs = resolveRequestBodyTimeoutMs(bodyReadTimeoutMs);
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Request body timed out", "TimeoutError"));
+  }, timeoutMs);
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      if (controller.signal.aborted) {
+        await cancelWithTimeout(() => reader.cancel(), DEFAULT_STREAM_CANCEL_TIMEOUT_MS);
+        return { ok: false, status: 408, error: "request_timeout" };
+      }
+
+      const step = await raceWithAbort(reader.read(), controller.signal);
+      if (step.aborted) {
+        await cancelWithTimeout(() => reader.cancel(), DEFAULT_STREAM_CANCEL_TIMEOUT_MS);
+        return { ok: false, status: 408, error: "request_timeout" };
+      }
+
+      const { done, value } = step.value;
       if (done) {
         break;
       }
@@ -95,10 +153,14 @@ async function readStreamWithinLimit(
       }
       chunks.push(value);
     }
-  } catch {
+  } catch (err) {
     await cancelWithTimeout(() => reader.cancel(), DEFAULT_STREAM_CANCEL_TIMEOUT_MS);
+    if (controller.signal.aborted || isAbortLikeError(err)) {
+      return { ok: false, status: 408, error: "request_timeout" };
+    }
     return { ok: false, status: 400, error: "invalid_json" };
   } finally {
+    clearTimeout(timer);
     try {
       reader.releaseLock();
     } catch {
@@ -121,7 +183,8 @@ async function readStreamWithinLimit(
 
 /**
  * Enforces method, Origin allowlist, Content-Type, Content-Length, streamed body cap (8 KB),
- * and UTF-8 JSON object parsing before any auth cryptography executes.
+ * bounded wall-clock body read timeout, and UTF-8 JSON object parsing before any auth
+ * cryptography executes.
  */
 export async function validateProtectedProxyRequest(
   request: Request,
@@ -158,7 +221,7 @@ export async function validateProtectedProxyRequest(
     };
   }
 
-  const maxBytes = config.maxBodyBytes ?? MAX_PROXY_BODY_BYTES;
+  const maxBytes = resolveMaxProxyBodyBytes(config.maxBodyBytes);
   const contentLengthRaw = request.headers.get("Content-Length");
   if (contentLengthRaw !== null) {
     const declaredLength = parsePositiveStrictInt(contentLengthRaw);
@@ -170,7 +233,8 @@ export async function validateProtectedProxyRequest(
     }
   }
 
-  const readResult = await readStreamWithinLimit(request, maxBytes);
+  const bodyReadTimeoutMs = resolveRequestBodyTimeoutMs(config.bodyReadTimeoutMs);
+  const readResult = await readStreamWithinLimit(request, maxBytes, bodyReadTimeoutMs);
   if (!readResult.ok) {
     return readResult;
   }

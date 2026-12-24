@@ -82,6 +82,7 @@ fun ChatScreen(
     onClearAttachment: () -> Unit = {},
     onOpenDrawer: () -> Unit,
     onSendMessage: (String) -> Unit,
+    onStopGeneration: () -> Unit = {},
     onRegenerateResponse: () -> Unit = {},
     onRunCode: ((String, String) -> Unit)? = null,
     onCheckSyntax: ((String, String) -> Unit)? = null,
@@ -879,22 +880,27 @@ fun ChatScreen(
                                     .size(40.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (canSend) AlphaGold else AlphaGold.copy(alpha = 0.28f)
+                                        if (isBusy || canSend) AlphaGold else AlphaGold.copy(alpha = 0.28f)
                                     )
-                                    .clickable(enabled = canSend) {
+                                    .clickable(enabled = isBusy || canSend) {
                                         ttsHelper.stop()
-                                        val outgoing = textInput
-                                        textInput = ""
-                                        onSendMessage(outgoing)
+                                        if (isBusy) {
+                                            onStopGeneration()
+                                        } else {
+                                            val outgoing = textInput
+                                            textInput = ""
+                                            onSendMessage(outgoing)
+                                        }
                                     }
-                                    .testTag("send_button"),
+                                    .testTag(if (isBusy) "stop_button" else "send_button"),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isBusy) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        color = AlphaDeepBlack,
-                                        strokeWidth = 2.dp
+                                    Icon(
+                                        imageVector = Icons.Default.Stop,
+                                        contentDescription = "Stop Generating",
+                                        tint = AlphaDeepBlack,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 } else {
                                     Icon(

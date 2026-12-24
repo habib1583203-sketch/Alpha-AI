@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aistudio.alphaai.phrone.BuildConfig
+import com.example.data.network.WorkerQuotaSnapshot
 import com.example.model.AppSettings
 import com.example.model.SmartPersonality
 import com.example.model.SupportedLanguages
@@ -52,7 +53,11 @@ fun SettingsScreen(
     onOpenAdminPanel: () -> Unit = {},
     onDeleteAllUserData: () -> Unit = {},
     onUpdatePreferredPersonality: (String) -> Unit = {},
+    onTogglePollinationsImageGeneration: (Boolean) -> Unit = {},
     isNetworkOnline: Boolean = true,
+    workerConfigured: Boolean = false,
+    isUserSignedIn: Boolean = false,
+    workerQuotaSnapshot: WorkerQuotaSnapshot = WorkerQuotaSnapshot(),
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
@@ -224,6 +229,18 @@ fun SettingsScreen(
             }
 
             item {
+                SettingsCategoryHeader(title = "Image Generation (Optional)")
+                SettingsSwitchItem(
+                    icon = Icons.Default.Image,
+                    title = "Pollinations Image Generation",
+                    subtitle = "Optional free keyless text-to-image via image.pollinations.ai. Separate from Gemini text AI; no API key or billing. Public endpoint may enforce rate limits or temporary HTTP 402 cooldowns.",
+                    checked = settings.pollinationsImageGenerationEnabled,
+                    onCheckedChange = onTogglePollinationsImageGeneration,
+                    modifier = Modifier.testTag("switch_pollinations_image_generation")
+                )
+            }
+
+            item {
                 SettingsCategoryHeader(title = "Offline & Device Readiness")
                 Surface(
                     modifier = Modifier
@@ -270,6 +287,32 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = AlphaTextSecondary
                         )
+                        val proxyStatusText = when {
+                            workerConfigured && isUserSignedIn ->
+                                "Cloud Proxy: Active (Authenticated Firebase ID + App Check)"
+                            workerConfigured ->
+                                "Cloud Proxy: Configured (Sign in with Google to activate)"
+                            else ->
+                                "Cloud Proxy: Standalone Mode (Free keyless public search active)"
+                        }
+                        Text(
+                            text = proxyStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AlphaGold,
+                            modifier = Modifier.testTag("worker_proxy_status_text")
+                        )
+                        val quotaParts = buildList {
+                            workerQuotaSnapshot.searchRemaining?.let { add("Search: $it left") }
+                            workerQuotaSnapshot.imageSearchRemaining?.let { add("Photo search: $it left") }
+                        }
+                        if (quotaParts.isNotEmpty()) {
+                            Text(
+                                text = "Daily Cloud Quota — ${quotaParts.joinToString(" • ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AlphaTextSecondary,
+                                modifier = Modifier.testTag("worker_quota_status_text")
+                            )
+                        }
                     }
                 }
             }

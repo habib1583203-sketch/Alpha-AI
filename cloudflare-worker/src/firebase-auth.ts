@@ -1,7 +1,9 @@
 import {
+  DEFAULT_CACHE_PUT_TIMEOUT_MS,
   cancelWithTimeout,
   raceWithAbort,
-  readBoundedTextResponse
+  readBoundedTextResponse,
+  settleWithTimeout
 } from "./bounded-stream.ts";
 
 export const FIREBASE_PROJECT_ID = "gen-lang-client-0640735706";
@@ -300,20 +302,21 @@ async function fetchJwksFromNetwork(
     );
 
     if (cacheStore && ttlSeconds > 0) {
-      try {
-        await cacheStore.put(
-          FIREBASE_JWKS_URL,
-          new Response(bodyText, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": `public, max-age=${ttlSeconds}`
-            }
-          })
-        );
-      } catch {
-        // Edge cache write failure is non-fatal when keys are already imported in memory.
-      }
+      const cachePutTimeoutMs = Math.min(safeTimeoutMs, DEFAULT_CACHE_PUT_TIMEOUT_MS);
+      await settleWithTimeout(
+        () =>
+          cacheStore.put(
+            FIREBASE_JWKS_URL,
+            new Response(bodyText, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": `public, max-age=${ttlSeconds}`
+              }
+            })
+          ),
+        cachePutTimeoutMs
+      );
     }
 
     return { ok: true, keys, ttlSeconds };

@@ -240,8 +240,8 @@ class CentralAiOrchestrator(
             return ExecutionPlan(
                 primaryRoute = ExecutionRoute.CREATIVE_STUDIO,
                 fallbackChain = listOf(ExecutionRoute.OFFLINE_INTELLIGENCE),
-                requiresGemini = true,
-                canBypassLlm = false,
+                requiresGemini = false,
+                canBypassLlm = true,
                 cacheEligibility = CacheEligibility.NONE,
                 languageContextRequirement = langContext(requiresHistory = true, requiresMemory = false),
                 intent = intent,

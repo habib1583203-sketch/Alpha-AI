@@ -854,10 +854,11 @@ class AiRepository(context: Context? = null) {
         publicCreatorMedia: List<AdminMediaRecord> = emptyList(),
         preferredPersonality: SmartPersonality = SmartPersonality.AUTO,
         automationContextNote: String? = null,
+        dataSaving: Boolean = false,
         onChunk: (String) -> Unit
     ): String {
         val intent = detectIntent(prompt, recentHistory)
-        val systemPrompt = buildSystemInstruction(
+        val baseSystemPrompt = buildSystemInstruction(
             intent = intent,
             userPrompt = prompt,
             preferredName = preferredName,
@@ -874,6 +875,11 @@ class AiRepository(context: Context? = null) {
             preferredPersonality = preferredPersonality,
             automationContextNote = automationContextNote
         )
+        val systemPrompt = if (dataSaving) {
+            "$baseSystemPrompt\n\nDATA SAVING MODE ACTIVE:\n- Keep your response concise, focused, and direct without unnecessary filler while remaining accurate and complete."
+        } else {
+            baseSystemPrompt
+        }
 
         val hasImageAttachment = attachmentBitmap != null ||
             (attachmentMimeType?.startsWith("image/", ignoreCase = true) == true && attachmentBytes != null)
@@ -897,8 +903,16 @@ class AiRepository(context: Context? = null) {
         )
 
         val chatHistory = buildNormalizedChatHistory(recentHistory)
-        val dynamicPrimary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, systemPrompt)
-        val dynamicFallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
+        val dynamicPrimary = createModel(
+            modelName = if (dataSaving) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
+            level = if (dataSaving) ThinkingLevel.MINIMAL else ThinkingLevel.LOW,
+            systemInstructionText = systemPrompt
+        )
+        val dynamicFallback = createModel(
+            modelName = if (dataSaving) "gemini-4-hydrogen" else "gemini-3.5-flash-lite",
+            level = if (dataSaving) ThinkingLevel.LOW else ThinkingLevel.MINIMAL,
+            systemInstructionText = systemPrompt
+        )
 
         return runWithFallback(primary = dynamicPrimary, fallback = dynamicFallback) { model ->
             val accumulated = StringBuilder()

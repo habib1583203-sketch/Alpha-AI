@@ -25,6 +25,12 @@ import {
   type DurableObjectNamespaceLike
 } from "./user-quota-do.ts";
 import {
+  ReplayGuardDO,
+  checkAndConsumeGlobalReplay,
+  isReplayProtectedEndpoint
+} from "./replay-guard-do.ts";
+import { ProviderCircuitDO } from "./provider-circuit-do.ts";
+import {
   generateServerDebitId,
   validateProxyPayload
 } from "./proxy-contract.ts";
@@ -39,16 +45,25 @@ import {
   type ProviderCallOptions
 } from "./providers/types.ts";
 import { isValidWikimediaUserAgent } from "./providers/wikimedia-image.ts";
+import type { WorkersAiBindingLike } from "./providers/workers-ai-image.ts";
 import type { QuotaEndpointKey } from "./user-quota-do.ts";
 
-export { UserQuotaDO };
+export { UserQuotaDO, ReplayGuardDO, ProviderCircuitDO };
 
 export interface Env {
   readonly IP_BURST_LIMITER?: RateLimitBinding;
   readonly UID_BURST_LIMITER?: RateLimitBinding;
   readonly USER_QUOTA_DO?: DurableObjectNamespaceLike;
+  readonly REPLAY_GUARD_DO?: DurableObjectNamespaceLike;
+  readonly PROVIDER_CIRCUIT_DO?: DurableObjectNamespaceLike;
+  readonly AI?: WorkersAiBindingLike;
   readonly DAILY_QUOTA_SEARCH?: string;
+  readonly DAILY_QUOTA_IMAGE_SEARCH?: string;
   readonly DAILY_QUOTA_IMAGE?: string;
+  readonly DAILY_TAVILY_FALLBACK_BUDGET?: string;
+  readonly TAVILY_MAX_FALLBACK_IN_FLIGHT?: string;
+  readonly EXA_CIRCUIT_FAILURE_THRESHOLD?: string;
+  readonly EXA_CIRCUIT_COOLDOWN_MS?: string;
   // Server-side provider configuration (never stored in wrangler.toml or exposed to clients).
   readonly EXA_API_KEY?: string;
   readonly TAVILY_API_KEY?: string;
@@ -68,7 +83,7 @@ export interface WorkerRequestOptions {
   readonly exaCircuitBreaker?: ExaCircuitBreaker;
 }
 
-type ProxyRouteKind = "search" | "image-search" | "image-disabled";
+type ProxyRouteKind = "search" | "image-search" | "image";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Type": "application/json; charset=utf-8",
@@ -103,12 +118,11 @@ function resolveProxyRoute(
   if (existing === "search") {
     return { kind: "search", quotaEndpoint: "search" };
   }
-  if (existing === "image") {
-    // FLUX image generation remains intentionally disabled (no AI binding or adapter wired).
-    return { kind: "image-disabled", quotaEndpoint: "image" };
+  if (existing === "image_search") {
+    return { kind: "image-search", quotaEndpoint: "image_search" };
   }
-  if (pathname === "/v1/proxy/image-search") {
-    return { kind: "image-search", quotaEndpoint: "image" };
+  if (existing === "image") {
+    return { kind: "image", quotaEndpoint: "image" };
   }
   return null;
 }
@@ -254,16 +268,21 @@ export async function handleWorkerRequest(
       );
     }
 
-    // 6b. Check provider configuration BEFORE debiting quota so unconfigured or
-    // disabled routes never consume user quota (Auth, App Check, rate-limits, and
-    // payload validation have already passed).
-    if (route.kind === "image-disabled") {
+    // 6b. Strictly require a limited-use App Check token with valid `jti` on protected
+    // image endpoints (`image_search` & `image`). Standard App Check fallback is removed.
+    if (isReplayProtectedEndpoint(endpointKey) && !appCheckContext.jti) {
+      return jsonResponse({ error: "app_check_limited_use_required" }, 403);
+    }
+
+    // 6c. Image generation remains excluded/disabled; check before ReplayGuardDO & quota debit
+    // so disabled or unconfigured routes never consume single-use tokens or user quota.
+    if (route.kind === "image") {
       return jsonResponse(
         {
           error: "not_implemented",
           status: "disabled",
           message:
-            "Request verified, allowlisted, and rate-limited; image generation is disabled and no quota was consumed."
+            "Request verified, allowlisted, and rate-limited; image generation is currently disabled and no quota was consumed."
         },
         501
       );
@@ -300,25 +319,40 @@ export async function handleWorkerRequest(
       );
     }
 
+    // 6d. Global cross-UID & cross-endpoint App Check `jti` replay protection via 16-shard
+    // ReplayGuardDO for replay-protected endpoints (`image_search` & `image`).
+    // Fails closed (503) if ReplayGuardDO is missing, throws, or returns an unexpected response.
+    const nowSeconds = workerOpts.nowSeconds ?? authOptions.nowSeconds;
+    if (isReplayProtectedEndpoint(endpointKey)) {
+      const appCheckJtiHash = await sha256Hex(appCheckContext.jti!);
+      const replayOutcome = await checkAndConsumeGlobalReplay(
+        env.REPLAY_GUARD_DO,
+        {
+          scope: endpointKey,
+          jtiHash: appCheckJtiHash,
+          expiresAt: appCheckContext.expiresAt,
+          ...(nowSeconds !== undefined ? { nowSeconds } : {})
+        }
+      );
+      if (!replayOutcome.ok) {
+        return jsonResponse(
+          { error: replayOutcome.error },
+          replayOutcome.status
+        );
+      }
+    }
+
     // 7. Atomic daily quota debit via SQLite-backed UserQuotaDO keyed by verified UID,
     // using an opaque server-generated debitId (never accepted from client input).
     const dailyLimits = resolveDailyQuotaLimits(env, workerOpts.quotaOverrides);
     const debitId = generateServerDebitId();
-    // Use verified App Check `jti` directly (no duplicate JWT decode).
-    // Missing `jti` does NOT provide replay protection; tracking is Worker-local & per-UID only.
-    const appCheckJtiHash =
-      endpointKey === "image" && appCheckContext.jti
-        ? await sha256Hex(appCheckContext.jti)
-        : null;
     const quotaResult = await checkAndConsumeDailyQuota(
       env.USER_QUOTA_DO,
       authContext.uid,
       {
         endpoint: endpointKey,
         limit: dailyLimits[endpointKey],
-        nowSeconds: workerOpts.nowSeconds ?? authOptions.nowSeconds,
-        appCheckJtiHash,
-        appCheckExpiresAt: appCheckJtiHash ? appCheckContext.expiresAt : null,
+        nowSeconds,
         debitId
       }
     );

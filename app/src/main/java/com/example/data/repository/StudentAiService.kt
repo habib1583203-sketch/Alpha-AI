@@ -31,7 +31,7 @@ private const val STUDENT_TAG = "StudentAiService"
 private const val STUDENT_PRIMARY_TIMEOUT_MS = 28_000L
 private const val STUDENT_FALLBACK_TIMEOUT_MS = 40_000L
 
-class StudentAiService(context: Context? = null) {
+open class StudentAiService(context: Context? = null) {
     private val appContext: Context? = context?.applicationContext ?: context
 
     private fun createModel(
@@ -220,13 +220,16 @@ class StudentAiService(context: Context? = null) {
         dataSaving: Boolean = false,
         onChunk: (String) -> Unit
     ): String {
-        val systemPrompt = buildStudentSystemInstruction(
-            mode = mode,
-            profile = profile,
-            selectedSubject = selectedSubject,
-            hintsOnly = hintsOnly,
-            explanationLanguage = explanationLanguage,
-            userPrompt = prompt
+        val systemPrompt = applyDataSavingDirective(
+            basePrompt = buildStudentSystemInstruction(
+                mode = mode,
+                profile = profile,
+                selectedSubject = selectedSubject,
+                hintsOnly = hintsOnly,
+                explanationLanguage = explanationLanguage,
+                userPrompt = prompt
+            ),
+            dataSaving = dataSaving
         )
 
         val userText = buildString {
@@ -249,12 +252,9 @@ class StudentAiService(context: Context? = null) {
         }
 
         val normalizedHistory = buildNormalizedHistory(history)
-        val primary = createModel(
-            if (dataSaving) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
-            if (dataSaving) ThinkingLevel.MINIMAL else ThinkingLevel.LOW,
-            systemPrompt
-        )
-        val fallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemPrompt)
+        val (primarySpec, fallbackSpec) = resolveStreamingModelPair(dataSaving)
+        val primary = createModel(primarySpec.first, primarySpec.second, systemPrompt)
+        val fallback = createModel(fallbackSpec.first, fallbackSpec.second, systemPrompt)
 
         return runWithFallback(primary, fallback) { model ->
             val accumulated = StringBuilder()
@@ -446,7 +446,7 @@ class StudentAiService(context: Context? = null) {
         }
     }
 
-    suspend fun streamBookTutorResponse(
+    open suspend fun streamBookTutorResponse(
         bookTitle: String,
         chapterOrPageFocus: String,
         prompt: String,
@@ -459,11 +459,14 @@ class StudentAiService(context: Context? = null) {
         dataSaving: Boolean = false,
         onChunk: (String) -> Unit
     ): String {
-        val sysPrompt = buildBookTutorSystemInstruction(
-            bookTitle = bookTitle,
-            chapterOrPageFocus = chapterOrPageFocus,
-            profile = profile,
-            userPrompt = prompt
+        val sysPrompt = applyDataSavingDirective(
+            basePrompt = buildBookTutorSystemInstruction(
+                bookTitle = bookTitle,
+                chapterOrPageFocus = chapterOrPageFocus,
+                profile = profile,
+                userPrompt = prompt
+            ),
+            dataSaving = dataSaving
         )
         val inputContent = content("user") {
             if (inlineBytes != null && !mimeType.isNullOrBlank()) inlineData(inlineBytes, mimeType)
@@ -482,12 +485,9 @@ class StudentAiService(context: Context? = null) {
             )
         }
         val normalizedHistory = buildNormalizedHistory(history)
-        val primary = createModel(
-            if (dataSaving) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
-            if (dataSaving) ThinkingLevel.MINIMAL else ThinkingLevel.LOW,
-            sysPrompt
-        )
-        val fallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysPrompt)
+        val (primarySpec, fallbackSpec) = resolveStreamingModelPair(dataSaving)
+        val primary = createModel(primarySpec.first, primarySpec.second, sysPrompt)
+        val fallback = createModel(fallbackSpec.first, fallbackSpec.second, sysPrompt)
 
         return runWithFallback(primary, fallback) { model ->
             val accumulated = StringBuilder()
@@ -595,7 +595,7 @@ class StudentAiService(context: Context? = null) {
         }
     }
 
-    suspend fun analyzeStudentDocument(
+    open suspend fun analyzeStudentDocument(
         fileName: String,
         instructionPrompt: String,
         language: String,
@@ -643,6 +643,24 @@ class StudentAiService(context: Context? = null) {
     }
 
     companion object {
+        internal fun resolveStreamingModelPair(
+            dataSaving: Boolean
+        ): Pair<Pair<String, ThinkingLevel>, Pair<String, ThinkingLevel>> {
+            return if (dataSaving) {
+                ("gemini-3.5-flash-lite" to ThinkingLevel.MINIMAL) to ("gemini-4-hydrogen" to ThinkingLevel.LOW)
+            } else {
+                ("gemini-4-hydrogen" to ThinkingLevel.LOW) to ("gemini-3.5-flash-lite" to ThinkingLevel.MINIMAL)
+            }
+        }
+
+        internal fun applyDataSavingDirective(basePrompt: String, dataSaving: Boolean): String {
+            return if (dataSaving) {
+                "$basePrompt\n\nDATA SAVING MODE ACTIVE:\n- Keep your response concise, focused, and direct without unnecessary filler while remaining accurate and complete."
+            } else {
+                basePrompt
+            }
+        }
+
         fun extractJsonArray(raw: String): String {
             val stripped = raw
                 .replace(Regex("```json\\s*", RegexOption.IGNORE_CASE), "")

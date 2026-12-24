@@ -92,6 +92,7 @@ class Phase7BUnifiedRouterTest {
         var lastGeminiWeather: WeatherInfo? = null
         var lastGeminiSearchResults: List<SearchResult> = emptyList()
         var lastGeminiLanguageParam: String? = null
+        var lastGeminiDataSaving: Boolean? = null
 
         var cachedWeather: WeatherInfo? = null
         var cachedCurrency: CurrencyConversionOutcome.Success? = null
@@ -355,6 +356,7 @@ class Phase7BUnifiedRouterTest {
             publicCreatorMedia: List<AdminMediaRecord>,
             preferredPersonality: SmartPersonality,
             automationContextNote: String?,
+            dataSaving: Boolean,
             onChunk: (String) -> Unit
         ): String {
             geminiStreamCalls.incrementAndGet()
@@ -363,6 +365,7 @@ class Phase7BUnifiedRouterTest {
             lastGeminiWeather = weatherContext
             lastGeminiSearchResults = searchResults
             lastGeminiLanguageParam = preferredLanguage
+            lastGeminiDataSaving = dataSaving
             nextGeminiError?.let { throw it }
             val sb = StringBuilder()
             nextGeminiChunks.forEach { chunk ->

@@ -1128,4 +1128,109 @@ test("22. App Check bounds stalled cacheStore.match() and cancels non-ok JWKS bo
   }
 });
 
+test("23. App Check bounds hanging, throwing, and late-rejecting cacheStore.put() without blocking or leaking rejections", async () => {
+  const key1 = await generateTestKeyPair("ac-cache-put-1");
+  const nowSec = 1_766_000_000;
+  const token = await signAppCheckJwt(key1, buildValidAppCheckPayload(nowSec));
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // A. Hanging cacheStore.put() settles within bounded timeout, populates isolate state, and returns ok
+    const hangState = createAppCheckJwksCacheState();
+    const t0 = Date.now();
+    const hangRes = await verifyAppCheckRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        headers: { [APP_CHECK_HEADER_NAME]: token }
+      }),
+      {
+        nowSeconds: nowSec,
+        nowMs: nowSec * 1000,
+        jwksTimeoutMs: 40,
+        jwksState: hangState,
+        cacheStore: {
+          match: async () => undefined,
+          put: () => new Promise<void>(() => {})
+        },
+        fetchFn: createMockAppCheckJwksFetch(() => [key1.publicJwk])
+      }
+    );
+    assert.equal(hangRes.ok, true);
+    assert.equal(hangState.keysByKid.size, 1);
+    assert.equal(Date.now() - t0 < 500, true);
+
+    // B. Late-rejecting cacheStore.put() settles promptly and suppresses late rejection
+    let rejectLatePut: ((err: Error) => void) | undefined;
+    const lateRejectRes = await verifyAppCheckRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        headers: { [APP_CHECK_HEADER_NAME]: token }
+      }),
+      {
+        nowSeconds: nowSec,
+        nowMs: nowSec * 1000,
+        jwksTimeoutMs: 30,
+        jwksState: createAppCheckJwksCacheState(),
+        cacheStore: {
+          match: async () => undefined,
+          put: () =>
+            new Promise<void>((_, reject) => {
+              rejectLatePut = reject;
+            })
+        },
+        fetchFn: createMockAppCheckJwksFetch(() => [key1.publicJwk])
+      }
+    );
+    assert.equal(lateRejectRes.ok, true);
+    rejectLatePut?.(new Error("late_ac_cache_put_failure"));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // C. Synchronously throwing and immediately rejecting cacheStore.put() succeed cleanly
+    const syncThrowRes = await verifyAppCheckRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        headers: { [APP_CHECK_HEADER_NAME]: token }
+      }),
+      {
+        nowSeconds: nowSec,
+        nowMs: nowSec * 1000,
+        jwksState: createAppCheckJwksCacheState(),
+        cacheStore: {
+          match: async () => undefined,
+          put: () => {
+            throw new Error("sync_ac_cache_put_throw");
+          }
+        },
+        fetchFn: createMockAppCheckJwksFetch(() => [key1.publicJwk])
+      }
+    );
+    assert.equal(syncThrowRes.ok, true);
+
+    const asyncRejectRes = await verifyAppCheckRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        headers: { [APP_CHECK_HEADER_NAME]: token }
+      }),
+      {
+        nowSeconds: nowSec,
+        nowMs: nowSec * 1000,
+        jwksState: createAppCheckJwksCacheState(),
+        cacheStore: {
+          match: async () => undefined,
+          put: async () => {
+            throw new Error("async_ac_cache_put_reject");
+          }
+        },
+        fetchFn: createMockAppCheckJwksFetch(() => [key1.publicJwk])
+      }
+    );
+    assert.equal(asyncRejectRes.ok, true);
+
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+
 

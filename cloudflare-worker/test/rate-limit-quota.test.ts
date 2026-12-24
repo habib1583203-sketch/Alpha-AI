@@ -16,12 +16,21 @@ import {
   createJwksCacheState,
   type VerifyFirebaseAuthOptions
 } from "../src/firebase-auth.ts";
-import { handleWorkerRequest, type Env } from "../src/index.ts";
+import { handleWorkerRequest, ReplayGuardDO as ExportedReplayGuardDO, type Env } from "../src/index.ts";
 import {
   MAX_PROXY_BODY_BYTES,
   validateProtectedProxyRequest,
   type RateLimitBinding
 } from "../src/rate-limit.ts";
+import {
+  DEFAULT_REPLAY_CLEANUP_ALARM_DELAY_MS,
+  DEFAULT_REPLAY_CLEANUP_CONTINUATION_DELAY_MS,
+  REPLAY_GUARD_SHARD_COUNT,
+  ReplayGuardDO,
+  checkAndConsumeGlobalReplay,
+  getReplayShardIndex,
+  getReplayShardName
+} from "../src/replay-guard-do.ts";
 import {
   DEFAULT_CLEANUP_ALARM_DELAY_MS,
   DEFAULT_DAILY_QUOTA_LIMITS,
@@ -248,6 +257,112 @@ function createSqliteQuotaNamespace(): SqliteDoHarness {
     getInstance: (uid: string) => instances.get(uid)?.doInstance,
     getDb: (uid: string) => instances.get(uid)?.db,
     idFromNameCalls
+  };
+}
+
+interface SqliteReplayGuardHarness {
+  readonly namespace: DurableObjectNamespaceLike;
+  readonly getInstance: (shardName: string) => ReplayGuardDO | undefined;
+  readonly getDb: (shardName: string) => DatabaseSync | undefined;
+  readonly getAlarmMs: (shardName: string) => number | null;
+  readonly idFromNameCalls: string[];
+  readonly shardNames: () => string[];
+}
+
+function createSqliteReplayGuardNamespace(): SqliteReplayGuardHarness {
+  const instances = new Map<
+    string,
+    { db: DatabaseSync; doInstance: ReplayGuardDO; getAlarmMs: () => number | null }
+  >();
+  const idFromNameCalls: string[] = [];
+
+  function getOrCreate(shardName: string) {
+    const existing = instances.get(shardName);
+    if (existing) {
+      return existing;
+    }
+
+    const db = new DatabaseSync(":memory:");
+    let alarmMs: number | null = null;
+    let inTx = false;
+
+    const sql: SqlStorageLike = {
+      exec(query: string, ...bindings: unknown[]) {
+        const trimmed = query.trim();
+        const stmt = db.prepare(trimmed);
+        const normalizedParams = bindings.map((v) =>
+          v === undefined ? null : (v as string | number | bigint | Uint8Array | null)
+        );
+        if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+          const rows = stmt.all(...normalizedParams) as Array<Record<string, unknown>>;
+          return { toArray: () => rows };
+        }
+        stmt.run(...normalizedParams);
+        return { toArray: () => [] };
+      }
+    };
+
+    const storage: DurableObjectStorageLike = {
+      sql,
+      transactionSync<T>(closure: () => T): T {
+        if (inTx) {
+          return closure();
+        }
+        inTx = true;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = closure();
+          db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback errors
+          }
+          throw err;
+        } finally {
+          inTx = false;
+        }
+      },
+      async getAlarm() {
+        return alarmMs;
+      },
+      async setAlarm(scheduledTime: number | Date) {
+        alarmMs =
+          scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+      }
+    };
+
+    const doInstance = new ReplayGuardDO({ storage });
+    const entry = { db, doInstance, getAlarmMs: () => alarmMs };
+    instances.set(shardName, entry);
+    return entry;
+  }
+
+  const namespace: DurableObjectNamespaceLike = {
+    idFromName(name: string) {
+      idFromNameCalls.push(name);
+      return name;
+    },
+    get(id: unknown) {
+      const shardName = String(id);
+      const { doInstance } = getOrCreate(shardName);
+      return {
+        fetch(input: RequestInfo | URL, init?: RequestInit) {
+          return doInstance.fetch(new Request(input, init));
+        }
+      };
+    }
+  };
+
+  return {
+    namespace,
+    getInstance: (shardName: string) => instances.get(shardName)?.doInstance,
+    getDb: (shardName: string) => instances.get(shardName)?.db,
+    getAlarmMs: (shardName: string) => instances.get(shardName)?.getAlarmMs() ?? null,
+    idFromNameCalls,
+    shardNames: () => Array.from(instances.keys())
   };
 }
 
@@ -707,12 +822,15 @@ test("6. SQLite UserQuotaDO enforces per-UID isolation, separate endpoint counte
   const tokenUserA = await fixtures.signUser("uid_quota_alpha");
   const tokenUserB = await fixtures.signUser("uid_quota_beta");
   const appCheckToken = await fixtures.signAppCheck();
+  const imgAppCheckToken = await fixtures.signAppCheck("quota-test-img-jti-1");
 
   const harness = createSqliteQuotaNamespace();
+  const replayHarness = createSqliteReplayGuardNamespace();
   const env: Env = {
     IP_BURST_LIMITER: createWindowRateLimiter(100),
     UID_BURST_LIMITER: createWindowRateLimiter(100),
     USER_QUOTA_DO: harness.namespace,
+    REPLAY_GUARD_DO: replayHarness.namespace,
     DAILY_QUOTA_SEARCH: "2",
     DAILY_QUOTA_IMAGE: "1",
     EXA_API_KEY: "exa_test_quota_key",
@@ -776,7 +894,7 @@ test("6. SQLite UserQuotaDO enforces per-UID isolation, separate endpoint counte
   assert.equal(a3Json.error, "daily_quota_exceeded");
 
   // Over-quota search did NOT affect User A's image quota
-  const aImg1 = await callProxy("/v1/proxy/image-search", tokenUserA, nowDay1);
+  const aImg1 = await callProxy("/v1/proxy/image-search", tokenUserA, nowDay1, imgAppCheckToken);
   assert.equal(aImg1.status, 200);
   assert.equal(aImg1.headers.get("X-Alpha-Remaining-Quota"), "0");
 
@@ -785,7 +903,7 @@ test("6. SQLite UserQuotaDO enforces per-UID isolation, separate endpoint counte
   assert.equal(b1.status, 200);
   assert.equal(b1.headers.get("X-Alpha-Remaining-Quota"), "1");
 
-  // Confirm SQLite count for User A search stays at 2 (rejected 3rd request did not increment)
+  // Confirm SQLite counts for User A: search=2, image_search=1, image=0 (separate keys)
   const dbA = harness.getDb("uid_quota_alpha");
   assert.ok(dbA);
   const countRow = dbA
@@ -794,6 +912,18 @@ test("6. SQLite UserQuotaDO enforces per-UID isolation, separate endpoint counte
     )
     .get("2025-12-18", "search") as { request_count: number };
   assert.equal(countRow.request_count, 2);
+  const imgSearchRow = dbA
+    .prepare(
+      `SELECT request_count FROM daily_usage WHERE utc_date = ? AND endpoint = ?`
+    )
+    .get("2025-12-18", "image_search") as { request_count: number };
+  assert.equal(imgSearchRow.request_count, 1);
+  const imgGenRow = dbA
+    .prepare(
+      `SELECT request_count FROM daily_usage WHERE utc_date = ? AND endpoint = ?`
+    )
+    .get("2025-12-18", "image") as { request_count: number } | undefined;
+  assert.equal(imgGenRow, undefined);
 
   // Advance clock across 00:00:00 UTC -> new UTC day resets quota cleanly
   const aDay2 = await callProxy("/v1/proxy/search", tokenUserA, nowDay2);
@@ -935,17 +1065,22 @@ test("7. Concurrent requests cannot exceed daily quota and DO/UID failures fail 
   assert.equal(throwingDo.status, 503);
 });
 
-test("8. Image endpoint blocks replayed App Check jti locally without leaking tokens and bounded cleanup prunes expired rows", async () => {
+test("8. Image-search blocks replayed App Check jti in sharded ReplayGuardDO without leaking tokens and prunes expired rows", async () => {
   const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
   const fixtures = await createAuthFixtures(nowSec);
   const authToken = await fixtures.signUser("uid_replay_user");
   const limitedUseAc = await fixtures.signAppCheck("raw-jti-secret-value-1");
+  const expectedJtiHash = await sha256Hex("raw-jti-secret-value-1");
+  const expectedShardName = getReplayShardName(expectedJtiHash);
   const harness = createSqliteQuotaNamespace();
+  const replayHarness = createSqliteReplayGuardNamespace();
 
   const env: Env = {
     IP_BURST_LIMITER: createWindowRateLimiter(100),
     UID_BURST_LIMITER: createWindowRateLimiter(100),
     USER_QUOTA_DO: harness.namespace,
+    REPLAY_GUARD_DO: replayHarness.namespace,
+    DAILY_QUOTA_IMAGE_SEARCH: "5",
     DAILY_QUOTA_IMAGE: "5",
     DAILY_QUOTA_SEARCH: "5",
     EXA_API_KEY: "exa_test_replay_key",
@@ -995,7 +1130,7 @@ test("8. Image endpoint blocks replayed App Check jti locally without leaking to
   assert.equal(search1.status, 200);
   assert.equal(search2.status, 200);
 
-  // Active image-search endpoint records hashed jti once and blocks second reuse with 403
+  // Active image-search endpoint records hashed jti once in ReplayGuardDO and blocks second reuse with 403
   const img1 = await handleWorkerRequest(
     new Request("https://worker.local/v1/proxy/image-search", {
       method: "POST",
@@ -1033,50 +1168,57 @@ test("8. Image endpoint blocks replayed App Check jti locally without leaking to
   assert.equal(replayBody.includes(authToken), false);
   assert.equal(replayBody.includes(limitedUseAc), false);
 
-  // Verify SQLite only stores hashed jti (never raw jti) and bounded cleanup prunes expired rows
+  // Verify ReplayGuardDO shard only stores hashed jti (never raw jti) under scope "image_search"
+  const replayDb = replayHarness.getDb(expectedShardName);
+  const replayDo = replayHarness.getInstance(expectedShardName);
+  assert.ok(replayDb);
+  assert.ok(replayDo);
+
+  const replayRows = replayDb
+    .prepare(`SELECT scope, token_id_hash, expires_at FROM replay_tokens`)
+    .all() as Array<{ scope: string; token_id_hash: string; expires_at: number }>;
+  assert.equal(replayRows.length, 1);
+  assert.equal(replayRows[0].scope, "image_search");
+  assert.equal(replayRows[0].token_id_hash, expectedJtiHash);
+  assert.equal(replayRows[0].token_id_hash.includes("raw-jti-secret-value-1"), false);
+
+  // Insert an expired replay row in ReplayGuardDO shard and an old daily_usage row in UserQuotaDO
+  replayDb.prepare(
+    `INSERT INTO replay_tokens (scope, token_id_hash, expires_at) VALUES (?, ?, ?)`
+  ).run("image_search", "expired-hash-row", nowSec - 10);
+
+  const replayCleanup = replayDo.runBoundedCleanup(nowSec);
+  assert.equal(replayCleanup.deletedReplay, 1);
+  assert.equal(replayCleanup.hasMoreExpired, false);
+  assert.equal(replayCleanup.nextReplayExpirySeconds, nowSec + 3600);
+
+  const remainingReplay = replayDb
+    .prepare(`SELECT token_id_hash FROM replay_tokens`)
+    .all() as Array<{ token_id_hash: string }>;
+  assert.equal(remainingReplay.length, 1);
+  assert.equal(remainingReplay[0].token_id_hash, expectedJtiHash);
+
   const db = harness.getDb("uid_replay_user");
   const doInstance = harness.getInstance("uid_replay_user");
   assert.ok(db);
   assert.ok(doInstance);
-
-  const replayRows = db
-    .prepare(`SELECT token_id_hash, expires_at FROM replay_tokens`)
-    .all() as Array<{ token_id_hash: string; expires_at: number }>;
-  assert.equal(replayRows.length, 1);
-  assert.equal(replayRows[0].token_id_hash.includes("raw-jti-secret-value-1"), false);
-  assert.equal(/^[0-9a-f]{64}$/.test(replayRows[0].token_id_hash), true);
-
-  // Insert an old daily_usage row (> 7 days old) and an expired replay row; keep current row active
   db.prepare(
     `INSERT INTO daily_usage (utc_date, endpoint, request_count, updated_at) VALUES (?, ?, ?, ?)`
   ).run("2025-12-01", "search", 10, nowSec - 17 * 86_400);
-  db.prepare(
-    `INSERT INTO replay_tokens (token_id_hash, endpoint, expires_at) VALUES (?, ?, ?)`
-  ).run("expired-hash-row", "image", nowSec - 10);
 
-  const cleanupResult = doInstance.runBoundedCleanup(nowSec);
-  assert.equal(cleanupResult.deletedReplay, 1);
-  assert.equal(cleanupResult.deletedUsage, 1);
-  assert.equal(cleanupResult.deletedDebits, 0);
-  assert.equal(cleanupResult.hasMoreExpired, false);
-  assert.equal(cleanupResult.nextReplayExpirySeconds, nowSec + 3600);
+  const quotaCleanup = doInstance.runBoundedCleanup(nowSec);
+  assert.equal(quotaCleanup.deletedUsage, 1);
+  assert.equal(quotaCleanup.deletedDebits, 0);
 
-  const remainingReplay = db
-    .prepare(`SELECT token_id_hash FROM replay_tokens`)
-    .all() as Array<{ token_id_hash: string }>;
-  assert.equal(remainingReplay.length, 1);
-  assert.equal(remainingReplay[0].token_id_hash, replayRows[0].token_id_hash);
-
-  const oldUsage = db
-    .prepare(`SELECT * FROM daily_usage WHERE utc_date = ?`)
-    .all("2025-12-01");
-  assert.equal(oldUsage.length, 0);
-
-  // Current day's image count stays at 1 (replay did not increment)
-  const currentImgUsage = db
+  // Current day's image_search count stays at 1 (replay did not increment) and image stays 0
+  const currentImgSearchUsage = db
     .prepare(`SELECT request_count FROM daily_usage WHERE utc_date = ? AND endpoint = ?`)
-    .get("2025-12-18", "image") as { request_count: number };
-  assert.equal(currentImgUsage.request_count, 1);
+    .get("2025-12-18", "image_search") as { request_count: number };
+  assert.equal(currentImgSearchUsage.request_count, 1);
+  const currentImgGenUsage = db
+    .prepare(`SELECT request_count FROM daily_usage WHERE utc_date = ? AND endpoint = ?`)
+    .get("2025-12-18", "image");
+  assert.equal(currentImgGenUsage, undefined);
 });
 
 test("9. Schema rollback latch fix allows safe retry after a failed first transaction", async () => {
@@ -1258,18 +1400,18 @@ test("10. Direct alarm() cleanup handles >200 expired rows, exact counts, empty 
     insDebit.run(`old_debit_${i}`, "2025-12-01", "search", "debited", nowSec - 10);
   }
 
-  // First direct alarm() batch deletes at most 200 per table and reschedules continuation
+  // First direct cleanup batch deletes at most 200 per table and reschedules continuation
   const alarmsBeforeBatch1 = scheduledAlarms.length;
-  const batch1 = await doInstance.alarm(nowSec);
+  const batch1 = await doInstance.runScheduledCleanup(nowSec);
   assert.equal(batch1.deletedReplay, 200);
   assert.equal(batch1.deletedUsage, 200);
   assert.equal(batch1.deletedDebits, 10);
   assert.equal(batch1.hasMoreExpired, true);
   assert.equal(scheduledAlarms.length, alarmsBeforeBatch1 + 1);
 
-  // Second direct alarm() deletes remaining 50 replay + 5 usage and stops rescheduling (no future rows)
+  // Second direct cleanup deletes remaining 50 replay + 5 usage and stops rescheduling (no future rows)
   const alarmsBeforeBatch2 = scheduledAlarms.length;
-  const batch2 = await doInstance.alarm(nowSec);
+  const batch2 = await doInstance.runScheduledCleanup(nowSec);
   assert.equal(batch2.deletedReplay, 50);
   assert.equal(batch2.deletedUsage, 5);
   assert.equal(batch2.deletedDebits, 0);
@@ -1278,11 +1420,15 @@ test("10. Direct alarm() cleanup handles >200 expired rows, exact counts, empty 
   assert.equal(scheduledAlarms.length, alarmsBeforeBatch2);
 
   // Empty cleanup performs zero deletions and does NOT reschedule alarm endlessly
-  const emptyRun = await doInstance.alarm(nowSec);
+  const emptyRun = await doInstance.runScheduledCleanup(nowSec);
   assert.equal(emptyRun.deletedReplay, 0);
   assert.equal(emptyRun.deletedUsage, 0);
   assert.equal(emptyRun.deletedDebits, 0);
   assert.equal(emptyRun.hasMoreExpired, false);
+  assert.equal(scheduledAlarms.length, alarmsBeforeBatch2);
+
+  // Cloudflare runtime alarm(alarmInfo) entrypoint accepts standard alarmInfo object safely
+  await doInstance.alarm({ retryCount: 1, isRetry: true });
   assert.equal(scheduledAlarms.length, alarmsBeforeBatch2);
 
   // Image request with hashed jti schedules 1h alarm delay when unset
@@ -1306,33 +1452,56 @@ test("10. Direct alarm() cleanup handles >200 expired rows, exact counts, empty 
   assert.equal(alarmMs, nowSec * 1000 + DEFAULT_CLEANUP_ALARM_DELAY_MS);
 });
 
-test("11. Default daily limits (search 20, image 5) and invalid env quota fallbacks", () => {
-  assert.deepEqual(DEFAULT_DAILY_QUOTA_LIMITS, { search: 20, image: 5 });
-  assert.deepEqual(resolveDailyQuotaLimits({}), { search: 20, image: 5 });
+test("11. Default daily limits (search 20, image_search 5, image 5) and separated env quota fallbacks", () => {
+  assert.deepEqual(DEFAULT_DAILY_QUOTA_LIMITS, {
+    search: 20,
+    image_search: 5,
+    image: 5
+  });
+  assert.deepEqual(resolveDailyQuotaLimits({}), {
+    search: 20,
+    image_search: 5,
+    image: 5
+  });
   assert.deepEqual(
     resolveDailyQuotaLimits({
       DAILY_QUOTA_SEARCH: "0",
+      DAILY_QUOTA_IMAGE_SEARCH: "-5",
       DAILY_QUOTA_IMAGE: "-1"
     }),
-    { search: 20, image: 5 }
+    { search: 20, image_search: 5, image: 5 }
   );
   assert.deepEqual(
     resolveDailyQuotaLimits({
       DAILY_QUOTA_SEARCH: "abc",
+      DAILY_QUOTA_IMAGE_SEARCH: "99999",
       DAILY_QUOTA_IMAGE: "99999"
     }),
-    { search: 20, image: 5 }
+    { search: 20, image_search: 5, image: 5 }
   );
+  // DAILY_QUOTA_IMAGE_SEARCH falls back to valid DAILY_QUOTA_IMAGE when omitted
   assert.deepEqual(
     resolveDailyQuotaLimits(
       { DAILY_QUOTA_SEARCH: "12", DAILY_QUOTA_IMAGE: "3" },
       { search: Number.NaN, image: 0 }
     ),
-    { search: 12, image: 3 }
+    { search: 12, image_search: 3, image: 3 }
+  );
+  // Independent DAILY_QUOTA_IMAGE_SEARCH separates image-search quota from image-generation quota
+  assert.deepEqual(
+    resolveDailyQuotaLimits(
+      {
+        DAILY_QUOTA_SEARCH: "12",
+        DAILY_QUOTA_IMAGE_SEARCH: "9",
+        DAILY_QUOTA_IMAGE: "3"
+      },
+      { image_search: 15 }
+    ),
+    { search: 12, image_search: 15, image: 3 }
   );
 });
 
-test("12. Missing jti allows image calls without replay protection; per-UID replay isolates uidA vs uidB", async () => {
+test("12. Protected image endpoints reject missing jti while sharded ReplayGuardDO blocks cross-UID jti reuse", async () => {
   const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
   const fixtures = await createAuthFixtures(nowSec);
   const tokenA = await fixtures.signUser("uid_cross_a");
@@ -1340,12 +1509,21 @@ test("12. Missing jti allows image calls without replay protection; per-UID repl
   const standardAcNoJti = await fixtures.signAppCheck();
   const limitedAcWithJti = await fixtures.signAppCheck("shared-jti-cross-uid");
   const harness = createSqliteQuotaNamespace();
+  const replayHarness = createSqliteReplayGuardNamespace();
 
   const env: Env = {
     IP_BURST_LIMITER: createWindowRateLimiter(100),
     UID_BURST_LIMITER: createWindowRateLimiter(100),
     USER_QUOTA_DO: harness.namespace,
-    WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)"
+    REPLAY_GUARD_DO: replayHarness.namespace,
+    WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)",
+    AI: {
+      async run() {
+        return {
+          image: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString("base64")
+        };
+      }
+    }
   };
   const wikiOkFetch = (async () =>
     new Response(JSON.stringify({ query: { pages: [] } }), {
@@ -1353,26 +1531,42 @@ test("12. Missing jti allows image calls without replay protection; per-UID repl
       headers: { "Content-Type": "application/json" }
     })) as typeof fetch;
 
-  // Standard App Check token without jti can be used repeatedly on /v1/proxy/image-search (no replay protection)
-  for (let i = 0; i < 2; i++) {
-    const res = await handleWorkerRequest(
-      new Request("https://worker.local/v1/proxy/image-search", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${tokenA}`,
-          [APP_CHECK_HEADER_NAME]: standardAcNoJti,
-          "Content-Type": "application/json",
-          "CF-Connecting-IP": "198.51.100.90"
-        },
-        body: JSON.stringify({ query: `no-jti-${i}` })
-      }),
-      { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
-    );
-    assert.equal(res.status, 200);
-  }
+  // Standard App Check token without jti is REJECTED on /v1/proxy/image-search and /v1/proxy/image
+  const missingJtiImgSearch = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/image-search", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        [APP_CHECK_HEADER_NAME]: standardAcNoJti,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.90"
+      },
+      body: JSON.stringify({ query: "no-jti" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
+  );
+  assert.equal(missingJtiImgSearch.status, 403);
+  assert.deepEqual(await missingJtiImgSearch.json(), { error: "app_check_limited_use_required" });
 
-  // Limited-use jti works once on uidA, is blocked on second use by uidA (403),
-  // and IS still usable once on uidB (documents per-UID isolation, not global consume: true).
+  const missingJtiImgGen = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/image", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        [APP_CHECK_HEADER_NAME]: standardAcNoJti,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.90"
+      },
+      body: JSON.stringify({ prompt: "no-jti" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec }
+  );
+  assert.equal(missingJtiImgGen.status, 403);
+  assert.deepEqual(await missingJtiImgGen.json(), { error: "app_check_limited_use_required" });
+  assert.equal(harness.getDb("uid_cross_a"), undefined);
+
+  // Limited-use jti works once on uidA (200), is blocked on reuse by uidA (403),
+  // AND is blocked cross-UID on uidB (403) without debiting uidB's quota.
   const aFirst = await handleWorkerRequest(
     new Request("https://worker.local/v1/proxy/image-search", {
       method: "POST",
@@ -1402,6 +1596,7 @@ test("12. Missing jti allows image calls without replay protection; per-UID repl
     { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
   );
   assert.equal(aSecond.status, 403);
+  assert.deepEqual(await aSecond.json(), { error: "app_check_replay_detected" });
 
   const bFirst = await handleWorkerRequest(
     new Request("https://worker.local/v1/proxy/image-search", {
@@ -1416,7 +1611,9 @@ test("12. Missing jti allows image calls without replay protection; per-UID repl
     }),
     { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
   );
-  assert.equal(bFirst.status, 200);
+  assert.equal(bFirst.status, 403);
+  assert.deepEqual(await bFirst.json(), { error: "app_check_replay_detected" });
+  assert.equal(harness.getDb("uid_cross_b"), undefined);
 });
 
 test("13. Positive/negative Origin allowlist, invalid client IPs, duplicate security headers, unknown paths, and lying Content-Length", async () => {
@@ -2065,3 +2262,887 @@ test("18. validateProtectedProxyRequest bounds reader.cancel() on oversized and 
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("19. validateProtectedProxyRequest enforces bounded wall-clock timeout on stalled and slow-drip request streams", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    // A. Stalled stream aborts at wall-clock timeout, returns 408 request_timeout, and cancels stream
+    let stalledCancelled = false;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        stalledCancelled = true;
+        return new Promise<void>(() => {});
+      }
+    });
+    const t0 = Date.now();
+    const stalledRes = await validateProtectedProxyRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: stalledStream,
+        duplex: "half"
+      } as RequestInit),
+      { bodyReadTimeoutMs: 40 }
+    );
+    assert.deepEqual(stalledRes, {
+      ok: false,
+      status: 408,
+      error: "request_timeout"
+    });
+    assert.equal(stalledCancelled, true);
+    assert.equal(Date.now() - t0 < 1000, true);
+
+    // B. Slow-drip stream cannot defeat wall-clock timeout by emitting periodic bytes
+    let dripCancelled = false;
+    let dripTimer: ReturnType<typeof setTimeout> | undefined;
+    const slowDripStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const pushNext = () => {
+          try {
+            controller.enqueue(new TextEncoder().encode(" "));
+            dripTimer = setTimeout(pushNext, 15);
+          } catch {
+            // Stream already closed/cancelled
+          }
+        };
+        controller.enqueue(new TextEncoder().encode('{"query":"hi"'));
+        dripTimer = setTimeout(pushNext, 15);
+      },
+      cancel() {
+        dripCancelled = true;
+        if (dripTimer !== undefined) {
+          clearTimeout(dripTimer);
+        }
+        return Promise.reject(new Error("late_cancel_rejection"));
+      }
+    });
+    const t1 = Date.now();
+    const dripRes = await validateProtectedProxyRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: slowDripStream,
+        duplex: "half"
+      } as RequestInit),
+      { bodyReadTimeoutMs: 45 }
+    );
+    assert.deepEqual(dripRes, {
+      ok: false,
+      status: 408,
+      error: "request_timeout"
+    });
+    assert.equal(dripCancelled, true);
+    assert.equal(Date.now() - t1 < 1000, true);
+
+    // C. handleWorkerRequest surfaces HTTP 408 request_timeout before IP limiter or Auth
+    let ipLimiterCalled = false;
+    const workerStream = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {}
+    });
+    const workerRes = await handleWorkerRequest(
+      new Request("https://worker.local/v1/proxy/search", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.44"
+        },
+        body: workerStream,
+        duplex: "half"
+      } as RequestInit),
+      {
+        guardConfig: { bodyReadTimeoutMs: 30 },
+        env: {
+          IP_BURST_LIMITER: {
+            limit: async () => {
+              ipLimiterCalled = true;
+              return { success: true };
+            }
+          }
+        }
+      }
+    );
+    assert.equal(workerRes.status, 408);
+    assert.deepEqual(await workerRes.json(), { error: "request_timeout" });
+    assert.equal(ipLimiterCalled, false);
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("20. validateProtectedProxyRequest clears body timer on fast reads and clamps invalid bodyReadTimeoutMs", async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const cases: Array<{ readonly input: number | undefined; readonly expected: number }> = [
+    { input: undefined, expected: 5000 },
+    { input: Number.NaN, expected: 5000 },
+    { input: Number.POSITIVE_INFINITY, expected: 5000 },
+    { input: 0, expected: 5000 },
+    { input: -100, expected: 5000 },
+    { input: 1, expected: 10 },
+    { input: 999_999, expected: 15_000 }
+  ];
+
+  for (const tc of cases) {
+    const delays: number[] = [];
+    let cleared = 0;
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      delays.push(typeof delay === "number" ? delay : 0);
+      return realSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      cleared++;
+      realClearTimeout(id);
+    }) as typeof clearTimeout;
+    try {
+      const res = await validateProtectedProxyRequest(
+        new Request("https://worker.local/v1/proxy/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: "hello" })
+        }),
+        { bodyReadTimeoutMs: tc.input }
+      );
+      assert.equal(res.ok, true);
+      assert.equal(delays[0], tc.expected, `input=${String(tc.input)}`);
+      assert.equal(cleared >= 1, true);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
+  }
+});
+
+test("21. ReplayGuardDO enforces unified global token_id_hash across endpoints, migrates legacy PKs, and keeps quotas separated", async () => {
+  assert.equal(ExportedReplayGuardDO, ReplayGuardDO);
+  assert.equal(REPLAY_GUARD_SHARD_COUNT, 16);
+
+  const seenShards = new Set<string>();
+  const hexDigits = "0123456789abcdef";
+  for (let i = 0; i < hexDigits.length; i++) {
+    const ch = hexDigits[i];
+    const hash = `${ch}${"a".repeat(63)}`;
+    assert.equal(getReplayShardIndex(hash), i);
+    const shardName = getReplayShardName(hash);
+    assert.equal(shardName, `replay-shard:${ch}`);
+    seenShards.add(shardName);
+  }
+  assert.equal(seenShards.size, 16);
+  assert.throws(() => getReplayShardName("not-a-sha256-hash"), /invalid_jti_hash/);
+
+  const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
+  const replayHarness = createSqliteReplayGuardNamespace();
+  const sharedHash = await sha256Hex("unified-replay-jti-1");
+  const reverseHash = await sha256Hex("unified-replay-jti-2");
+
+  // Unified global token_id_hash blocks cross-endpoint replay in BOTH directions
+  // (image_search -> image AND image -> image_search) inside the deterministic shard.
+  const imgSearchFirst = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image_search",
+    jtiHash: sharedHash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.deepEqual(imgSearchFirst, { ok: true });
+
+  const imgSearchDup = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image_search",
+    jtiHash: sharedHash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.deepEqual(imgSearchDup, {
+    ok: false,
+    status: 403,
+    error: "app_check_replay_detected"
+  });
+
+  const crossEndpointImgGen = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image",
+    jtiHash: sharedHash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.deepEqual(crossEndpointImgGen, {
+    ok: false,
+    status: 403,
+    error: "app_check_replay_detected"
+  });
+
+  const imgGenFirst = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image",
+    jtiHash: reverseHash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.deepEqual(imgGenFirst, { ok: true });
+
+  const crossEndpointImgSearch = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image_search",
+    jtiHash: reverseHash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.deepEqual(crossEndpointImgSearch, {
+    ok: false,
+    status: 403,
+    error: "app_check_replay_detected"
+  });
+
+  // Verify safe in-place migration of legacy composite (scope, token_id_hash) SQLite table
+  const legacyDb = new DatabaseSync(":memory:");
+  legacyDb.exec(`
+    CREATE TABLE replay_tokens (
+      scope TEXT NOT NULL,
+      token_id_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      PRIMARY KEY (scope, token_id_hash)
+    );
+    CREATE INDEX idx_replay_guard_expires ON replay_tokens(expires_at);
+  `);
+  const legacyHash = await sha256Hex("legacy-composite-row");
+  legacyDb.prepare(`INSERT INTO replay_tokens (scope, token_id_hash, expires_at) VALUES (?, ?, ?)`).run(
+    "image_search",
+    legacyHash,
+    nowSec + 120
+  );
+  legacyDb.prepare(`INSERT INTO replay_tokens (scope, token_id_hash, expires_at) VALUES (?, ?, ?)`).run(
+    "image",
+    legacyHash,
+    nowSec + 450
+  );
+  const legacyDo = new ReplayGuardDO({
+    storage: {
+      sql: {
+        exec(query: string, ...bindings: unknown[]) {
+          const trimmed = query.trim();
+          const stmt = legacyDb.prepare(trimmed);
+          const params = bindings.map((v) =>
+            v === undefined ? null : (v as string | number | bigint | Uint8Array | null)
+          );
+          if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+            return { toArray: () => stmt.all(...params) as Array<Record<string, unknown>> };
+          }
+          stmt.run(...params);
+          return { toArray: () => [] };
+        }
+      },
+      transactionSync<T>(closure: () => T): T {
+        legacyDb.exec("BEGIN IMMEDIATE");
+        try {
+          const r = closure();
+          legacyDb.exec("COMMIT");
+          return r;
+        } catch (err) {
+          legacyDb.exec("ROLLBACK");
+          throw err;
+        }
+      }
+    }
+  });
+  const migratedBlocked = legacyDo.checkAndConsume({
+    scope: "image",
+    jtiHash: legacyHash,
+    expiresAt: nowSec + 500,
+    nowSeconds: nowSec
+  });
+  assert.deepEqual(migratedBlocked, {
+    ok: false,
+    status: 403,
+    error: "app_check_replay_detected"
+  });
+  const migratedRow = legacyDb
+    .prepare(`SELECT token_id_hash, expires_at FROM replay_tokens WHERE token_id_hash = ?`)
+    .get(legacyHash) as { token_id_hash: string; expires_at: number };
+  assert.equal(migratedRow.expires_at, nowSec + 450);
+
+  // Worker rejects cross-endpoint jti replay over HTTP before quota debit AND preserves separate quotas
+  const fixtures = await createAuthFixtures(nowSec);
+  const authToken = await fixtures.signUser("uid_sep_quota");
+  const quotaHarness = createSqliteQuotaNamespace();
+  const sampleJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString("base64");
+  const env: Env = {
+    IP_BURST_LIMITER: createWindowRateLimiter(100),
+    UID_BURST_LIMITER: createWindowRateLimiter(100),
+    USER_QUOTA_DO: quotaHarness.namespace,
+    REPLAY_GUARD_DO: replayHarness.namespace,
+    DAILY_QUOTA_IMAGE_SEARCH: "2",
+    DAILY_QUOTA_IMAGE: "1",
+    WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)",
+    AI: {
+      async run() {
+        return { image: sampleJpegB64 };
+      }
+    }
+  };
+  const wikiOkFetch = (async () =>
+    new Response(JSON.stringify({ query: { pages: [] } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    })) as typeof fetch;
+
+  const jti1 = await fixtures.signAppCheck("sep-img-jti-1");
+  const jti2 = await fixtures.signAppCheck("sep-img-jti-2");
+  const jti3 = await fixtures.signAppCheck("sep-img-jti-3");
+  const jtiGen1 = await fixtures.signAppCheck("sep-gen-jti-1");
+
+  const s1 = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/image-search", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        [APP_CHECK_HEADER_NAME]: jti1,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.120"
+      },
+      body: JSON.stringify({ query: "q1" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
+  );
+
+  // Disabled /v1/proxy/image with fresh jti returns 501 disabled BEFORE ReplayGuardDO and BEFORE UserQuotaDO.
+  const disabledImgGenRes = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/image", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        [APP_CHECK_HEADER_NAME]: jtiGen1,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.120"
+      },
+      body: JSON.stringify({ prompt: "sunset" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec }
+  );
+  assert.equal(disabledImgGenRes.status, 501);
+  assert.equal(((await disabledImgGenRes.json()) as { status: string }).status, "disabled");
+
+  // Because 501 disabled short-circuited before ReplayGuardDO, jtiGen1 can still be redeemed once on /v1/proxy/image-search!
+  const s2 = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/image-search", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        [APP_CHECK_HEADER_NAME]: jtiGen1,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.120"
+      },
+      body: JSON.stringify({ query: "q2" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
+  );
+  const s3 = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/image-search", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        [APP_CHECK_HEADER_NAME]: jti3,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.120"
+      },
+      body: JSON.stringify({ query: "q3" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: wikiOkFetch }
+  );
+  assert.equal(s1.status, 200);
+  assert.equal(s1.headers.get("X-Alpha-Remaining-Quota"), "1");
+  assert.equal(s2.status, 200);
+  assert.equal(s2.headers.get("X-Alpha-Remaining-Quota"), "0");
+  assert.equal(s3.status, 429);
+
+  // Direct ReplayGuardDO + UserQuotaDO bucket isolation verification across endpoints:
+  // Exhausted image_search quota does NOT block separate `image` bucket, and consumed `jti2` is rejected across scopes.
+  const jti2Hash = await sha256Hex("sep-img-jti-2");
+  const rgConsume = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image_search",
+    jtiHash: jti2Hash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.equal(rgConsume.ok, true);
+  const rgCrossScope = await checkAndConsumeGlobalReplay(replayHarness.namespace, {
+    scope: "image",
+    jtiHash: jti2Hash,
+    expiresAt: nowSec + 300,
+    nowSeconds: nowSec
+  });
+  assert.equal(rgCrossScope.ok, false);
+  if (!rgCrossScope.ok) {
+    assert.equal(rgCrossScope.error, "app_check_replay_detected");
+  }
+
+  const quotaOk = await checkAndConsumeDailyQuota(quotaHarness.namespace, "uid_sep_quotas", {
+    endpoint: "image",
+    limit: 1,
+    nowSeconds: nowSec,
+    debitId: "sep-img-debit-1"
+  });
+  assert.equal(quotaOk.ok, true);
+  const quotaExceeded = await checkAndConsumeDailyQuota(quotaHarness.namespace, "uid_sep_quotas", {
+    endpoint: "image",
+    limit: 1,
+    nowSeconds: nowSec,
+    debitId: "sep-img-debit-2"
+  });
+  assert.equal(quotaExceeded.ok, false);
+  if (!quotaExceeded.ok) {
+    assert.equal(quotaExceeded.status, 429);
+  }
+});
+
+test("22. Concurrent duplicate App Check jti requests across different UIDs atomically permit strictly one", async () => {
+  const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
+  const fixtures = await createAuthFixtures(nowSec);
+  const uids = [
+    "uid_conc_1",
+    "uid_conc_2",
+    "uid_conc_3",
+    "uid_conc_4",
+    "uid_conc_5"
+  ];
+  const userTokens = await Promise.all(uids.map((uid) => fixtures.signUser(uid)));
+  const sharedJtiAc = await fixtures.signAppCheck("concurrent-cross-uid-jti-1");
+  const quotaHarness = createSqliteQuotaNamespace();
+  const replayHarness = createSqliteReplayGuardNamespace();
+
+  let upstreamCalls = 0;
+  const wikiOkFetch = (async () => {
+    upstreamCalls += 1;
+    return new Response(JSON.stringify({ query: { pages: [] } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  const env: Env = {
+    IP_BURST_LIMITER: createWindowRateLimiter(100),
+    UID_BURST_LIMITER: createWindowRateLimiter(100),
+    USER_QUOTA_DO: quotaHarness.namespace,
+    REPLAY_GUARD_DO: replayHarness.namespace,
+    DAILY_QUOTA_IMAGE_SEARCH: "5",
+    WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)"
+  };
+
+  // Fire 10 concurrent requests across 5 distinct UIDs (2 per UID) with the same jti
+  const responses = await Promise.all(
+    Array.from({ length: 10 }, (_, idx) =>
+      handleWorkerRequest(
+        new Request("https://worker.local/v1/proxy/image-search", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${userTokens[idx % userTokens.length]}`,
+            [APP_CHECK_HEADER_NAME]: sharedJtiAc,
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": `198.51.100.${10 + idx}`
+          },
+          body: JSON.stringify({ query: `concurrent-${idx}` })
+        }),
+        {
+          env,
+          auth: fixtures.authOpts,
+          appCheck: fixtures.appCheckOpts,
+          nowSeconds: nowSec,
+          providerFetchFn: wikiOkFetch
+        }
+      )
+    )
+  );
+
+  const okResponses = responses.filter((r) => r.status === 200);
+  const replayBlocked = responses.filter((r) => r.status === 403);
+  assert.equal(okResponses.length, 1);
+  assert.equal(replayBlocked.length, 9);
+  assert.equal(upstreamCalls, 1);
+
+  for (const blocked of replayBlocked) {
+    assert.deepEqual(await blocked.json(), { error: "app_check_replay_detected" });
+  }
+
+  // Strictly one UID received a quota debit; all other UIDs had zero DB state created
+  let debitedUidCount = 0;
+  for (const uid of uids) {
+    const db = quotaHarness.getDb(uid);
+    if (db) {
+      debitedUidCount += 1;
+      const row = db
+        .prepare(`SELECT request_count FROM daily_usage WHERE endpoint = ?`)
+        .get("image_search") as { request_count: number };
+      assert.equal(row.request_count, 1);
+    }
+  }
+  assert.equal(debitedUidCount, 1);
+});
+
+test("23. ReplayGuardDO alarm() cleans expired tokens in bounded 200-row batches, retries on schema rollback, and stops when empty", async () => {
+  const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
+  const db = new DatabaseSync(":memory:");
+  let shouldFailOnce = true;
+  let throwOnSetAlarm = false;
+  let alarmMs: number | null = null;
+  const scheduledAlarms: number[] = [];
+
+  const sql: SqlStorageLike = {
+    exec(query: string, ...bindings: unknown[]) {
+      const trimmed = query.trim();
+      const stmt = db.prepare(trimmed);
+      const normalized = bindings.map((v) =>
+        v === undefined ? null : (v as string | number | bigint | Uint8Array | null)
+      );
+      if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+        return { toArray: () => stmt.all(...normalized) as Array<Record<string, unknown>> };
+      }
+      stmt.run(...normalized);
+      return { toArray: () => [] };
+    }
+  };
+
+  const storage: DurableObjectStorageLike = {
+    sql,
+    transactionSync<T>(closure: () => T): T {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = closure();
+        if (shouldFailOnce) {
+          shouldFailOnce = false;
+          throw new Error("Simulated mid-tx failure");
+        }
+        db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+    },
+    async getAlarm() {
+      return alarmMs;
+    },
+    async setAlarm(time: number | Date) {
+      if (throwOnSetAlarm) {
+        throw new Error("Alarm write failed");
+      }
+      const ms = time instanceof Date ? time.getTime() : time;
+      alarmMs = ms;
+      scheduledAlarms.push(ms);
+    }
+  };
+
+  const doInstance = new ReplayGuardDO({ storage });
+  const testHash = await sha256Hex("alarm-cleanup-test-jti");
+
+  // First transaction fails mid-init -> rolls back DDL and returns 503
+  assert.deepEqual(
+    doInstance.checkAndConsume({
+      scope: "image_search",
+      jtiHash: testHash,
+      expiresAt: nowSec + 500,
+      nowSeconds: nowSec
+    }),
+    { ok: false, status: 503, error: "replay_guard_unavailable" }
+  );
+  assert.equal(
+    db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'replay_tokens'`).all().length,
+    0
+  );
+
+  // Retry succeeds cleanly and alarm scheduling failure does not fail fetch response
+  throwOnSetAlarm = true;
+  const okResp = await doInstance.fetch(
+    new Request("https://replay-guard-do.internal/check-and-consume-replay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        scope: "image_search",
+        jtiHash: testHash,
+        expiresAt: nowSec + 500,
+        nowSeconds: nowSec
+      })
+    })
+  );
+  assert.equal(okResp.status, 200);
+  throwOnSetAlarm = false;
+
+  // Insert 250 expired rows + 1 future row at nowSec + 900
+  const insertStmt = db.prepare(
+    `INSERT INTO replay_tokens (scope, token_id_hash, expires_at) VALUES (?, ?, ?)`
+  );
+  for (let i = 0; i < 250; i++) {
+    insertStmt.run("image_search", `${i.toString(16).padStart(64, "0")}`, nowSec - 10);
+  }
+  insertStmt.run("image", `${"f".repeat(64)}`, nowSec + 900);
+
+  // First cleanup deletes bounded batch of 200 and schedules 60s continuation
+  const alarmsBeforeBatch1 = scheduledAlarms.length;
+  const batch1 = await doInstance.runScheduledCleanup(nowSec);
+  assert.equal(batch1.deletedReplay, 200);
+  assert.equal(batch1.hasMoreExpired, true);
+  assert.equal(batch1.nextReplayExpirySeconds, nowSec + 500);
+  assert.equal(scheduledAlarms.length, alarmsBeforeBatch1 + 1);
+  assert.equal(alarmMs, nowSec * 1000 + DEFAULT_REPLAY_CLEANUP_CONTINUATION_DELAY_MS);
+
+  // Second cleanup deletes remaining 50 and schedules single wakeup at earliest active expiry (nowSec + 501)
+  const alarmsBeforeBatch2 = scheduledAlarms.length;
+  const batch2 = await doInstance.runScheduledCleanup(nowSec);
+  assert.equal(batch2.deletedReplay, 50);
+  assert.equal(batch2.hasMoreExpired, false);
+  assert.equal(batch2.nextReplayExpirySeconds, nowSec + 500);
+  assert.equal(scheduledAlarms.length, alarmsBeforeBatch2 + 1);
+  assert.equal(alarmMs, (nowSec + 501) * 1000);
+
+  // After all tokens expire, cleanup deletes remaining 2 rows and schedules NO further alarms
+  const alarmsBeforeBatch3 = scheduledAlarms.length;
+  const batch3 = await doInstance.runScheduledCleanup(nowSec + 1000);
+  assert.equal(batch3.deletedReplay, 2);
+  assert.equal(batch3.hasMoreExpired, false);
+  assert.equal(batch3.nextReplayExpirySeconds, null);
+  assert.equal(scheduledAlarms.length, alarmsBeforeBatch3);
+
+  // Cloudflare runtime alarm(alarmInfo) entrypoint executes cleanly on empty shard without rescheduling
+  await doInstance.alarm({ retryCount: 0, isRetry: false });
+  assert.equal(scheduledAlarms.length, alarmsBeforeBatch3);
+
+  // Verify initial alarm delay clamps cleanly within [60s, 1h] when unset
+  alarmMs = null;
+  const longLivedHash = await sha256Hex("long-lived-jti");
+  const longResp = await doInstance.fetch(
+    new Request("https://replay-guard-do.internal/check-and-consume-replay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        scope: "image_search",
+        jtiHash: longLivedHash,
+        expiresAt: nowSec + 7200,
+        nowSeconds: nowSec
+      })
+    })
+  );
+  assert.equal(longResp.status, 200);
+  assert.equal(alarmMs, nowSec * 1000 + DEFAULT_REPLAY_CLEANUP_ALARM_DELAY_MS);
+});
+
+test("24. Protected image endpoints reject standard App Check tokens (missing jti) while /v1/proxy/search still permits them", async () => {
+  const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
+  const fixtures = await createAuthFixtures(nowSec);
+  const authToken = await fixtures.signUser("uid_missing_jti_compat");
+  const standardAcNoJti = await fixtures.signAppCheck();
+  const quotaHarness = createSqliteQuotaNamespace();
+
+  const env: Env = {
+    IP_BURST_LIMITER: createWindowRateLimiter(100),
+    UID_BURST_LIMITER: createWindowRateLimiter(100),
+    USER_QUOTA_DO: quotaHarness.namespace,
+    EXA_API_KEY: "exa_compat_key",
+    WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)",
+    AI: {
+      async run() {
+        return {
+          image: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString("base64")
+        };
+      }
+    }
+  };
+  const okFetch = (async (input: RequestInfo | URL) => {
+    const u = String(input);
+    if (u.startsWith("https://commons.wikimedia.org/")) {
+      return new Response(JSON.stringify({ query: { pages: [] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  for (let i = 0; i < 2; i++) {
+    const imgRes = await handleWorkerRequest(
+      new Request("https://worker.local/v1/proxy/image-search", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          [APP_CHECK_HEADER_NAME]: standardAcNoJti,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.130"
+        },
+        body: JSON.stringify({ query: `compat-img-${i}` })
+      }),
+      { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: okFetch }
+    );
+    assert.equal(imgRes.status, 403);
+    assert.deepEqual(await imgRes.json(), { error: "app_check_limited_use_required" });
+
+    const genRes = await handleWorkerRequest(
+      new Request("https://worker.local/v1/proxy/image", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          [APP_CHECK_HEADER_NAME]: standardAcNoJti,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.130"
+        },
+        body: JSON.stringify({ prompt: `compat-gen-${i}` })
+      }),
+      { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec }
+    );
+    assert.equal(genRes.status, 403);
+    assert.deepEqual(await genRes.json(), { error: "app_check_limited_use_required" });
+  }
+
+  const searchRes = await handleWorkerRequest(
+    new Request("https://worker.local/v1/proxy/search", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        [APP_CHECK_HEADER_NAME]: standardAcNoJti,
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.130"
+      },
+      body: JSON.stringify({ query: "compat-search" })
+    }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, providerFetchFn: okFetch }
+  );
+  assert.equal(searchRes.status, 200);
+});
+
+test("25. ReplayGuardDO and UserQuotaDO errors fail closed (503) for protected high-cost operations without debiting quota", async () => {
+  const nowSec = Math.floor(Date.UTC(2025, 11, 18, 12, 0, 0) / 1000);
+  const fixtures = await createAuthFixtures(nowSec);
+  const authToken = await fixtures.signUser("uid_fail_closed");
+  const limitedJtiAc = await fixtures.signAppCheck("fail-closed-jti-1");
+  const standardNoJtiAc = await fixtures.signAppCheck();
+
+  let upstreamCalls = 0;
+  const neverCalledFetch = (async () => {
+    upstreamCalls += 1;
+    throw new Error("Upstream must never be called when DO fails closed");
+  }) as typeof fetch;
+
+  async function callImageSearch(env: Env, acJwt: string) {
+    return handleWorkerRequest(
+      new Request("https://worker.local/v1/proxy/image-search", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          [APP_CHECK_HEADER_NAME]: acJwt,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.140"
+        },
+        body: JSON.stringify({ query: "aurora" })
+      }),
+      {
+        env,
+        auth: fixtures.authOpts,
+        appCheck: fixtures.appCheckOpts,
+        nowSeconds: nowSec,
+        providerFetchFn: neverCalledFetch
+      }
+    );
+  }
+
+  // A. Missing REPLAY_GUARD_DO when jti is present on protected image-search -> 503 fail-closed, 0 quota debit
+  const quotaA = createSqliteQuotaNamespace();
+  const missingReplayRes = await callImageSearch(
+    {
+      IP_BURST_LIMITER: createWindowRateLimiter(100),
+      UID_BURST_LIMITER: createWindowRateLimiter(100),
+      USER_QUOTA_DO: quotaA.namespace,
+      WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)"
+    },
+    limitedJtiAc
+  );
+  assert.equal(missingReplayRes.status, 503);
+  assert.deepEqual(await missingReplayRes.json(), { error: "replay_guard_unavailable" });
+  assert.equal(quotaA.getDb("uid_fail_closed"), undefined);
+
+  // B. Throwing REPLAY_GUARD_DO -> 503 fail-closed, 0 quota debit
+  const quotaB = createSqliteQuotaNamespace();
+  const throwingReplayRes = await callImageSearch(
+    {
+      IP_BURST_LIMITER: createWindowRateLimiter(100),
+      UID_BURST_LIMITER: createWindowRateLimiter(100),
+      USER_QUOTA_DO: quotaB.namespace,
+      REPLAY_GUARD_DO: {
+        idFromName: (name) => name,
+        get: () => ({
+          fetch: async () => {
+            throw new Error("Replay DO unavailable");
+          }
+        })
+      },
+      WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)"
+    },
+    limitedJtiAc
+  );
+  assert.equal(throwingReplayRes.status, 503);
+  assert.deepEqual(await throwingReplayRes.json(), { error: "replay_guard_unavailable" });
+  assert.equal(quotaB.getDb("uid_fail_closed"), undefined);
+
+  // C. Malformed ReplayGuardDO HTTP/JSON responses -> 503 fail-closed, 0 quota debit
+  const malformedBodies: Array<() => Response> = [
+    () => new Response("not-json", { status: 200 }),
+    () => new Response(JSON.stringify({ ok: true }), { status: 500 }),
+    () =>
+      new Response(
+        JSON.stringify({ ok: false, status: 403, error: "app_check_replay_detected" }),
+        { status: 200 }
+      ),
+    () =>
+      new Response(
+        JSON.stringify({ ok: false, status: 418, error: "unexpected_status" }),
+        { status: 418 }
+      )
+  ];
+  for (const makeResp of malformedBodies) {
+    const quotaC = createSqliteQuotaNamespace();
+    const res = await callImageSearch(
+      {
+        IP_BURST_LIMITER: createWindowRateLimiter(100),
+        UID_BURST_LIMITER: createWindowRateLimiter(100),
+        USER_QUOTA_DO: quotaC.namespace,
+        REPLAY_GUARD_DO: {
+          idFromName: (name) => name,
+          get: () => ({ fetch: async () => makeResp() })
+        },
+        WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)"
+      },
+      limitedJtiAc
+    );
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { error: "replay_guard_unavailable" });
+    assert.equal(quotaC.getDb("uid_fail_closed"), undefined);
+  }
+
+  // D. Throwing USER_QUOTA_DO on protected image-search -> 503 fail-closed
+  const replayHarnessD = createSqliteReplayGuardNamespace();
+  const limitedJtiD = await fixtures.signAppCheck("fail-closed-quota-jti-d");
+  const throwingQuotaRes = await callImageSearch(
+    {
+      IP_BURST_LIMITER: createWindowRateLimiter(100),
+      UID_BURST_LIMITER: createWindowRateLimiter(100),
+      REPLAY_GUARD_DO: replayHarnessD.namespace,
+      USER_QUOTA_DO: {
+        idFromName: (name) => name,
+        get: () => ({
+          fetch: async () => {
+            throw new Error("Quota DO unavailable");
+          }
+        })
+      },
+      WIKIMEDIA_USER_AGENT: "AlphaAI/1.0 (https://alpha-ai.example.invalid; contact@example.invalid)"
+    },
+    limitedJtiD
+  );
+  assert.equal(throwingQuotaRes.status, 503);
+  assert.deepEqual(await throwingQuotaRes.json(), { error: "quota_unavailable" });
+  assert.equal(upstreamCalls, 0);
+});
+
+

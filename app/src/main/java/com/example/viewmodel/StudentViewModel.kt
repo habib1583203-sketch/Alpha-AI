@@ -41,7 +41,11 @@ class StudentViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private val repository: StudentRepository
-    private val aiService = StudentAiService(application)
+    private var aiService = StudentAiService(application)
+
+    internal fun setAiServiceForTesting(service: StudentAiService) {
+        aiService = service
+    }
 
     private val _userId = MutableStateFlow("local_user_1")
     val userId: StateFlow<String> = _userId.asStateFlow()
@@ -147,12 +151,17 @@ class StudentViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun selectTutorMode(mode: StudentTutorMode, subject: String? = null, starterPrompt: String? = null) {
+    fun selectTutorMode(
+        mode: StudentTutorMode,
+        subject: String? = null,
+        starterPrompt: String? = null,
+        dataSaving: Boolean = false
+    ) {
         _tutorMode.value = mode
         if (!subject.isNullOrBlank()) _selectedSubject.value = subject
         _tutorState.value = StudentOperationState.Idle
         if (!starterPrompt.isNullOrBlank()) {
-            sendTutorMessage(starterPrompt)
+            sendTutorMessage(starterPrompt, dataSaving = dataSaving)
         }
     }
 
@@ -750,13 +759,72 @@ class StudentViewModel(application: Application) : AndroidViewModel(application)
                 sendBookQuestion("Explain $target from '${book.fileName}' step by step in simple language. Mention page numbers/headings if visible, and clearly separate book content from additional examples.", dataSaving)
             }
             BookTutorAction.CHAPTER_SUMMARY -> {
-                analyzeSavedStudentFile(
-                    fileEntity = book,
-                    actionPrompt = "Create a clear, structured summary of ${focus.ifBlank { "this material" }} citing visible page numbers/headings, clearly distinguishing book facts from extra notes.",
-                    saveAsSummaryCache = true,
-                    saveAsNote = true
-                )
-                sendBookQuestion("Create a concise chapter summary for ${focus.ifBlank { "this uploaded material" }} with key bullet points.", dataSaving)
+                if (_bookOpState.value is StudentOperationState.Loading ||
+                    _bookOpState.value is StudentOperationState.Streaming
+                ) return
+                val summaryPrompt =
+                    "Create a clear, structured summary for ${focus.ifBlank { "this uploaded material" }} with key bullet points, citing visible page numbers or headings and distinguishing book facts from extra notes."
+                viewModelScope.launch {
+                    val payload = loadLocalPayload(book)
+                    if (payload == null) {
+                        _bookOpState.value = StudentOperationState.Error("Uploaded file could not be opened on this device.")
+                        return@launch
+                    }
+                    val history = _bookMessages.value.map { it.role to it.content }
+                    _bookMessages.value = _bookMessages.value + StudentTutorMessage(
+                        role = "user",
+                        content = summaryPrompt,
+                        attachmentName = if (focus.isNotBlank()) "${book.fileName} ($focus)" else book.fileName
+                    )
+                    _bookOpState.value = StudentOperationState.Loading
+                    try {
+                        var fullReply = ""
+                        val profile = studentProfile.value
+                        aiService.streamBookTutorResponse(
+                            bookTitle = book.fileName,
+                            chapterOrPageFocus = focus,
+                            prompt = summaryPrompt,
+                            history = history,
+                            profile = profile,
+                            bitmap = payload.bitmap,
+                            inlineBytes = payload.inlineBytes,
+                            mimeType = book.mimeType,
+                            textSnippet = payload.textSnippet,
+                            dataSaving = dataSaving
+                        ) { partial ->
+                            fullReply = partial
+                            _bookOpState.value = StudentOperationState.Streaming(partial)
+                        }
+                        if (payload.localPath != book.localPath) File(payload.localPath).delete()
+
+                        if (fullReply.isNotBlank()) {
+                            _bookMessages.value = _bookMessages.value + StudentTutorMessage(
+                                role = "assistant",
+                                content = fullReply
+                            )
+                            repository.updateFileCachedSummary(book.id, fullReply)
+                            repository.saveStudyNote(
+                                StudyNoteEntity(
+                                    userId = _userId.value,
+                                    subject = book.subject.ifBlank { _selectedSubject.value },
+                                    title = "Summary: ${book.fileName}",
+                                    noteType = NoteFormatType.SUMMARY.name,
+                                    language = profile.preferredLanguage,
+                                    content = fullReply,
+                                    sourceSummary = focus.ifBlank { book.fileName }
+                                )
+                            )
+                            _bookOpState.value = StudentOperationState.Success("Chapter summary saved to Smart Notes.")
+                        } else {
+                            _bookOpState.value = StudentOperationState.Error("Book Tutor returned an empty summary. Try again.")
+                        }
+                    } catch (e: Exception) {
+                        if (payload.localPath != book.localPath) File(payload.localPath).delete()
+                        _bookOpState.value = StudentOperationState.Error(
+                            e.localizedMessage ?: "Unable to summarize uploaded book. Check your internet connection."
+                        )
+                    }
+                }
             }
             BookTutorAction.IMPORTANT_DEFINITIONS -> {
                 viewModelScope.launch {

@@ -6,7 +6,9 @@ workers_dev = true
 [vars]
 # Conservative configurable daily UTC quotas per verified UID (adjustable before deployment)
 DAILY_QUOTA_SEARCH = "20"
+DAILY_QUOTA_IMAGE_SEARCH = "5"
 DAILY_QUOTA_IMAGE = "5"
+DAILY_TAVILY_FALLBACK_BUDGET = "25"
 
 # Native Cloudflare Workers Rate Limiting Bindings (Workers Free compatible).
 # Allowed period values are strictly 10 or 60 seconds; counters are per-datacenter / eventually consistent.
@@ -31,6 +33,26 @@ namespace_id = "1002"
 name = "USER_QUOTA_DO"
 class_name = "UserQuotaDO"
 
+[[durable_objects.bindings]]
+name = "REPLAY_GUARD_DO"
+class_name = "ReplayGuardDO"
+
+[[durable_objects.bindings]]
+name = "PROVIDER_CIRCUIT_DO"
+class_name = "ProviderCircuitDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["UserQuotaDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["ReplayGuardDO"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["ProviderCircuitDO"]
+
+# Workers AI binding (Workers Free tier includes 10,000 Neurons/day; no third-party API key needed).
+[ai]
+binding = "AI"

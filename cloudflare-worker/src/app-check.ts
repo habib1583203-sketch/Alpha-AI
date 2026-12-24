@@ -1,7 +1,9 @@
 import {
+  DEFAULT_CACHE_PUT_TIMEOUT_MS,
   cancelWithTimeout,
   raceWithAbort,
-  readBoundedTextResponse
+  readBoundedTextResponse,
+  settleWithTimeout
 } from "./bounded-stream.ts";
 
 export const FIREBASE_APP_CHECK_PROJECT_NUMBER = "357860242935";
@@ -325,20 +327,21 @@ async function fetchAppCheckJwksFromNetwork(
     );
 
     if (cacheStore && ttlSeconds > 0) {
-      try {
-        await cacheStore.put(
-          FIREBASE_APP_CHECK_JWKS_URL,
-          new Response(bodyText, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": `public, max-age=${ttlSeconds}`
-            }
-          })
-        );
-      } catch {
-        // Non-fatal if edge cache storage fails after isolate keys succeeded.
-      }
+      const cachePutTimeoutMs = Math.min(safeTimeoutMs, DEFAULT_CACHE_PUT_TIMEOUT_MS);
+      await settleWithTimeout(
+        () =>
+          cacheStore.put(
+            FIREBASE_APP_CHECK_JWKS_URL,
+            new Response(bodyText, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": `public, max-age=${ttlSeconds}`
+              }
+            })
+          ),
+        cachePutTimeoutMs
+      );
     }
 
     return { ok: true, keys, ttlSeconds };

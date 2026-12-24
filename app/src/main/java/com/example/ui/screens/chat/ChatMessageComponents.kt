@@ -321,7 +321,13 @@ fun MessageItem(
                                 onPrefillEditPrompt?.invoke("Edit this image: ")
                             },
                             onShareImage = {
-                                onShareLocalArtifact?.invoke(message.generatedImagePath, "image/png")
+                                val lowerPath = message.generatedImagePath.lowercase()
+                                val shareMime = when {
+                                    lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") -> "image/jpeg"
+                                    lowerPath.endsWith(".webp") -> "image/webp"
+                                    else -> "image/png"
+                                }
+                                onShareLocalArtifact?.invoke(message.generatedImagePath, shareMime)
                             }
                         )
                     }

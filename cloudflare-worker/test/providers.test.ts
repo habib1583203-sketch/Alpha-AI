@@ -14,13 +14,27 @@ import {
   FIREBASE_EXPECTED_ISSUER,
   createJwksCacheState
 } from "../src/firebase-auth.ts";
-import { handleWorkerRequest, type Env } from "../src/index.ts";
+import {
+  handleWorkerRequest,
+  ProviderCircuitDO as ExportedProviderCircuitDO,
+  type Env
+} from "../src/index.ts";
+import {
+  DEFAULT_TAVILY_FALLBACK_DAILY_BUDGET,
+  PROVIDER_CIRCUIT_DO_NAME,
+  ProviderCircuitDO,
+  resolveGlobalCircuitConfig
+} from "../src/provider-circuit-do.ts";
 import { EXA_SEARCH_ENDPOINT, searchWithExa } from "../src/providers/exa-search.ts";
 import {
   ExaCircuitBreaker,
   executeSearchWithFallback,
   executeWikimediaImageSearch
 } from "../src/providers/orchestrator.ts";
+import {
+  ReplayGuardDO,
+  getReplayShardName
+} from "../src/replay-guard-do.ts";
 import { TAVILY_SEARCH_ENDPOINT, searchWithTavily } from "../src/providers/tavily-search.ts";
 import {
   DEFAULT_PROVIDER_TIMEOUT_MS,
@@ -36,6 +50,12 @@ import {
   sanitizeWikimediaQuery,
   searchWikimediaImages
 } from "../src/providers/wikimedia-image.ts";
+import {
+  FLUX_SCHNELL_MODEL,
+  WORKERS_AI_IMAGE_PROVIDER,
+  generateImageWithWorkersAi,
+  type WorkersAiBindingLike
+} from "../src/providers/workers-ai-image.ts";
 import {
   UserQuotaDO,
   checkAndConsumeDailyQuota,
@@ -183,6 +203,75 @@ function createSqliteHarness() {
   };
 }
 
+function createSqliteProviderCircuitNamespace() {
+  const instances = new Map<string, { db: DatabaseSync; doInstance: ProviderCircuitDO }>();
+  let rpcCount = 0;
+
+  function getOrCreate(name: string) {
+    const existing = instances.get(name);
+    if (existing) return existing;
+
+    const db = new DatabaseSync(":memory:");
+    const sql: SqlStorageLike = {
+      exec(query: string, ...bindings: unknown[]) {
+        const trimmed = query.trim();
+        const stmt = db.prepare(trimmed);
+        const params = bindings.map((v) =>
+          v === undefined ? null : (v as string | number | bigint | Uint8Array | null)
+        );
+        if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+          return {
+            toArray: () => stmt.all(...params) as Array<Record<string, unknown>>
+          };
+        }
+        stmt.run(...params);
+        return { toArray: () => [] };
+      }
+    };
+    const storage: DurableObjectStorageLike = {
+      sql,
+      transactionSync<T>(closure: () => T): T {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = closure();
+          db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      }
+    };
+    const doInstance = new ProviderCircuitDO({ storage });
+    const entry = { db, doInstance };
+    instances.set(name, entry);
+    return entry;
+  }
+
+  const namespace: DurableObjectNamespaceLike = {
+    idFromName: (name: string) => name,
+    get: (id: unknown) => {
+      const { doInstance } = getOrCreate(String(id));
+      return {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+          rpcCount += 1;
+          return doInstance.fetch(new Request(input, init));
+        }
+      };
+    }
+  };
+
+  return {
+    namespace,
+    getDb: (name = PROVIDER_CIRCUIT_DO_NAME) => instances.get(name)?.db,
+    getInstance: (name = PROVIDER_CIRCUIT_DO_NAME) => instances.get(name)?.doInstance,
+    getRpcCount: () => rpcCount,
+    resetRpcCount: () => {
+      rpcCount = 0;
+    }
+  };
+}
+
 async function createFixtures(nowSec: number) {
   const authKey = await generateKeyPair("e24-auth-1");
   const acKey = await generateKeyPair("e24-ac-1");
@@ -226,6 +315,66 @@ async function createFixtures(nowSec: number) {
   };
 }
 
+function createSqliteReplayGuardHarness(): DurableObjectNamespaceLike {
+  const shards = new Map<string, ReplayGuardDO>();
+
+  function getShard(name: string): ReplayGuardDO {
+    const existing = shards.get(name);
+    if (existing) return existing;
+    const db = new DatabaseSync(":memory:");
+    const sql: SqlStorageLike = {
+      exec(query: string, ...bindings: unknown[]) {
+        const trimmed = query.trim();
+        const stmt = db.prepare(trimmed);
+        const params = bindings.map((v) =>
+          v === undefined ? null : (v as string | number | bigint | Uint8Array | null)
+        );
+        if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+          return {
+            toArray: () => stmt.all(...params) as Array<Record<string, unknown>>
+          };
+        }
+        stmt.run(...params);
+        return { toArray: () => [] };
+      }
+    };
+    const storage: DurableObjectStorageLike = {
+      sql,
+      transactionSync<T>(closure: () => T): T {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = closure();
+          db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+      async getAlarm() {
+        return null;
+      },
+      async setAlarm() {
+        // No-op in unit harness
+      }
+    };
+    const instance = new ReplayGuardDO({ storage });
+    shards.set(name, instance);
+    return instance;
+  }
+
+  return {
+    idFromName: (name: string) => name,
+    get: (id: unknown) => {
+      const instance = getShard(String(id));
+      return {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+          instance.fetch(new Request(input, init))
+      };
+    }
+  };
+}
+
 function makeEnv(
   namespace: DurableObjectNamespaceLike,
   extras: Partial<Env> = {}
@@ -234,6 +383,8 @@ function makeEnv(
     IP_BURST_LIMITER: { limit: async () => ({ success: true }) },
     UID_BURST_LIMITER: { limit: async () => ({ success: true }) },
     USER_QUOTA_DO: namespace,
+    REPLAY_GUARD_DO: createSqliteReplayGuardHarness(),
+    PROVIDER_CIRCUIT_DO: createSqliteProviderCircuitNamespace().namespace,
     DAILY_QUOTA_SEARCH: "10",
     DAILY_QUOTA_IMAGE: "5",
     ...extras
@@ -610,12 +761,14 @@ test("5. Wikimedia HTTP 200 error detection refunds explicit server errors only 
     }
   ];
 
-  for (const tc of errorCases) {
+  for (let idx = 0; idx < errorCases.length; idx++) {
+    const tc = errorCases[idx];
     const harness = createSqliteHarness();
+    const caseAcJwt = await fixtures.signAppCheck(`wiki-err-jti-${idx}`);
     let seenUrl = "";
     let seenUa = "";
     const res = await handleWorkerRequest(
-      makeProxyRequest("/v1/proxy/image-search", authJwt, acJwt, { query: "mountains" }),
+      makeProxyRequest("/v1/proxy/image-search", authJwt, caseAcJwt, { query: "mountains" }),
       {
         env: makeEnv(harness.namespace, { WIKIMEDIA_USER_AGENT: TEST_WIKIMEDIA_UA }),
         auth: fixtures.authOpts,
@@ -649,7 +802,7 @@ test("6. Wikimedia validates HTTPS URLs and preserves sanitized attribution meta
   const fixtures = await createFixtures(nowSec);
   const uid = "uid_e24_wiki_ok";
   const authJwt = await fixtures.signUser(uid);
-  const acJwt = await fixtures.signAppCheck();
+  const acJwt = await fixtures.signAppCheck("wiki-ok-jti-1");
   const harness = createSqliteHarness();
 
   const res = await handleWorkerRequest(
@@ -743,7 +896,7 @@ test("7. Ambiguous timeouts (TimeoutError / AbortError / HTTP 504) never refund 
     },
     {
       path: "/v1/proxy/image-search",
-      endpoint: "image" as const,
+      endpoint: "image_search" as const,
       envExtras: { WIKIMEDIA_USER_AGENT: TEST_WIKIMEDIA_UA },
       fetchFn: (async () => {
         throw new DOMException("Aborted", "AbortError");
@@ -752,11 +905,16 @@ test("7. Ambiguous timeouts (TimeoutError / AbortError / HTTP 504) never refund 
     }
   ];
 
-  for (const tc of cases) {
+  for (let tcIdx = 0; tcIdx < cases.length; tcIdx++) {
+    const tc = cases[tcIdx];
     const harness = createSqliteHarness();
+    const caseAcJwt =
+      tc.path === "/v1/proxy/image-search"
+        ? await fixtures.signAppCheck(`timeout-jti-${tcIdx}`)
+        : acJwt;
     let calls = 0;
     const res = await handleWorkerRequest(
-      makeProxyRequest(tc.path, authJwt, acJwt, { query: "slow" }),
+      makeProxyRequest(tc.path, authJwt, caseAcJwt, { query: "slow" }),
       {
         env: makeEnv(harness.namespace, tc.envExtras),
         auth: fixtures.authOpts,
@@ -777,7 +935,7 @@ test("7. Ambiguous timeouts (TimeoutError / AbortError / HTTP 504) never refund 
   }
 });
 
-test("8. Unconfigured and disabled routes return 501 WITHOUT debiting or exhausting user quota (M-1)", async () => {
+test("8. Unconfigured routes return 501 WITHOUT consuming replay tokens or user quota; missing jti on image endpoints returns 403", async () => {
   const nowSec = Math.floor(Date.UTC(2026, 11, 20, 12, 0, 0) / 1000);
   const fixtures = await createFixtures(nowSec);
   const uid = "uid_e24_unconfigured";
@@ -790,6 +948,21 @@ test("8. Unconfigured and disabled routes return 501 WITHOUT debiting or exhaust
     fetchCalls++;
     throw new Error("Upstream must not be called when unconfigured");
   }) as typeof fetch;
+
+  // Missing jti (standard App Check token) on image endpoints fails 403 before 501 or quota debit.
+  const missingJtiImgSearch = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/image-search", authJwt, acJwt, { query: "no-jti" }),
+    { env: makeEnv(harness.namespace), auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec }
+  );
+  assert.equal(missingJtiImgSearch.status, 403);
+  assert.deepEqual(await missingJtiImgSearch.json(), { error: "app_check_limited_use_required" });
+
+  const missingJtiImgGen = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/image", authJwt, acJwt, { prompt: "no-jti" }),
+    { env: makeEnv(harness.namespace), auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec }
+  );
+  assert.equal(missingJtiImgGen.status, 403);
+  assert.deepEqual(await missingJtiImgGen.json(), { error: "app_check_limited_use_required" });
 
   // Repeat well past DAILY_QUOTA_SEARCH=1 and DAILY_QUOTA_IMAGE=1 — must NEVER 429 or touch DO.
   for (let i = 0; i < 4; i++) {
@@ -807,8 +980,9 @@ test("8. Unconfigured and disabled routes return 501 WITHOUT debiting or exhaust
     assert.equal(searchRes.headers.get("X-Alpha-Remaining-Quota"), null);
     assert.equal(((await searchRes.json()) as { status: string }).status, "unconfigured");
 
+    const imgSearchJti = await fixtures.signAppCheck(`unconf-img-search-${i}`);
     const imgSearchRes = await handleWorkerRequest(
-      makeProxyRequest("/v1/proxy/image-search", authJwt, acJwt, { query: `no-ua-${i}` }),
+      makeProxyRequest("/v1/proxy/image-search", authJwt, imgSearchJti, { query: `no-ua-${i}` }),
       {
         env: makeEnv(harness.namespace, { DAILY_QUOTA_IMAGE: "1" }),
         auth: fixtures.authOpts,
@@ -819,9 +993,11 @@ test("8. Unconfigured and disabled routes return 501 WITHOUT debiting or exhaust
     );
     assert.equal(imgSearchRes.status, 501);
     assert.equal(imgSearchRes.headers.get("X-Alpha-Remaining-Quota"), null);
+    assert.equal(((await imgSearchRes.json()) as { status: string }).status, "unconfigured");
 
+    const imgGenJti = await fixtures.signAppCheck(`unconf-img-gen-${i}`);
     const imgDisabledRes = await handleWorkerRequest(
-      makeProxyRequest("/v1/proxy/image", authJwt, acJwt, { prompt: `disabled-${i}` }),
+      makeProxyRequest("/v1/proxy/image", authJwt, imgGenJti, { prompt: `unconf-${i}` }),
       {
         env: makeEnv(harness.namespace, { DAILY_QUOTA_IMAGE: "1" }),
         auth: fixtures.authOpts,
@@ -839,7 +1015,7 @@ test("8. Unconfigured and disabled routes return 501 WITHOUT debiting or exhaust
   // Zero DO instances/rows created because config check runs before quota debit.
   assert.equal(harness.getDb(uid), undefined);
 
-  // FLUX route remains completely unrouted (404).
+  // Unknown route remains 404.
   const imgGenUnrouted = await handleWorkerRequest(
     makeProxyRequest("/v1/proxy/image-gen", authJwt, acJwt, { prompt: "sunset" }),
     {
@@ -855,6 +1031,7 @@ test("8. Unconfigured and disabled routes return 501 WITHOUT debiting or exhaust
   assert.equal((await searchWithExa({ query: "q" }, undefined)).clientStatus, 501);
   assert.equal((await searchWithTavily({ query: "q" }, "   ")).clientStatus, 501);
   assert.equal((await searchWikimediaImages({ query: "q" }, "short")).clientStatus, 501);
+  assert.equal((await generateImageWithWorkersAi({ prompt: "q" }, undefined)).clientStatus, 501);
 });
 
 test("9. Public refund routes remain blocked and arbitrary client URLs/keys are rejected before debit", async () => {
@@ -1013,7 +1190,7 @@ test("11. Refund is strictly denied for unverified 500/502/503 billing semantics
   const nonRefundableCases: Array<{
     name: string;
     path: string;
-    endpoint: "search" | "image";
+    endpoint: "search" | "image_search" | "image";
     envExtras: Partial<Env>;
     response: () => Response;
   }> = [
@@ -1062,31 +1239,36 @@ test("11. Refund is strictly denied for unverified 500/502/503 billing semantics
     {
       name: "Wikimedia 500",
       path: "/v1/proxy/image-search",
-      endpoint: "image",
+      endpoint: "image_search",
       envExtras: { WIKIMEDIA_USER_AGENT: TEST_WIKIMEDIA_UA },
       response: () => new Response("err", { status: 500 })
     },
     {
       name: "Wikimedia 502",
       path: "/v1/proxy/image-search",
-      endpoint: "image",
+      endpoint: "image_search",
       envExtras: { WIKIMEDIA_USER_AGENT: TEST_WIKIMEDIA_UA },
       response: () => new Response("err", { status: 502 })
     },
     {
       name: "Wikimedia 503",
       path: "/v1/proxy/image-search",
-      endpoint: "image",
+      endpoint: "image_search",
       envExtras: { WIKIMEDIA_USER_AGENT: TEST_WIKIMEDIA_UA },
       response: () => new Response("err", { status: 503 })
     }
   ];
 
-  for (const tc of nonRefundableCases) {
+  for (let idx = 0; idx < nonRefundableCases.length; idx++) {
+    const tc = nonRefundableCases[idx];
     const harness = createSqliteHarness();
+    const tcAcJwt =
+      tc.path === "/v1/proxy/image-search"
+        ? await fixtures.signAppCheck(`nonref-jti-${idx}`)
+        : acJwt;
     let calls = 0;
     const res = await handleWorkerRequest(
-      makeProxyRequest(tc.path, authJwt, acJwt, { query: "check" }),
+      makeProxyRequest(tc.path, authJwt, tcAcJwt, { query: "check" }),
       {
         env: makeEnv(harness.namespace, tc.envExtras),
         auth: fixtures.authOpts,
@@ -1131,7 +1313,7 @@ test("12. Confirmed pre-dispatch failures (defensive post-debit unconfigured & o
   assert.equal(searchOutcome.remainingQuota, 5);
 
   const debit2 = await checkAndConsumeDailyQuota(harness.namespace, uid, {
-    endpoint: "image",
+    endpoint: "image_search",
     limit: 5,
     nowSeconds: nowSec,
     debitId: "dbt_predispatch_img_1"
@@ -1148,6 +1330,7 @@ test("12. Confirmed pre-dispatch failures (defensive post-debit unconfigured & o
   assert.equal(imgOutcome.refunded, true);
   assert.equal(imgOutcome.remainingQuota, 5);
   assert.equal(getUsageCount(harness.getDb(uid), "search"), 0);
+  assert.equal(getUsageCount(harness.getDb(uid), "image_search"), 0);
   assert.equal(getUsageCount(harness.getDb(uid), "image"), 0);
 });
 
@@ -1205,8 +1388,9 @@ test("13. Timeout stays active across stalled and slow-drip response bodies, can
     let dripCancelled = false;
     let dripTimer: ReturnType<typeof setInterval> | undefined;
     const harnessDrip = createSqliteHarness();
+    const dripAcJwt = await fixtures.signAppCheck("slow-drip-img-jti");
     const dripRes = await handleWorkerRequest(
-      makeProxyRequest("/v1/proxy/image-search", authJwt, acJwt, { query: "drip" }),
+      makeProxyRequest("/v1/proxy/image-search", authJwt, dripAcJwt, { query: "drip" }),
       {
         env: makeEnv(harnessDrip.namespace, { WIKIMEDIA_USER_AGENT: TEST_WIKIMEDIA_UA }),
         auth: fixtures.authOpts,
@@ -2291,4 +2475,1172 @@ test("25. readBoundedJsonResponse enforces Content-Length precheck on both bodyl
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("26. Healthy Exa requests perform ZERO ProviderCircuitDO RPCs across warm and cold-start isolates", async () => {
+  assert.equal(ExportedProviderCircuitDO, ProviderCircuitDO);
+
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 10, 0, 0) / 1000);
+  const fixtures = await createFixtures(nowSec);
+  const uid = "uid_e220_healthy_zero_rpc";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+  const quotaHarness = createSqliteHarness();
+  const circuitHarness = createSqliteProviderCircuitNamespace();
+
+  const env = makeEnv(quotaHarness.namespace, {
+    PROVIDER_CIRCUIT_DO: circuitHarness.namespace,
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY
+  });
+
+  const okExaFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        results: [{ title: "OK", url: "https://example.org/ok", text: "healthy" }]
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    )) as typeof fetch;
+
+  // Simulate 5 requests across 3 cold-start isolates
+  for (let i = 0; i < 5; i++) {
+    const res = await handleWorkerRequest(
+      makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: `healthy-${i}` }),
+      {
+        env,
+        auth: fixtures.authOpts,
+        appCheck: fixtures.appCheckOpts,
+        nowSeconds: nowSec,
+        nowMs: nowSec * 1000 + i * 500,
+        providerFetchFn: okExaFetch,
+        exaCircuitBreaker: new ExaCircuitBreaker()
+      }
+    );
+    assert.equal(res.status, 200);
+  }
+
+  assert.equal(circuitHarness.getRpcCount(), 0);
+  assert.equal(circuitHarness.getDb(), undefined);
+});
+
+test("27. Multiple isolates and cold starts share global OPEN circuit state and sync local fast path", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 11, 0, 0) / 1000);
+  const baseMs = nowSec * 1000;
+  const fixtures = await createFixtures(nowSec);
+  const uid = "uid_e220_multi_isolate";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+  const quotaHarness = createSqliteHarness();
+  const circuitHarness = createSqliteProviderCircuitNamespace();
+
+  const isolateA = new ExaCircuitBreaker({
+    failureThreshold: 2,
+    cooldownMs: 30_000,
+    maxFallbackInFlight: 2
+  });
+  const isolateBColdStart = new ExaCircuitBreaker({
+    failureThreshold: 2,
+    cooldownMs: 30_000,
+    maxFallbackInFlight: 2
+  });
+
+  const env = makeEnv(quotaHarness.namespace, {
+    PROVIDER_CIRCUIT_DO: circuitHarness.namespace,
+    DAILY_QUOTA_SEARCH: "20",
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY
+  });
+
+  let exaCalls = 0;
+  let tavilyCalls = 0;
+  const failingExaFetch = (async (input: RequestInfo | URL) => {
+    if (String(input) === EXA_SEARCH_ENDPOINT) {
+      exaCalls += 1;
+      return new Response(JSON.stringify({ tag: "SERVICE_OVERLOADED" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    tavilyCalls += 1;
+    return new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  // Isolate A absorbs 2 failures and opens global circuit
+  for (let i = 0; i < 2; i++) {
+    const r = await handleWorkerRequest(
+      makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: `iso-a-${i}` }),
+      {
+        env,
+        auth: fixtures.authOpts,
+        appCheck: fixtures.appCheckOpts,
+        nowSeconds: nowSec,
+        nowMs: baseMs + i * 100,
+        providerFetchFn: failingExaFetch,
+        exaCircuitBreaker: isolateA
+      }
+    );
+    assert.equal(r.status, 200);
+  }
+  assert.equal(exaCalls, 2);
+  assert.equal(tavilyCalls, 2);
+
+  // Cold-start Isolate B starts locally closed, hits failing Exa once, sees global OPEN -> NO Tavily call, syncs local OPEN!
+  const b1 = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "iso-b-cold-1" }),
+    {
+      env,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 5_000,
+      providerFetchFn: failingExaFetch,
+      exaCircuitBreaker: isolateBColdStart
+    }
+  );
+  assert.equal(b1.status, 503);
+  assert.equal(b1.headers.get("Retry-After"), "26");
+  assert.equal(exaCalls, 3);
+  assert.equal(tavilyCalls, 2);
+
+  // Next request on Isolate B short-circuits on its synced local fast path (0 Exa, 0 Tavily, 0 DO RPCs)
+  const rpcBeforeFastPath = circuitHarness.getRpcCount();
+  const b2 = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "iso-b-fastpath" }),
+    {
+      env,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 10_000,
+      providerFetchFn: failingExaFetch,
+      exaCircuitBreaker: isolateBColdStart
+    }
+  );
+  assert.equal(b2.status, 503);
+  assert.equal(b2.headers.get("Retry-After"), "21");
+  assert.equal(exaCalls, 3);
+  assert.equal(tavilyCalls, 2);
+  assert.equal(circuitHarness.getRpcCount(), rpcBeforeFastPath);
+
+  // Confirm user only lost 2 debits (successful fallback ones); b1 and b2 refunded cleanly
+  const debits = getDebitRows(quotaHarness.getDb(uid));
+  assert.equal(debits.filter((d) => d.status === "debited").length, 2);
+  assert.equal(debits.filter((d) => d.status === "refunded").length, 2);
+});
+
+test("28. Global half-open probe permits strictly one lease across isolates and recovers after expired probe lease", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 12, 0, 0) / 1000);
+  const baseMs = nowSec * 1000;
+  const fixtures = await createFixtures(nowSec);
+  const uid = "uid_e220_global_probe";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+  const quotaHarness = createSqliteHarness();
+  const circuitHarness = createSqliteProviderCircuitNamespace();
+
+  const isolateA = new ExaCircuitBreaker({ failureThreshold: 1, cooldownMs: 10_000 });
+  const isolateB = new ExaCircuitBreaker({ failureThreshold: 1, cooldownMs: 10_000 });
+  const env = makeEnv(quotaHarness.namespace, {
+    PROVIDER_CIRCUIT_DO: circuitHarness.namespace,
+    DAILY_QUOTA_SEARCH: "20",
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY
+  });
+
+  // Trip global OPEN from Isolate A (requires 1 failure)
+  const tripFetch = (async (input: RequestInfo | URL) => {
+    if (String(input) === EXA_SEARCH_ENDPOINT) {
+      return new Response(JSON.stringify({ tag: "SERVICE_OVERLOADED" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  const tripRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "trip" }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, nowMs: baseMs, providerFetchFn: tripFetch, exaCircuitBreaker: isolateA }
+  );
+  assert.equal(tripRes.status, 200);
+
+  // Sync Isolate B into OPEN state during cooldown
+  const syncB = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "sync-b" }),
+    { env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, nowMs: baseMs + 1_000, providerFetchFn: tripFetch, exaCircuitBreaker: isolateB }
+  );
+  assert.equal(syncB.status, 503);
+
+  // Cooldown expires at baseMs + 12_000: Isolate A starts global probe and holds the single global lease
+  const probeStarted = createDeferred();
+  const releaseProbe = createDeferred<Response>();
+  let probeExaCalls = 0;
+  const probeFetch = (async (input: RequestInfo | URL) => {
+    assert.equal(String(input), EXA_SEARCH_ENDPOINT);
+    probeExaCalls += 1;
+    probeStarted.resolve();
+    return await releaseProbe.promise;
+  }) as typeof fetch;
+
+  const probeAPromise = handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "probe-a" }),
+    {
+      env,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 12_000,
+      providerFetchFn: probeFetch,
+      exaCircuitBreaker: isolateA
+    }
+  );
+  await probeStarted.promise;
+
+  // Isolate B ALSO sees cooldown expired locally and calls /acquire-probe -> REJECTED globally (only 1 global lease!)
+  let isolateBExaCalled = false;
+  const blockedBRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "probe-b-blocked" }),
+    {
+      env,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 12_000,
+      providerFetchFn: (async () => {
+        isolateBExaCalled = true;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+      exaCircuitBreaker: isolateB
+    }
+  );
+  assert.equal(blockedBRes.status, 503);
+  assert.equal(blockedBRes.headers.get("Retry-After"), "5");
+  assert.equal(isolateBExaCalled, false);
+  assert.equal(probeExaCalls, 1);
+
+  // Resolve Isolate A probe with Exa 200 -> closes global circuit cleanly
+  releaseProbe.resolve(
+    new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    })
+  );
+  assert.equal((await probeAPromise).status, 200);
+
+  // Unit check: stale half-open lease expires after TTL (35s) allowing a new global probe lease,
+  // and stale crashed probe holder cannot overwrite newer state.
+  const doInstance = circuitHarness.getInstance()!;
+  const openRes = doInstance.recordFailureAndAcquireFallback({
+    nowMs: baseMs + 20_000,
+    isProbe: false,
+    epoch: 3,
+    failureThreshold: 1,
+    cooldownMs: 5_000,
+    maxFallbackInFlight: 2,
+    dailyFallbackBudget: 10,
+    fallbackLeaseTtlMs: 35_000,
+    probeLeaseTtlMs: 10_000
+  });
+  assert.equal(openRes.ok, true);
+
+  const staleAcquire = doInstance.acquireProbe({
+    nowMs: baseMs + 26_000,
+    cooldownMs: 5_000,
+    probeLeaseTtlMs: 10_000
+  });
+  assert.equal(staleAcquire.ok && staleAcquire.granted, true);
+  if (!staleAcquire.ok || !staleAcquire.granted) return;
+
+  // Before lease expiry -> second caller blocked
+  const busyAcquire = doInstance.acquireProbe({
+    nowMs: baseMs + 30_000,
+    cooldownMs: 5_000,
+    probeLeaseTtlMs: 10_000
+  });
+  assert.equal(busyAcquire.ok && !busyAcquire.granted, true);
+
+  // Past lease expiry (26_000 + 10_000 = 36_000) -> fresh probe lease granted to new caller
+  const recoveryAcquire = doInstance.acquireProbe({
+    nowMs: baseMs + 37_000,
+    cooldownMs: 5_000,
+    probeLeaseTtlMs: 10_000
+  });
+  assert.equal(recoveryAcquire.ok && recoveryAcquire.granted && recoveryAcquire.isProbe, true);
+
+  // Old crashed probe holder tries to report success -> ignored without closing circuit
+  const staleReport = doInstance.reportProbeSuccess({
+    epoch: staleAcquire.snapshot.epoch,
+    probeLeaseId: staleAcquire.probeLeaseId!,
+    nowMs: baseMs + 38_000
+  });
+  assert.equal(staleReport.ok, true);
+  if (staleReport.ok) {
+    assert.equal(staleReport.snapshot.state, "half_open");
+  }
+});
+
+test("29. Global concurrent Tavily fallback limit enforces cap across multiple isolates and releases leases", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 13, 0, 0) / 1000);
+  const baseMs = nowSec * 1000;
+  const fixtures = await createFixtures(nowSec);
+  const uid = "uid_e220_global_concurrency";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+  const quotaHarness = createSqliteHarness();
+  const circuitHarness = createSqliteProviderCircuitNamespace();
+
+  // Each isolate individually allows up to 2, while global cap across ALL isolates is also strictly 2
+  const isolateA = new ExaCircuitBreaker({
+    failureThreshold: 10,
+    cooldownMs: 30_000,
+    maxFallbackInFlight: 2
+  });
+  const isolateB = new ExaCircuitBreaker({
+    failureThreshold: 10,
+    cooldownMs: 30_000,
+    maxFallbackInFlight: 2
+  });
+  const env = makeEnv(quotaHarness.namespace, {
+    PROVIDER_CIRCUIT_DO: circuitHarness.namespace,
+    DAILY_QUOTA_SEARCH: "20",
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY
+  });
+
+  let activeTavily = 0;
+  let maxObservedTavily = 0;
+  let totalTavily = 0;
+  const twoActive = createDeferred();
+  const releaseTavily = createDeferred();
+
+  const slowTavilyFetch = (async (input: RequestInfo | URL) => {
+    if (String(input) === EXA_SEARCH_ENDPOINT) {
+      return new Response(JSON.stringify({ tag: "SERVICE_OVERLOADED" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    totalTavily += 1;
+    activeTavily += 1;
+    maxObservedTavily = Math.max(maxObservedTavily, activeTavily);
+    if (activeTavily === 2) {
+      twoActive.resolve();
+    }
+    await releaseTavily.promise;
+    activeTavily -= 1;
+    return new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  // Fire 4 concurrent requests: 2 on Isolate A, 2 on Isolate B
+  const reqs = [
+    handleWorkerRequest(makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "a1" }), {
+      env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, nowMs: baseMs, providerFetchFn: slowTavilyFetch, exaCircuitBreaker: isolateA
+    }),
+    handleWorkerRequest(makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "a2" }), {
+      env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, nowMs: baseMs, providerFetchFn: slowTavilyFetch, exaCircuitBreaker: isolateA
+    }),
+    handleWorkerRequest(makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "b1" }), {
+      env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, nowMs: baseMs, providerFetchFn: slowTavilyFetch, exaCircuitBreaker: isolateB
+    }),
+    handleWorkerRequest(makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "b2" }), {
+      env, auth: fixtures.authOpts, appCheck: fixtures.appCheckOpts, nowSeconds: nowSec, nowMs: baseMs, providerFetchFn: slowTavilyFetch, exaCircuitBreaker: isolateB
+    })
+  ];
+
+  await twoActive.promise;
+  // Wait briefly for the 2 excess callers to hit ProviderCircuitDO concurrency check and settle
+  await new Promise((r) => setTimeout(r, 20));
+  releaseTavily.resolve();
+
+  const results = await Promise.all(reqs);
+  assert.equal(maxObservedTavily, 2);
+  assert.equal(totalTavily, 2);
+  assert.equal(results.filter((r) => r.status === 200).length, 2);
+  assert.equal(results.filter((r) => r.status === 503).length, 2);
+
+  // Confirm all leases were cleaned up so a subsequent fallback succeeds immediately
+  const afterLeaseRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "after-release" }),
+    {
+      env,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 100,
+      providerFetchFn: slowTavilyFetch,
+      exaCircuitBreaker: isolateA
+    }
+  );
+  assert.equal(afterLeaseRes.status, 200);
+  assert.equal(totalTavily, 3);
+});
+
+test("30. Daily Tavily fallback budget blocks fallbacks upon exhaustion and resets at UTC midnight", async () => {
+  const day1Sec = Math.floor(Date.UTC(2026, 11, 21, 23, 59, 50) / 1000);
+  const day2Sec = Math.floor(Date.UTC(2026, 11, 22, 0, 0, 5) / 1000);
+  const fixtures = await createFixtures(day1Sec);
+  const uid = "uid_e220_budget";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+  const quotaHarness = createSqliteHarness();
+  const circuitHarness = createSqliteProviderCircuitNamespace();
+
+  // Verify config parsing + invalid fallbacks
+  assert.equal(resolveGlobalCircuitConfig({}).dailyFallbackBudget, DEFAULT_TAVILY_FALLBACK_DAILY_BUDGET);
+  assert.equal(resolveGlobalCircuitConfig({ DAILY_TAVILY_FALLBACK_BUDGET: "0" }).dailyFallbackBudget, 0);
+  assert.equal(resolveGlobalCircuitConfig({ DAILY_TAVILY_FALLBACK_BUDGET: "-1" }).dailyFallbackBudget, DEFAULT_TAVILY_FALLBACK_DAILY_BUDGET);
+  assert.equal(resolveGlobalCircuitConfig({ DAILY_TAVILY_FALLBACK_BUDGET: "999999" }).dailyFallbackBudget, DEFAULT_TAVILY_FALLBACK_DAILY_BUDGET);
+
+  const env = makeEnv(quotaHarness.namespace, {
+    PROVIDER_CIRCUIT_DO: circuitHarness.namespace,
+    DAILY_QUOTA_SEARCH: "20",
+    DAILY_TAVILY_FALLBACK_BUDGET: "2",
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY
+  });
+
+  let tavilyCalls = 0;
+  const fallbackFetch = (async (input: RequestInfo | URL) => {
+    if (String(input) === EXA_SEARCH_ENDPOINT) {
+      return new Response(JSON.stringify({ tag: "SERVICE_OVERLOADED" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    tavilyCalls += 1;
+    return new Response(JSON.stringify({ results: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  const breaker = new ExaCircuitBreaker({ failureThreshold: 10, cooldownMs: 30_000 });
+
+  // Day 1: 2 fallbacks allowed
+  for (let i = 0; i < 2; i++) {
+    const r = await handleWorkerRequest(
+      makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: `day1-${i}` }),
+      {
+        env,
+        auth: { ...fixtures.authOpts, nowSeconds: day1Sec },
+        appCheck: { ...fixtures.appCheckOpts, nowSeconds: day1Sec },
+        nowSeconds: day1Sec,
+        nowMs: day1Sec * 1000 + i * 100,
+        providerFetchFn: fallbackFetch,
+        exaCircuitBreaker: breaker
+      }
+    );
+    assert.equal(r.status, 200);
+  }
+  assert.equal(tavilyCalls, 2);
+
+  // Day 1: 3rd fallback blocked cleanly (budget exhausted), quota refunded
+  const day1Exhausted = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "day1-over" }),
+    {
+      env,
+      auth: { ...fixtures.authOpts, nowSeconds: day1Sec },
+      appCheck: { ...fixtures.appCheckOpts, nowSeconds: day1Sec },
+      nowSeconds: day1Sec,
+      nowMs: day1Sec * 1000 + 300,
+      providerFetchFn: fallbackFetch,
+      exaCircuitBreaker: breaker
+    }
+  );
+  assert.equal(day1Exhausted.status, 503);
+  assert.equal(tavilyCalls, 2);
+
+  // Seed stale >7-day budget row to confirm bounded pruning on Day 2 write
+  const cDb = circuitHarness.getDb()!;
+  cDb.prepare(
+    `INSERT INTO fallback_daily_budget (utc_date, used_count, updated_at_ms) VALUES (?, ?, ?)`
+  ).run("2026-12-01", 9, day1Sec * 1000);
+
+  // Cross UTC midnight -> Day 2 resets budget cleanly!
+  const day2Ok = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "day2-reset" }),
+    {
+      env,
+      auth: { ...fixtures.authOpts, nowSeconds: day2Sec },
+      appCheck: { ...fixtures.appCheckOpts, nowSeconds: day2Sec },
+      nowSeconds: day2Sec,
+      nowMs: day2Sec * 1000,
+      providerFetchFn: fallbackFetch,
+      exaCircuitBreaker: breaker
+    }
+  );
+  assert.equal(day2Ok.status, 200);
+  assert.equal(tavilyCalls, 3);
+  assert.equal(
+    cDb.prepare(`SELECT * FROM fallback_daily_budget WHERE utc_date = ?`).all("2026-12-01").length,
+    0
+  );
+});
+
+test("31. ProviderCircuitDO unavailability fails closed for Tavily fallback while preserving quota/refund safety", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 14, 0, 0) / 1000);
+  const baseMs = nowSec * 1000;
+  const fixtures = await createFixtures(nowSec);
+  const uid = "uid_e220_do_fail_closed";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+
+  let tavilyCalls = 0;
+  const exaFailFetch = (async (input: RequestInfo | URL) => {
+    if (String(input) === EXA_SEARCH_ENDPOINT) {
+      return new Response(JSON.stringify({ tag: "SERVICE_OVERLOADED" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    tavilyCalls += 1;
+    return new Response(JSON.stringify({ results: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  const badNamespaces: Array<{ name: string; ns?: DurableObjectNamespaceLike }> = [
+    { name: "missing binding", ns: undefined },
+    {
+      name: "throwing stub",
+      ns: {
+        idFromName: (n) => n,
+        get: () => ({
+          fetch: async () => {
+            throw new Error("DO storage exception");
+          }
+        })
+      }
+    },
+    {
+      name: "malformed JSON",
+      ns: {
+        idFromName: (n) => n,
+        get: () => ({ fetch: async () => new Response("not-json", { status: 200 }) })
+      }
+    },
+    {
+      name: "HTTP 500",
+      ns: {
+        idFromName: (n) => n,
+        get: () => ({ fetch: async () => new Response(JSON.stringify({ ok: false }), { status: 500 }) })
+      }
+    }
+  ];
+
+  for (const tc of badNamespaces) {
+    const quotaHarness = createSqliteHarness();
+    const res = await handleWorkerRequest(
+      makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "fail-closed" }),
+      {
+        env: makeEnv(quotaHarness.namespace, {
+          PROVIDER_CIRCUIT_DO: tc.ns,
+          EXA_API_KEY: TEST_EXA_KEY,
+          TAVILY_API_KEY: TEST_TAVILY_KEY
+        }),
+        auth: fixtures.authOpts,
+        appCheck: fixtures.appCheckOpts,
+        nowSeconds: nowSec,
+        nowMs: baseMs,
+        providerFetchFn: exaFailFetch,
+        exaCircuitBreaker: new ExaCircuitBreaker()
+      }
+    );
+    assert.equal(res.status, 503, tc.name);
+    assert.deepEqual(await res.json(), { error: "search_unavailable" });
+    assert.equal(res.headers.get("X-Alpha-Remaining-Quota"), "10", tc.name);
+    assert.equal(getDebitRows(quotaHarness.getDb(uid))[0].status, "refunded", tc.name);
+    assert.equal(getUsageCount(quotaHarness.getDb(uid), "search"), 0, tc.name);
+  }
+  assert.equal(tavilyCalls, 0);
+
+  // Verify half-open /acquire-probe fails closed without calling Exa or Tavily when DO is unavailable
+  const quotaProbe = createSqliteHarness();
+  const halfOpenBreaker = new ExaCircuitBreaker({ failureThreshold: 1, cooldownMs: 5_000 });
+  const initPermit = halfOpenBreaker.acquireExaPermit(baseMs);
+  assert.equal(initPermit.allowed, true);
+  if (initPermit.allowed) {
+    halfOpenBreaker.recordExaEligibleFailure(baseMs, initPermit.isProbe, initPermit.epoch);
+  }
+  let exaProbeCalled = false;
+  const probeFailRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "probe-fail-closed" }),
+    {
+      env: makeEnv(quotaProbe.namespace, {
+        PROVIDER_CIRCUIT_DO: undefined,
+        EXA_API_KEY: TEST_EXA_KEY,
+        TAVILY_API_KEY: TEST_TAVILY_KEY
+      }),
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 10_000,
+      providerFetchFn: (async () => {
+        exaProbeCalled = true;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch,
+      exaCircuitBreaker: halfOpenBreaker
+    }
+  );
+  assert.equal(probeFailRes.status, 503);
+  assert.equal(exaProbeCalled, false);
+  assert.equal(getDebitRows(quotaProbe.getDb(uid))[0].status, "refunded");
+
+  // Verify rollback-safe schema latch inside ProviderCircuitDO
+  const db = new DatabaseSync(":memory:");
+  let shouldFailOnce = true;
+  const rollbackDo = new ProviderCircuitDO({
+    storage: {
+      sql: {
+        exec(query: string, ...bindings: unknown[]) {
+          const trimmed = query.trim();
+          const stmt = db.prepare(trimmed);
+          const params = bindings.map((v) =>
+            v === undefined ? null : (v as string | number | bigint | Uint8Array | null)
+          );
+          if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+            return { toArray: () => stmt.all(...params) as Array<Record<string, unknown>> };
+          }
+          stmt.run(...params);
+          return { toArray: () => [] };
+        }
+      },
+      transactionSync<T>(closure: () => T): T {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = closure();
+          if (shouldFailOnce) {
+            shouldFailOnce = false;
+            throw new Error("Simulated mid-tx failure");
+          }
+          db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      }
+    }
+  });
+  const firstFail = rollbackDo.acquireProbe({ nowMs: baseMs, cooldownMs: 5_000, probeLeaseTtlMs: 10_000 });
+  assert.equal(firstFail.ok, false);
+  assert.equal(
+    db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'circuit_state'`).all().length,
+    0
+  );
+  const secondOk = rollbackDo.acquireProbe({ nowMs: baseMs, cooldownMs: 5_000, probeLeaseTtlMs: 10_000 });
+  assert.equal(secondOk.ok, true);
+});
+
+test("32. Half-open probe failure releases global probe lease when local fallback slot is saturated (M-1)", async () => {
+  const baseMs = Date.UTC(2026, 11, 21, 9, 0, 0);
+  const circuit = createSqliteProviderCircuitNamespace();
+  const breaker = new ExaCircuitBreaker({
+    failureThreshold: 1,
+    cooldownMs: 5_000,
+    maxFallbackInFlight: 1
+  });
+  const env: Env = {
+    PROVIDER_CIRCUIT_DO: circuit.namespace,
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY,
+    EXA_CIRCUIT_FAILURE_THRESHOLD: "1",
+    EXA_CIRCUIT_COOLDOWN_MS: "5000",
+    TAVILY_MAX_FALLBACK_IN_FLIGHT: "1",
+    DAILY_TAVILY_FALLBACK_BUDGET: "10"
+  };
+
+  // Hold the single local fallback slot open via a slow Tavily fallback from a pre-open failure.
+  let releaseSlowTavily!: () => void;
+  const slowTavilyGate = new Promise<void>((resolve) => {
+    releaseSlowTavily = resolve;
+  });
+  let firstTavilyEntered!: () => void;
+  const firstTavilyEnteredPromise = new Promise<void>((resolve) => {
+    firstTavilyEntered = resolve;
+  });
+
+  const quotaA = createSqliteHarness();
+  await checkAndConsumeDailyQuota(quotaA.namespace, "uid_m1_a", {
+    endpoint: "search",
+    limit: 20,
+    nowSeconds: Math.floor(baseMs / 1000),
+    debitId: "dbt_m1_a"
+  });
+  env.USER_QUOTA_DO = quotaA.namespace;
+
+  const firstReqPromise = executeSearchWithFallback(
+    { query: "m1-open-trigger" },
+    env,
+    {
+      uid: "uid_m1_a",
+      debitId: "dbt_m1_a",
+      utcDate: "2026-12-21",
+      remaining: 19,
+      limit: 20
+    },
+    {
+      exaCircuitBreaker: breaker,
+      nowMs: baseMs,
+      fetchFn: (async (url: RequestInfo | URL) => {
+        if (String(url) === EXA_SEARCH_ENDPOINT) {
+          return new Response("{}", { status: 429 });
+        }
+        firstTavilyEntered();
+        await slowTavilyGate;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  await firstTavilyEnteredPromise;
+
+  // Advance past 5_000ms cooldown while slow Tavily request still occupies the local fallback slot,
+  // then run a half-open probe whose Exa call fails with 429.
+  const quotaProbe = createSqliteHarness();
+  await checkAndConsumeDailyQuota(quotaProbe.namespace, "uid_m1_b", {
+    endpoint: "search",
+    limit: 20,
+    nowSeconds: Math.floor((baseMs + 6_000) / 1000),
+    debitId: "dbt_m1_b"
+  });
+
+  const probeOutcome = await executeSearchWithFallback(
+    { query: "m1-probe-saturated" },
+    { ...env, USER_QUOTA_DO: quotaProbe.namespace },
+    {
+      uid: "uid_m1_b",
+      debitId: "dbt_m1_b",
+      utcDate: "2026-12-21",
+      remaining: 19,
+      limit: 20
+    },
+    {
+      exaCircuitBreaker: breaker,
+      nowMs: baseMs + 6_000,
+      fetchFn: (async () => new Response("{}", { status: 429 })) as typeof fetch
+    }
+  );
+  assert.equal(probeOutcome.configured, true);
+  if (probeOutcome.configured) {
+    assert.equal(probeOutcome.result.ok, false);
+    assert.equal(probeOutcome.refunded, true);
+  }
+
+  // Global ProviderCircuitDO must immediately be back in `open` (not stuck in `half_open` until 35s TTL).
+  const circuitDb = circuit.getDb(PROVIDER_CIRCUIT_DO_NAME)!;
+  const row = circuitDb
+    .prepare(`SELECT state, probe_lease_id, open_until_ms FROM circuit_state WHERE id = 1`)
+    .get() as { state: string; probe_lease_id: string | null; open_until_ms: number };
+  assert.equal(row.state, "open");
+  assert.equal(row.probe_lease_id, null);
+  assert.equal(row.open_until_ms, baseMs + 6_000 + 5_000);
+
+  releaseSlowTavily();
+  const firstOutcome = await firstReqPromise;
+  assert.equal(firstOutcome.configured, true);
+  if (firstOutcome.configured) {
+    assert.equal(firstOutcome.result.ok, true);
+  }
+});
+
+test("33. Tavily-only mode enforces ProviderCircuitDO concurrency limit, daily budget, and fail-closed DO outages (M-2)", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 10, 0, 0) / 1000);
+  const baseMs = nowSec * 1000;
+  const fixtures = await createFixtures(nowSec);
+  const circuit = createSqliteProviderCircuitNamespace();
+  const quotaHarness = createSqliteHarness();
+  const uid = "uid_m2_tavily_only";
+  const authJwt = await fixtures.signUser(uid);
+  const acJwt = await fixtures.signAppCheck();
+
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let firstEntered!: () => void;
+  const firstEnteredPromise = new Promise<void>((resolve) => {
+    firstEntered = resolve;
+  });
+  let tavilyCallCount = 0;
+
+  // Separate isolate breakers sharing the same ProviderCircuitDO (maxFallbackInFlight = 1, budget = 2).
+  const isolateA = new ExaCircuitBreaker({ maxFallbackInFlight: 1 });
+  const isolateB = new ExaCircuitBreaker({ maxFallbackInFlight: 1 });
+  const sharedEnv = makeEnv(quotaHarness.namespace, {
+    PROVIDER_CIRCUIT_DO: circuit.namespace,
+    TAVILY_API_KEY: TEST_TAVILY_KEY,
+    TAVILY_MAX_FALLBACK_IN_FLIGHT: "1",
+    DAILY_TAVILY_FALLBACK_BUDGET: "2"
+  });
+
+  const p1 = handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "m2-one" }),
+    {
+      env: sharedEnv,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs,
+      exaCircuitBreaker: isolateA,
+      providerFetchFn: (async () => {
+        tavilyCallCount += 1;
+        firstEntered();
+        await firstGate;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  await firstEnteredPromise;
+
+  // Concurrent request on isolate B must be rejected by ProviderCircuitDO concurrency limit and refund quota.
+  const concurrentRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "m2-concurrent" }),
+    {
+      env: sharedEnv,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 100,
+      exaCircuitBreaker: isolateB,
+      providerFetchFn: (async () => {
+        tavilyCallCount += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  assert.equal(concurrentRes.status, 503);
+  assert.equal(concurrentRes.headers.get("Retry-After"), "5");
+  assert.equal(tavilyCallCount, 1);
+
+  releaseFirst();
+  assert.equal((await p1).status, 200);
+
+  // Second sequential request consumes budget 2/2.
+  const secondRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "m2-two" }),
+    {
+      env: sharedEnv,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 500,
+      exaCircuitBreaker: isolateB,
+      providerFetchFn: (async () => {
+        tavilyCallCount += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  assert.equal(secondRes.status, 200);
+  assert.equal(tavilyCallCount, 2);
+
+  // Third sequential request exceeds DAILY_TAVILY_FALLBACK_BUDGET=2 -> blocked 503 with Retry-After: 60 & refunded.
+  const exhaustedRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "m2-budget-cap" }),
+    {
+      env: sharedEnv,
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs + 1_000,
+      exaCircuitBreaker: isolateA,
+      providerFetchFn: (async () => {
+        tavilyCallCount += 1;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  assert.equal(exhaustedRes.status, 503);
+  assert.equal(exhaustedRes.headers.get("Retry-After"), "60");
+  assert.equal(tavilyCallCount, 2);
+
+  // Exa circuit state must remain untouched ("closed", epoch 0) in ProviderCircuitDO.
+  const circuitRow = circuit
+    .getDb(PROVIDER_CIRCUIT_DO_NAME)!
+    .prepare(`SELECT COUNT(*) AS cnt FROM circuit_state`)
+    .get() as { cnt: number };
+  assert.equal(circuitRow.cnt, 0);
+
+  // Missing PROVIDER_CIRCUIT_DO fails closed (503, Tavily never called, quota refunded).
+  const noDoQuota = createSqliteHarness();
+  const noDoRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/search", authJwt, acJwt, { query: "m2-missing-do" }),
+    {
+      env: makeEnv(noDoQuota.namespace, {
+        PROVIDER_CIRCUIT_DO: undefined,
+        TAVILY_API_KEY: TEST_TAVILY_KEY
+      }),
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec,
+      nowMs: baseMs,
+      exaCircuitBreaker: new ExaCircuitBreaker(),
+      providerFetchFn: (async () => {
+        tavilyCallCount += 1;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  assert.equal(noDoRes.status, 503);
+  assert.equal(tavilyCallCount, 2);
+  assert.equal(getDebitRows(noDoQuota.getDb(uid))[0].status, "refunded");
+});
+
+test("34. Environment overrides apply consistently to local ExaCircuitBreaker behavior while explicit breaker config retains precedence (L-1)", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 11, 0, 0) / 1000);
+  const baseMs = nowSec * 1000;
+  const quotaHarness = createSqliteHarness();
+  const circuit = createSqliteProviderCircuitNamespace();
+
+  // Default breaker (`new ExaCircuitBreaker()`) should pick up Env cooldown=10000ms on local DO-unavailable fallback
+  // and failureThreshold=1 + maxFallbackInFlight=1 from Env.
+  const envBreaker = new ExaCircuitBreaker();
+  const env: Env = {
+    USER_QUOTA_DO: quotaHarness.namespace,
+    PROVIDER_CIRCUIT_DO: undefined, // Force local fallback path on Exa failure
+    EXA_API_KEY: TEST_EXA_KEY,
+    TAVILY_API_KEY: TEST_TAVILY_KEY,
+    EXA_CIRCUIT_FAILURE_THRESHOLD: "1",
+    EXA_CIRCUIT_COOLDOWN_MS: "10000",
+    TAVILY_MAX_FALLBACK_IN_FLIGHT: "1"
+  };
+
+  await checkAndConsumeDailyQuota(quotaHarness.namespace, "uid_l1", {
+    endpoint: "search",
+    limit: 20,
+    nowSeconds: nowSec,
+    debitId: "dbt_l1_1"
+  });
+  const firstFail = await executeSearchWithFallback(
+    { query: "l1-open-local" },
+    env,
+    {
+      uid: "uid_l1",
+      debitId: "dbt_l1_1",
+      utcDate: "2026-12-21",
+      remaining: 19,
+      limit: 20
+    },
+    {
+      exaCircuitBreaker: envBreaker,
+      nowMs: baseMs,
+      fetchFn: (async () => new Response("{}", { status: 429 })) as typeof fetch
+    }
+  );
+  assert.equal(firstFail.configured, true);
+  if (firstFail.configured) {
+    assert.equal(firstFail.result.ok, false);
+    assert.equal(firstFail.refunded, true);
+  }
+
+  // Since EXA_CIRCUIT_FAILURE_THRESHOLD=1 and EXA_CIRCUIT_COOLDOWN_MS=10000, the local breaker is now open for 10s
+  // (NOT default 60s), and a request at baseMs + 2000 must short-circuit with Retry-After <= 8s (no Exa fetch).
+  await checkAndConsumeDailyQuota(quotaHarness.namespace, "uid_l1", {
+    endpoint: "search",
+    limit: 20,
+    nowSeconds: nowSec,
+    debitId: "dbt_l1_2"
+  });
+  let exaCalledWhileOpen = false;
+  const whileOpen = await executeSearchWithFallback(
+    { query: "l1-while-open" },
+    env,
+    {
+      uid: "uid_l1",
+      debitId: "dbt_l1_2",
+      utcDate: "2026-12-21",
+      remaining: 19,
+      limit: 20
+    },
+    {
+      exaCircuitBreaker: envBreaker,
+      nowMs: baseMs + 2_000,
+      fetchFn: (async () => {
+        exaCalledWhileOpen = true;
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  assert.equal(exaCalledWhileOpen, false);
+  assert.equal(whileOpen.configured, true);
+  if (whileOpen.configured && !whileOpen.result.ok) {
+    assert.equal(whileOpen.result.retryAfterSeconds, "8");
+  }
+
+  // Verify TAVILY_MAX_FALLBACK_IN_FLIGHT=1 enforces local slot saturation BEFORE issuing DO RPCs.
+  const quotaInFlight = createSqliteHarness();
+  await checkAndConsumeDailyQuota(quotaInFlight.namespace, "uid_l1_slot", {
+    endpoint: "search",
+    limit: 20,
+    nowSeconds: nowSec,
+    debitId: "dbt_l1_slot_1"
+  });
+  await checkAndConsumeDailyQuota(quotaInFlight.namespace, "uid_l1_slot", {
+    endpoint: "search",
+    limit: 20,
+    nowSeconds: nowSec,
+    debitId: "dbt_l1_slot_2"
+  });
+
+  const slotBreaker = new ExaCircuitBreaker();
+  let releaseTavilySlot!: () => void;
+  const slotGate = new Promise<void>((resolve) => {
+    releaseTavilySlot = resolve;
+  });
+  let enteredTavilySlot!: () => void;
+  const enteredTavilyPromise = new Promise<void>((resolve) => {
+    enteredTavilySlot = resolve;
+  });
+
+  const slotEnv: Env = {
+    USER_QUOTA_DO: quotaInFlight.namespace,
+    PROVIDER_CIRCUIT_DO: circuit.namespace,
+    TAVILY_API_KEY: TEST_TAVILY_KEY,
+    TAVILY_MAX_FALLBACK_IN_FLIGHT: "1",
+    DAILY_TAVILY_FALLBACK_BUDGET: "10"
+  };
+
+  const r1 = executeSearchWithFallback(
+    { query: "l1-slot-1" },
+    slotEnv,
+    {
+      uid: "uid_l1_slot",
+      debitId: "dbt_l1_slot_1",
+      utcDate: "2026-12-21",
+      remaining: 19,
+      limit: 20
+    },
+    {
+      exaCircuitBreaker: slotBreaker,
+      nowMs: baseMs,
+      fetchFn: (async () => {
+        enteredTavilySlot();
+        await slotGate;
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch
+    }
+  );
+  await enteredTavilyPromise;
+
+  const rpcsBeforeLocalReject = circuit.getRpcCount();
+  const r2 = await executeSearchWithFallback(
+    { query: "l1-slot-2" },
+    slotEnv,
+    {
+      uid: "uid_l1_slot",
+      debitId: "dbt_l1_slot_2",
+      utcDate: "2026-12-21",
+      remaining: 18,
+      limit: 20
+    },
+    {
+      exaCircuitBreaker: slotBreaker,
+      nowMs: baseMs + 50,
+      fetchFn: (async () => new Response("{}", { status: 200 })) as typeof fetch
+    }
+  );
+  assert.equal(r2.configured, true);
+  if (r2.configured) {
+    assert.equal(r2.result.ok, false);
+    assert.equal(r2.refunded, true);
+  }
+  // Rejected strictly at local fallback slot (0 extra DO RPCs consumed).
+  assert.equal(circuit.getRpcCount(), rpcsBeforeLocalReject);
+
+  releaseTavilySlot();
+  await r1;
+});
+
+test("21. Workers AI FLUX.1-schnell adapter handles valid JPEG/PNG output, magic-byte validation, timeouts, and Neuron rate-limit refunds", async () => {
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 12, 0, 0) / 1000);
+  const fixtures = await createFixtures(nowSec);
+  const uid = "uid_f2_workers_ai";
+  const authJwt = await fixtures.signUser(uid);
+
+  const sampleJpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const sampleJpegB64 = Buffer.from(sampleJpegBytes).toString("base64");
+  const samplePngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+
+  // 1. Router enforces 501 status: "disabled" on /v1/proxy/image even when env.AI is bound,
+  //    never invoking Workers AI, never consuming ReplayGuardDO, and never debiting UserQuotaDO.
+  let routerAiCalls = 0;
+  const harnessRouter = createSqliteHarness();
+  const spyAi: WorkersAiBindingLike = {
+    async run() {
+      routerAiCalls++;
+      return { image: sampleJpegB64 };
+    }
+  };
+  const acDisabled = await fixtures.signAppCheck("flux-disabled-jti-1");
+  const disabledRes = await handleWorkerRequest(
+    makeProxyRequest("/v1/proxy/image", authJwt, acDisabled, {
+      prompt: "Karakoram mountain peaks at sunrise",
+      aspectRatio: "16:9"
+    }),
+    {
+      env: makeEnv(harnessRouter.namespace, {
+        AI: spyAi,
+        DAILY_QUOTA_IMAGE: "5"
+      }),
+      auth: fixtures.authOpts,
+      appCheck: fixtures.appCheckOpts,
+      nowSeconds: nowSec
+    }
+  );
+  assert.equal(disabledRes.status, 501);
+  assert.equal(disabledRes.headers.get("X-Alpha-Remaining-Quota"), null);
+  assert.deepEqual(await disabledRes.json(), {
+    error: "not_implemented",
+    status: "disabled",
+    message:
+      "Request verified, allowlisted, and rate-limited; image generation is currently disabled and no quota was consumed."
+  });
+  assert.equal(routerAiCalls, 0);
+  assert.equal(harnessRouter.getDb(uid), undefined);
+
+  // Unit adapter checks for Workers AI remain verified in isolation.
+  let capturedModel = "";
+  let capturedPrompt = "";
+  const okAi: WorkersAiBindingLike = {
+    async run(model, inputs) {
+      capturedModel = model;
+      capturedPrompt = inputs.prompt;
+      return { image: sampleJpegB64 };
+    }
+  };
+  const jpegOutcome = await generateImageWithWorkersAi(
+    { prompt: "Karakoram mountain peaks at sunrise", aspectRatio: "16:9" },
+    okAi
+  );
+  assert.equal(jpegOutcome.ok, true);
+  assert.equal(capturedModel, FLUX_SCHNELL_MODEL);
+  assert.equal(capturedPrompt.includes("Composition aspect ratio: 16:9."), true);
+
+  // 2. Binary ReadableStream PNG output succeeds directly in adapter
+  const streamAi: WorkersAiBindingLike = {
+    async run() {
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(samplePngBytes);
+          controller.close();
+        }
+      });
+    }
+  };
+  const pngOutcome = await generateImageWithWorkersAi({ prompt: "minimal emblem" }, streamAi);
+  assert.equal(pngOutcome.ok, true);
+  if (pngOutcome.ok) {
+    assert.equal(pngOutcome.data.mimeType, "image/png");
+    assert.equal(pngOutcome.data.imageBase64, Buffer.from(samplePngBytes).toString("base64"));
+  }
+});
+
+
+
 

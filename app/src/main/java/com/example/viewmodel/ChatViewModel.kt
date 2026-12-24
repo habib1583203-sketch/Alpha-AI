@@ -32,6 +32,8 @@ import com.example.data.network.PrayerTimesService
 import com.example.data.network.QuotesJokesFactsService
 import com.example.data.network.QuranOutcome
 import com.example.data.network.QuranService
+import com.example.data.network.WorkerProxyService
+import com.example.data.network.WorkerQuotaSnapshot
 import com.example.data.remote.CloudBackupService
 import com.example.data.remote.CloudBackupState
 import com.example.data.remote.FirebaseCreatorRepository
@@ -206,6 +208,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         networkMonitor = networkMonitor
     )
     private var activeExecutionJob: Job? = null
+    private var conversationMessagesJob: Job? = null
 
     private val _lastExecutionRecord = MutableStateFlow<ExecutionRecord?>(null)
     val lastExecutionRecord: StateFlow<ExecutionRecord?> = _lastExecutionRecord.asStateFlow()
@@ -262,6 +265,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             studentDao = database.studentDao()
         )
         RealTimeSearchService.initPersistentCache(application)
+        RealTimeSearchService.initWorkerClient(application)
+        CreativeStudioService.initWorkerClient(application)
         WeatherService.initPersistentCache(application)
         CurrencyAndUnitConverterService.initPersistentCache(application)
         PrayerTimesService.initPersistentCache(application)
@@ -287,6 +292,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     val memorySyncState: StateFlow<MemorySyncState> = memoryRepository.syncState
     val cloudBackupState: StateFlow<CloudBackupState> = cloudBackupService.state
+    val workerQuotaSnapshot: StateFlow<WorkerQuotaSnapshot> = WorkerProxyService.quotaSnapshot
 
     val conversations: StateFlow<List<ConversationEntity>> = _userId
         .flatMapLatest { uid -> chatRepository.getConversations(uid) }
@@ -411,6 +417,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             cloudBackupService.setLocalOnly()
             return
         }
+
+        cloudBackupService.setIdle()
 
         // Initial bidirectional sync on sign-in
         viewModelScope.launch {
@@ -649,9 +657,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (conversationId != _currentConversationId.value) {
             captureSessionSummaryIfAppropriate(_messages.value, _userId.value)
         }
+        conversationMessagesJob?.cancel()
+        conversationMessagesJob = null
         _currentConversationId.value = conversationId
         if (conversationId != null) {
-            viewModelScope.launch {
+            conversationMessagesJob = viewModelScope.launch {
                 chatRepository.getMessages(conversationId).collect { msgs ->
                     if (_currentConversationId.value == conversationId) {
                         _messages.value = msgs
@@ -662,6 +672,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _messages.value = emptyList()
         }
     }
+
+    internal fun activeConversationObserverJobForTesting(): Job? = conversationMessagesJob
 
     suspend fun startNewConversation(initialMessage: String? = null): String {
         captureSessionSummaryIfAppropriate(_messages.value, _userId.value)
@@ -729,6 +741,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             chatRepository.softDeleteConversation(conversationId)
             if (_currentConversationId.value == conversationId) {
+                conversationMessagesJob?.cancel()
+                conversationMessagesJob = null
                 _currentConversationId.value = null
                 _messages.value = emptyList()
             }
@@ -749,6 +763,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             chatRepository.permanentDeleteConversation(conversationId)
             if (_currentConversationId.value == conversationId) {
+                conversationMessagesJob?.cancel()
+                conversationMessagesJob = null
                 _currentConversationId.value = null
                 _messages.value = emptyList()
             }
@@ -777,6 +793,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 chatRepository.deleteAllUserData(uid)
                 memoryRepository.deleteAllMemories(uid)
+                conversationMessagesJob?.cancel()
+                conversationMessagesJob = null
                 _preferredName.value = ""
                 _pendingAttachment.value = null
                 _currentConversationId.value = null
@@ -811,6 +829,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val uid = _userId.value
             chatRepository.deleteAllUserData(uid)
             memoryRepository.deleteAllMemories(uid)
+            conversationMessagesJob?.cancel()
+            conversationMessagesJob = null
             _preferredName.value = ""
             _pendingAttachment.value = null
             _currentConversationId.value = null
@@ -905,6 +925,28 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun stopGeneration() {
+        val job = activeExecutionJob
+        val convId = _currentConversationId.value
+        val partialText = (_chatUiState.value as? ChatUiState.Streaming)?.partialText
+        activeExecutionJob = null
+        job?.cancel()
+        if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) {
+            _chatUiState.value = ChatUiState.Idle
+        }
+        if (!partialText.isNullOrBlank() && !convId.isNullOrBlank()) {
+            viewModelScope.launch {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "${partialText.trimEnd()}\n\n_[Stopped by user]_",
+                    userId = _userId.value,
+                    detectedLanguage = aiRepository.detectLanguageProfile(partialText).displayName
+                )
+            }
+        }
+    }
+
     fun sendMessage(
         content: String,
         memoryEnabled: Boolean = true,
@@ -919,6 +961,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _pendingAttachment.value = null
 
         activeExecutionJob = viewModelScope.launch {
+            try {
             val effectivePrompt = trimmedContent.ifBlank {
                 when {
                     attachmentToSend?.isImage == true -> "Analyze this image and describe what you see."
@@ -1015,6 +1058,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings,
                 isRegeneration = false
             )
+            } catch (ce: CancellationException) {
+                if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) {
+                    _chatUiState.value = ChatUiState.Idle
+                }
+                throw ce
+            }
         }
     }
 
@@ -1031,6 +1080,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val effectiveMemoryEnabled = settings.memoryEnabled && memoryEnabled
 
         activeExecutionJob = viewModelScope.launch {
+            try {
             val convId = _currentConversationId.value ?: return@launch
             // Pass strict prior conversation context before lastUserMessage so the prompt is never duplicated in history.
             val historyContext = snapshot.take(lastUserIndex).map { it.role to it.content }
@@ -1061,6 +1111,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 settings = settings,
                 isRegeneration = true
             )
+            } catch (ce: CancellationException) {
+                if (_chatUiState.value is ChatUiState.Loading || _chatUiState.value is ChatUiState.Streaming) {
+                    _chatUiState.value = ChatUiState.Idle
+                }
+                throw ce
+            }
         }
     }
 
@@ -1575,7 +1631,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             ExecutionRoute.CREATIVE_STUDIO -> {
                 if (!isOnline) {
-                    return recordOfflineFallback("Creative Studio image generation/editing requires an online Firebase AI Logic connection.")
+                    val offlineMsg = if (settings.pollinationsImageGenerationEnabled) {
+                        "AI image generation (Pollinations) requires an internet connection."
+                    } else {
+                        "AI image generation and editing are currently disabled. Authentic photograph search and Vision AI image analysis require an internet connection."
+                    }
+                    return recordOfflineFallback(offlineMsg)
                 }
                 return executeCreativeStudioRoute(
                     convId = convId,
@@ -1583,6 +1644,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     plan = plan,
                     prepared = prepared,
                     latestImagePathInHistory = latestImagePathInHistory,
+                    settings = settings,
                     tracker = tracker,
                     isRegeneration = isRegeneration
                 )
@@ -1659,9 +1721,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val approvedTask = taskManager.requestUserConfirmation(
                     type = AutonomousTaskType.WEB_SEARCH,
                     title = title,
-                    description = "Searches free public sources (Google News RSS, Wikipedia, Hacker News, and MDN Docs) and retrieves safe HTTPS webpage text with citations.",
+                    description = if (RealTimeSearchService.currentWorkerConfig().isConfigured && _userId.value != MemoryRepository.LOCAL_USER_ID) {
+                        "Searches live web results via authenticated Alpha Worker proxy (Exa / Tavily) with public source fallback and HTTPS page citations."
+                    } else {
+                        "Searches free public sources (Google News RSS, Wikipedia, Hacker News, and MDN Docs) and retrieves safe HTTPS webpage text with citations."
+                    },
                     targetSummary = targetSummary,
-                    permissionOrRiskNote = "Connects over HTTPS to public websites/sources with SSRF protection. No API key required."
+                    permissionOrRiskNote = "Connects over HTTPS with SSRF protection and Firebase token authentication when cloud proxy is active."
                 )
                 if (approvedTask != null && tracker.tryAcquire(ExecutionRoute.WEB_SEARCH)) {
                     val bundleDeferred = CompletableDeferred<BrowseSearchBundle>()
@@ -1765,6 +1831,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         plan: ExecutionPlan,
         prepared: PreparedAttachmentPayload?,
         latestImagePathInHistory: String?,
+        settings: AppSettings,
         tracker: ServiceExecutionTracker,
         isRegeneration: Boolean
     ): ExecutionRecord {
@@ -1779,16 +1846,227 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val sourceBitmap = prepared?.bitmap
             ?: if (isEdit) CreativeStudioService.decodeBitmapFromPath(latestImagePathInHistory) else null
 
+        if (settings.pollinationsImageGenerationEnabled) {
+            if (isEdit || mode in setOf(
+                    com.example.util.CreativeStudioMode.PHOTO_EDIT,
+                    com.example.util.CreativeStudioMode.BACKGROUND_REPLACEMENT,
+                    com.example.util.CreativeStudioMode.PHOTO_RESTORATION
+                )
+            ) {
+                tracker.tryAcquire(ExecutionRoute.CREATIVE_STUDIO)
+                val unsupportedMsg =
+                    "Pollinations supports text-to-image generation only and cannot edit, restore, or replace backgrounds in existing photos. You can still attach a photo to analyze it with Vision AI."
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = unsupportedMsg,
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return ExecutionRecord(
+                    plan = plan,
+                    executedRoutes = tracker.executedRoutes(),
+                    finalStatus = ExecutionStatus.UNSUPPORTED,
+                    statusDetail = unsupportedMsg,
+                    geminiInvoked = false,
+                    isRegeneration = isRegeneration,
+                    historyCountPassedToLlm = 0
+                )
+            }
+
+            val approvedPollinations = taskManager.requestUserConfirmation(
+                type = AutonomousTaskType.IMAGE_GENERATION,
+                title = "Generate Image with Pollinations (${mode.label})",
+                description = "Sends your URL-encoded text prompt to https://image.pollinations.ai/prompt/ (free keyless public endpoint, separate from Gemini text AI).",
+                targetSummary = effectivePrompt.trim().take(120),
+                permissionOrRiskNote = "No API key, billing, or x402 payment is used. Public endpoint may enforce rate limits or temporary HTTP 402 cooldowns."
+            )
+            if (approvedPollinations == null) {
+                chatRepository.addMessage(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "Pollinations image generation request was cancelled.",
+                    userId = _userId.value,
+                    detectedLanguage = "English",
+                    personalityLabel = plan.activePersonality.displayName
+                )
+                _chatUiState.value = ChatUiState.Idle
+                return ExecutionRecord(
+                    plan = plan,
+                    executedRoutes = tracker.executedRoutes(),
+                    finalStatus = ExecutionStatus.CANCELLED,
+                    geminiInvoked = false,
+                    isRegeneration = isRegeneration,
+                    historyCountPassedToLlm = 0
+                )
+            }
+
+            tracker.tryAcquire(ExecutionRoute.CREATIVE_STUDIO)
+            val outcomeDeferred = CompletableDeferred<CreativeStudioOutcome>()
+            taskManager.launchApprovedTask(
+                task = approvedPollinations,
+                onComplete = { res ->
+                    when (val out = res.getOrNull()) {
+                        is CreativeStudioOutcome.Success -> "Generated ${out.fileName} via Pollinations"
+                        is CreativeStudioOutcome.Failed -> out.reason
+                        null -> res.exceptionOrNull()?.localizedMessage ?: "Pollinations image generation failed."
+                    }
+                }
+            ) {
+                val outcome = serviceGateway.generateImageWithPollinations(
+                    context = getApplication(),
+                    userId = _userId.value,
+                    userPrompt = effectivePrompt,
+                    mode = mode,
+                    dataSaving = settings.dataSaving
+                )
+                outcomeDeferred.complete(outcome)
+                outcome
+            }
+
+            val (finalStatus, statusDetail) = when (val outcome = outcomeDeferred.await()) {
+                is CreativeStudioOutcome.Success -> {
+                    chatRepository.saveAttachment(
+                        AttachmentEntity(
+                            conversationId = convId,
+                            userId = _userId.value,
+                            fileName = outcome.fileName,
+                            mimeType = outcome.mimeType,
+                            localPath = outcome.localFilePath,
+                            sizeBytes = outcome.sizeBytes,
+                            isImage = true
+                        )
+                    )
+                    val richPayload = AssistantRichPayload(
+                        activePersonalityBadge = plan.activePersonality.badgeLabel
+                    )
+                    chatRepository.addMessage(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = outcome.caption,
+                        userId = _userId.value,
+                        detectedLanguage = "English",
+                        personalityLabel = plan.activePersonality.displayName,
+                        generatedImagePath = outcome.localFilePath,
+                        generatedImagePrompt = outcome.refinedPrompt,
+                        isAiGeneratedImage = true,
+                        structuredPayloadJson = richPayload.toJsonString()
+                    )
+                    ExecutionStatus.SUCCESS to null
+                }
+                is CreativeStudioOutcome.Failed -> {
+                    chatRepository.addMessage(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = outcome.reason,
+                        userId = _userId.value,
+                        detectedLanguage = "English",
+                        personalityLabel = plan.activePersonality.displayName
+                    )
+                    val lowerReason = outcome.reason.lowercase()
+                    val status = if (
+                        lowerReason.contains("http 429") ||
+                        lowerReason.contains("http 402") ||
+                        lowerReason.contains("rate limit") ||
+                        lowerReason.contains("cooldown")
+                    ) {
+                        ExecutionStatus.QUOTA_EXCEEDED
+                    } else {
+                        ExecutionStatus.FAILED
+                    }
+                    status to outcome.reason
+                }
+            }
+            _chatUiState.value = ChatUiState.Idle
+            return ExecutionRecord(
+                plan = plan,
+                executedRoutes = tracker.executedRoutes(),
+                finalStatus = finalStatus,
+                statusDetail = statusDetail,
+                geminiInvoked = false,
+                isRegeneration = isRegeneration,
+                historyCountPassedToLlm = 0
+            )
+        }
+
+        if (!CreativeStudioService.IMAGE_GENERATION_ENABLED) {
+            tracker.tryAcquire(ExecutionRoute.CREATIVE_STUDIO)
+            val outcome = serviceGateway.generateOrEditImage(
+                context = getApplication(),
+                userId = _userId.value,
+                userPrompt = effectivePrompt,
+                mode = mode,
+                sourceBitmap = sourceBitmap
+            )
+            return when (outcome) {
+                is CreativeStudioOutcome.Success -> {
+                    chatRepository.saveAttachment(
+                        AttachmentEntity(
+                            conversationId = convId,
+                            userId = _userId.value,
+                            fileName = outcome.fileName,
+                            mimeType = outcome.mimeType,
+                            localPath = outcome.localFilePath,
+                            sizeBytes = outcome.sizeBytes,
+                            isImage = true
+                        )
+                    )
+                    val richPayload = AssistantRichPayload(
+                        activePersonalityBadge = plan.activePersonality.badgeLabel
+                    )
+                    chatRepository.addMessage(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = outcome.caption,
+                        userId = _userId.value,
+                        detectedLanguage = "English",
+                        personalityLabel = plan.activePersonality.displayName,
+                        generatedImagePath = outcome.localFilePath,
+                        generatedImagePrompt = outcome.refinedPrompt,
+                        isAiGeneratedImage = true,
+                        structuredPayloadJson = richPayload.toJsonString()
+                    )
+                    _chatUiState.value = ChatUiState.Idle
+                    ExecutionRecord(
+                        plan = plan,
+                        executedRoutes = tracker.executedRoutes(),
+                        finalStatus = ExecutionStatus.SUCCESS,
+                        geminiInvoked = false,
+                        isRegeneration = isRegeneration,
+                        historyCountPassedToLlm = 0
+                    )
+                }
+                is CreativeStudioOutcome.Failed -> {
+                    chatRepository.addMessage(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = outcome.reason,
+                        userId = _userId.value,
+                        detectedLanguage = "English",
+                        personalityLabel = plan.activePersonality.displayName
+                    )
+                    _chatUiState.value = ChatUiState.Idle
+                    ExecutionRecord(
+                        plan = plan,
+                        executedRoutes = tracker.executedRoutes(),
+                        finalStatus = ExecutionStatus.UNSUPPORTED,
+                        statusDetail = outcome.reason,
+                        geminiInvoked = false,
+                        isRegeneration = isRegeneration,
+                        historyCountPassedToLlm = 0
+                    )
+                }
+            }
+        }
+
         val approvedCreative = taskManager.requestUserConfirmation(
             type = AutonomousTaskType.IMAGE_GENERATION,
             title = "Run Creative Studio (${mode.label})",
-            description = if (sourceBitmap != null) {
-                "Sends the attached/previous image and your edit instructions to Gemini Image Generation."
-            } else {
-                "Generates an original AI visual via Firebase AI Logic (`gemini-nano-banana-2.1`)."
-            },
+            description = "AI image generation is currently disabled in this build.",
             targetSummary = effectivePrompt.take(120),
-            permissionOrRiskNote = "Uses Firebase AI Logic cloud image model (requires network and active Firebase Blaze quota)."
+            permissionOrRiskNote = "No external image model will be invoked."
         )
         if (approvedCreative == null) {
             chatRepository.addMessage(
@@ -1840,7 +2118,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         conversationId = convId,
                         userId = _userId.value,
                         fileName = outcome.fileName,
-                        mimeType = "image/png",
+                        mimeType = outcome.mimeType,
                         localPath = outcome.localFilePath,
                         sizeBytes = outcome.sizeBytes,
                         isImage = true
@@ -1881,7 +2159,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             plan = plan,
             executedRoutes = tracker.executedRoutes(),
             finalStatus = finalStatus,
-            geminiInvoked = true,
+            geminiInvoked = false,
             isRegeneration = isRegeneration,
             historyCountPassedToLlm = 0
         )
@@ -1946,7 +2224,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     realPhotos = photoOutcome.photos
                 )
                 val citationText = buildString {
-                    append("Here are **real, authentic photographs** retrieved from **Wikimedia Commons** (clearly separated from AI-generated images):\n\n")
+                    append("Here are **real, authentic photographs** retrieved from **${photoOutcome.providerLabel}** (clearly separated from AI-generated images):\n\n")
                     photoOutcome.photos.forEachIndexed { idx, p ->
                         append("${idx + 1}. [${p.title}](${p.pageUrl}) — By *${p.artist}* (${p.license})\n")
                     }
@@ -2255,7 +2533,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 publicCreatorRecords = publicCreatorRecords,
                 publicCreatorMedia = publicCreatorMedia,
                 preferredPersonality = settings.resolvedPreferredPersonality(),
-                automationContextNote = automationNote
+                automationContextNote = automationNote,
+                dataSaving = settings.dataSaving
             ) { partial ->
                 assistantReply = partial
                 _chatUiState.value = ChatUiState.Streaming(partial)

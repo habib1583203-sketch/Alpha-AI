@@ -1,4 +1,5 @@
 export const DEFAULT_STREAM_CANCEL_TIMEOUT_MS = 250;
+export const DEFAULT_CACHE_PUT_TIMEOUT_MS = 250;
 
 export type BoundedTextReadResult =
   | { readonly ok: true; readonly text: string }
@@ -18,6 +19,39 @@ function parseDeclaredContentLength(response: Response): number | null {
 }
 
 /**
+ * Runs an async side-effect operation (stream cancellation, non-fatal edge cache put, etc.)
+ * within a bounded wall-clock timeout, clearing the timer on settlement and swallowing any
+ * synchronous, immediate, or late promise rejections so callers never hang or leak rejections.
+ */
+export async function settleWithTimeout(
+  fn: () => Promise<unknown>,
+  timeoutMs = DEFAULT_STREAM_CANCEL_TIMEOUT_MS
+): Promise<void> {
+  const safeWaitMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(Math.max(10, timeoutMs), 2_000)
+      : DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const operationPromise = Promise.resolve()
+      .then(fn)
+      .catch(() => {
+        // Ignore synchronous throws, immediate rejections, and late rejections.
+      });
+    await Promise.race([
+      operationPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, safeWaitMs);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
  * Invokes a stream cancellation callback while guaranteeing the promise settles within
  * a bounded timeout window and swallowing rejections so handlers never hang or leak
  * unhandled rejections.
@@ -26,28 +60,7 @@ export async function cancelWithTimeout(
   cancelFn: () => Promise<unknown>,
   timeoutMs = DEFAULT_STREAM_CANCEL_TIMEOUT_MS
 ): Promise<void> {
-  const safeWaitMs =
-    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
-      ? Math.min(Math.max(10, timeoutMs), 2_000)
-      : DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
-  let cancelTimer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const cancelPromise = Promise.resolve()
-      .then(cancelFn)
-      .catch(() => {
-        // Ignore already-cancelled or rejected stream cancellation promises.
-      });
-    await Promise.race([
-      cancelPromise,
-      new Promise<void>((resolve) => {
-        cancelTimer = setTimeout(resolve, safeWaitMs);
-      })
-    ]);
-  } finally {
-    if (cancelTimer !== undefined) {
-      clearTimeout(cancelTimer);
-    }
-  }
+  await settleWithTimeout(cancelFn, timeoutMs);
 }
 
 /**

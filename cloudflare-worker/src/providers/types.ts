@@ -8,6 +8,7 @@ export { DEFAULT_STREAM_CANCEL_TIMEOUT_MS };
 
 export type SearchProviderName = "exa" | "tavily";
 export type ImageSearchProviderName = "wikimedia";
+export type ImageGenerationProviderName = "cloudflare-workers-ai";
 
 export interface NormalizedSearchResult {
   readonly title: string;
@@ -20,6 +21,13 @@ export interface NormalizedSearchResponse {
   readonly provider: SearchProviderName;
   readonly results: readonly NormalizedSearchResult[];
   readonly fallbackUsed: boolean;
+}
+
+export interface NormalizedImageGenerationResponse {
+  readonly provider: ImageGenerationProviderName;
+  readonly model: string;
+  readonly mimeType: "image/jpeg" | "image/png" | "image/webp";
+  readonly imageBase64: string;
 }
 
 export interface NormalizedImageAttribution {

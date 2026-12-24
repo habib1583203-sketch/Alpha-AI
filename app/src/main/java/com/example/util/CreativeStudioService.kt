@@ -3,19 +3,19 @@ package com.example.util
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.util.Log
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.ImagePart
-import com.google.firebase.ai.type.ResponseModality
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import kotlinx.coroutines.CancellationException
+import android.util.Base64
+import com.example.data.network.FirebaseWorkerAuthTokenProvider
+import com.example.data.network.PollinationsImageConfig
+import com.example.data.network.PollinationsImageOutcome
+import com.example.data.network.PollinationsImageService
+import com.example.data.network.WorkerAuthTokenProvider
+import com.example.data.network.WorkerImageGenerationResponse
+import com.example.data.network.WorkerProxyConfig
+import com.example.data.network.WorkerProxyService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import java.io.File
-import java.io.FileOutputStream
 import java.util.UUID
 
 enum class CreativeStudioMode(val label: String, val badge: String) {
@@ -34,7 +34,8 @@ sealed interface CreativeStudioOutcome {
         val sizeBytes: Long,
         val mode: CreativeStudioMode,
         val caption: String,
-        val refinedPrompt: String
+        val refinedPrompt: String,
+        val mimeType: String = "image/png"
     ) : CreativeStudioOutcome
 
     data class Failed(
@@ -44,13 +45,40 @@ sealed interface CreativeStudioOutcome {
 }
 
 /**
- * System 4 — Creative Studio Engine powered by Firebase AI Logic (`gemini-nano-banana-2.1`).
- * Never generates fake/placeholder canvas images if the cloud image model is unavailable.
+ * System 4 — Creative Studio Engine.
+ * Image generation/editing is currently excluded (`IMAGE_GENERATION_ENABLED = false`).
+ * Authentic real-photo search (`/v1/proxy/image-search` & Wikimedia Commons) and
+ * multimodal Vision AI analysis remain active.
  */
 object CreativeStudioService {
-    private const val TAG = "CreativeStudioService"
-    private const val IMAGE_MODEL_NAME = "gemini-nano-banana-2.1"
-    private const val IMAGE_TIMEOUT_MS = 60_000L
+    const val IMAGE_GENERATION_ENABLED = false
+    const val DISABLED_MESSAGE =
+        "AI image generation and editing are currently disabled by default in this version of Alpha AI. You can enable the optional free Pollinations text-to-image provider in Settings → Image Generation, search authentic real photographs (for example, \"show real photos of K2 mountain\"), or attach an image to analyze it with Vision AI."
+
+    @Volatile
+    private var workerTokenProvider: WorkerAuthTokenProvider? = null
+    @Volatile
+    private var workerConfigOverrideForTesting: WorkerProxyConfig? = null
+
+    fun initWorkerClient(context: Context) {
+        workerTokenProvider = FirebaseWorkerAuthTokenProvider(context)
+    }
+
+    internal fun setWorkerClientForTesting(
+        config: WorkerProxyConfig?,
+        tokenProvider: WorkerAuthTokenProvider?
+    ) {
+        workerConfigOverrideForTesting = config
+        workerTokenProvider = tokenProvider
+    }
+
+    internal fun resetWorkerClientForTesting() {
+        workerConfigOverrideForTesting = null
+        workerTokenProvider = null
+    }
+
+    fun currentWorkerConfig(): WorkerProxyConfig =
+        workerConfigOverrideForTesting ?: WorkerProxyConfig.fromBuildConfig()
 
     fun isRealPhotoSearchRequest(prompt: String): Boolean {
         val lower = prompt.lowercase()
@@ -166,6 +194,37 @@ object CreativeStudioService {
         }
     }
 
+    private fun detectDecodedImageFormat(bytes: ByteArray): Pair<String, String>? {
+        if (bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xFF &&
+            (bytes[1].toInt() and 0xFF) == 0xD8 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF
+        ) {
+            return "image/jpeg" to "jpg"
+        }
+        if (bytes.size >= 8 &&
+            (bytes[0].toInt() and 0xFF) == 0x89 &&
+            (bytes[1].toInt() and 0xFF) == 0x50 &&
+            (bytes[2].toInt() and 0xFF) == 0x4E &&
+            (bytes[3].toInt() and 0xFF) == 0x47
+        ) {
+            return "image/png" to "png"
+        }
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() &&
+            bytes[11] == 'P'.code.toByte()
+        ) {
+            return "image/webp" to "webp"
+        }
+        return null
+    }
+
     suspend fun generateOrEditImage(
         context: Context,
         userId: String,
@@ -173,83 +232,167 @@ object CreativeStudioService {
         mode: CreativeStudioMode,
         sourceBitmap: Bitmap? = null
     ): CreativeStudioOutcome = withContext(Dispatchers.IO) {
-        if (!ensureFirebaseInitialized(context)) {
+        if (!IMAGE_GENERATION_ENABLED) {
             return@withContext CreativeStudioOutcome.Failed(
-                reason = "Firebase is not initialized in this build, so Creative Studio cannot call the Gemini image model.",
+                reason = DISABLED_MESSAGE,
+                mayRequireBlazeBilling = false
+            )
+        }
+        return@withContext CreativeStudioOutcome.Failed(
+            reason = DISABLED_MESSAGE,
+            mayRequireBlazeBilling = false
+        )
+    }
+
+    /**
+     * Authenticated client adapter for `POST /v1/proxy/image` on the Cloudflare Worker.
+     * Validates image magic bytes, keeps credentials strictly server-side, and returns honest failures.
+     */
+    suspend fun requestWorkerImageGeneration(
+        context: Context,
+        userId: String,
+        userPrompt: String,
+        mode: CreativeStudioMode = CreativeStudioMode.IMAGE_GENERATION,
+        aspectRatio: String = "1:1",
+        config: WorkerProxyConfig = currentWorkerConfig(),
+        tokenProvider: WorkerAuthTokenProvider
+    ): CreativeStudioOutcome = withContext(Dispatchers.IO) {
+        val refinedPrompt = buildCreativePrompt(userPrompt, mode)
+        when (
+            val response = WorkerProxyService.requestImageGeneration(
+                prompt = refinedPrompt,
+                aspectRatio = aspectRatio,
+                config = config,
+                tokenProvider = tokenProvider
+            )
+        ) {
+            is WorkerImageGenerationResponse.Success -> {
+                val decodedBytes = response.imageBase64?.let { rawB64 ->
+                    runCatching { Base64.decode(rawB64, Base64.DEFAULT) }.getOrNull()
+                }
+                val detectedFormat = decodedBytes?.let { detectDecodedImageFormat(it) }
+                if (decodedBytes != null && decodedBytes.isNotEmpty() && detectedFormat != null) {
+                    val (mimeType, ext) = detectedFormat
+                    val safeUserDir = userId.replace(Regex("[^A-Za-z0-9_\\-]"), "_")
+                    val outDir = File(context.filesDir, "creative_studio/$safeUserDir").apply { mkdirs() }
+                    val fileName = "alpha_worker_${mode.name.lowercase()}_${UUID.randomUUID().toString().take(8)}.$ext"
+                    val outFile = File(outDir, fileName)
+                    outFile.writeBytes(decodedBytes)
+                    CreativeStudioOutcome.Success(
+                        localFilePath = outFile.absolutePath,
+                        fileName = fileName,
+                        sizeBytes = outFile.length(),
+                        mode = mode,
+                        caption = "Generated via Cloudflare Worker (${response.model}).",
+                        refinedPrompt = refinedPrompt,
+                        mimeType = mimeType
+                    )
+                } else {
+                    CreativeStudioOutcome.Failed(
+                        reason = "Cloudflare Worker returned an invalid or unsupported image payload.",
+                        mayRequireBlazeBilling = false
+                    )
+                }
+            }
+            is WorkerImageGenerationResponse.Disabled -> CreativeStudioOutcome.Failed(
+                reason = response.reason,
+                mayRequireBlazeBilling = false
+            )
+            is WorkerImageGenerationResponse.Unconfigured -> CreativeStudioOutcome.Failed(
+                reason = response.reason,
+                mayRequireBlazeBilling = false
+            )
+            is WorkerImageGenerationResponse.AuthRequired -> CreativeStudioOutcome.Failed(
+                reason = response.reason,
+                mayRequireBlazeBilling = false
+            )
+            is WorkerImageGenerationResponse.AppCheckFailed -> CreativeStudioOutcome.Failed(
+                reason = response.reason,
+                mayRequireBlazeBilling = false
+            )
+            is WorkerImageGenerationResponse.QuotaExceeded -> CreativeStudioOutcome.Failed(
+                reason = response.reason,
+                mayRequireBlazeBilling = false
+            )
+            is WorkerImageGenerationResponse.Failed -> CreativeStudioOutcome.Failed(
+                reason = response.reason,
+                mayRequireBlazeBilling = false
+            )
+        }
+    }
+
+    /**
+     * Optional keyless text-to-image adapter backed by Pollinations (`https://image.pollinations.ai/prompt/`).
+     * Strictly independent from Gemini, Llama, and the Cloudflare Worker proxy.
+     * Rejects photo-editing modes honestly and saves files only when valid image bytes are verified.
+     */
+    suspend fun requestPollinationsImageGeneration(
+        context: Context,
+        userId: String,
+        userPrompt: String,
+        mode: CreativeStudioMode = CreativeStudioMode.IMAGE_GENERATION,
+        dataSaving: Boolean = false,
+        config: PollinationsImageConfig = PollinationsImageConfig(),
+        httpClient: OkHttpClient? = null
+    ): CreativeStudioOutcome = withContext(Dispatchers.IO) {
+        if (mode in setOf(
+                CreativeStudioMode.PHOTO_EDIT,
+                CreativeStudioMode.BACKGROUND_REPLACEMENT,
+                CreativeStudioMode.PHOTO_RESTORATION
+            )
+        ) {
+            return@withContext CreativeStudioOutcome.Failed(
+                reason = "Pollinations supports text-to-image generation only and cannot edit, restore, or replace backgrounds in existing photos. You can still attach a photo to analyze it with Vision AI.",
                 mayRequireBlazeBilling = false
             )
         }
 
-        val refinedPrompt = buildCreativePrompt(userPrompt, mode)
-        try {
-            val model = Firebase.ai.generativeModel(
-                modelName = IMAGE_MODEL_NAME,
-                generationConfig = generationConfig {
-                    responseModalities = listOf(ResponseModality.TEXT, ResponseModality.IMAGE)
-                }
+        val cleanedPrompt = userPrompt.trim()
+        when (
+            val outcome = PollinationsImageService.generateImage(
+                prompt = cleanedPrompt,
+                dataSaving = dataSaving,
+                config = config,
+                httpClient = httpClient
             )
-
-            val response = withTimeout(IMAGE_TIMEOUT_MS) {
-                model.generateContent(
-                    content {
-                        if (sourceBitmap != null) {
-                            image(sourceBitmap)
-                        }
-                        text(refinedPrompt)
-                    }
+        ) {
+            is PollinationsImageOutcome.Success -> {
+                val image = outcome.image
+                val verifiedFormat = detectDecodedImageFormat(image.bytes)
+                if (image.bytes.size < PollinationsImageService.MIN_VALID_IMAGE_BYTES || verifiedFormat == null) {
+                    return@withContext CreativeStudioOutcome.Failed(
+                        reason = "Pollinations returned invalid or corrupted image data (${image.bytes.size} bytes). No image was saved.",
+                        mayRequireBlazeBilling = false
+                    )
+                }
+                val (mimeType, ext) = verifiedFormat
+                val safeUserDir = userId.replace(Regex("[^A-Za-z0-9_\\-]"), "_")
+                val outDir = File(context.filesDir, "creative_studio/$safeUserDir").apply { mkdirs() }
+                val fileName = "alpha_pollinations_${mode.name.lowercase()}_${UUID.randomUUID().toString().take(8)}.$ext"
+                val outFile = File(outDir, fileName)
+                outFile.writeBytes(image.bytes)
+                val modelNote = image.modelUsed?.let { " (model: $it)" } ?: ""
+                CreativeStudioOutcome.Success(
+                    localFilePath = outFile.absolutePath,
+                    fileName = fileName,
+                    sizeBytes = outFile.length(),
+                    mode = mode,
+                    caption = "Generated with Pollinations$modelNote — optional free public text-to-image endpoint (separate from Gemini text AI).",
+                    refinedPrompt = cleanedPrompt,
+                    mimeType = mimeType
                 )
             }
-
-            val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
-            val generatedBitmap = parts.filterIsInstance<ImagePart>().firstOrNull()?.image
-            val textCaption = response.text?.trim().orEmpty()
-
-            if (generatedBitmap == null) {
-                val hint = textCaption.ifBlank {
-                    "The model completed without returning an image binary."
-                }
-                return@withContext CreativeStudioOutcome.Failed(
-                    reason = "Creative Studio did not receive an image from $IMAGE_MODEL_NAME. $hint",
-                    mayRequireBlazeBilling = false
-                )
-            }
-
-            val safeUserDir = userId.replace(Regex("[^A-Za-z0-9_\\-]"), "_")
-            val outDir = File(context.filesDir, "creative_studio/$safeUserDir").apply { mkdirs() }
-            val fileName = "alpha_${mode.name.lowercase()}_${UUID.randomUUID().toString().take(8)}.png"
-            val outFile = File(outDir, fileName)
-            FileOutputStream(outFile).use { stream ->
-                generatedBitmap.compress(Bitmap.CompressFormat.PNG, 95, stream)
-            }
-
-            CreativeStudioOutcome.Success(
-                localFilePath = outFile.absolutePath,
-                fileName = fileName,
-                sizeBytes = outFile.length(),
-                mode = mode,
-                caption = textCaption.ifBlank { "${mode.label} completed cleanly." },
-                refinedPrompt = refinedPrompt
+            is PollinationsImageOutcome.RateLimited -> CreativeStudioOutcome.Failed(
+                reason = outcome.reason,
+                mayRequireBlazeBilling = false
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Creative Studio generation failed", e)
-            val msg = e.localizedMessage ?: "Image generation request failed."
-            val lower = msg.lowercase()
-            val billingLikely = lower.contains("billing") ||
-                lower.contains("blaze") ||
-                lower.contains("403") ||
-                lower.contains("402") ||
-                lower.contains("quota") ||
-                lower.contains("permission")
-            val clearReason = if (billingLikely) {
-                "Creative Studio could not generate the image via Firebase AI Logic ($IMAGE_MODEL_NAME): $msg. Note: Firebase image generation models require the Firebase Blaze plan and valid App Check / API access."
-            } else {
-                "Creative Studio could not generate the image right now: $msg"
-            }
-            CreativeStudioOutcome.Failed(
-                reason = clearReason,
-                mayRequireBlazeBilling = billingLikely
+            is PollinationsImageOutcome.PaymentOrCooldownRequired -> CreativeStudioOutcome.Failed(
+                reason = outcome.reason,
+                mayRequireBlazeBilling = false
+            )
+            is PollinationsImageOutcome.Failed -> CreativeStudioOutcome.Failed(
+                reason = outcome.reason,
+                mayRequireBlazeBilling = false
             )
         }
     }

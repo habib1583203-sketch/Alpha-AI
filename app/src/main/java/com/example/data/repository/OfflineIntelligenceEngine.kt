@@ -218,7 +218,7 @@ class OfflineIntelligenceEngine(
                 asksCodeRun ->
                     sb.append("- **Unsupported Request:** Sandbox code execution is unavailable offline and unconfigured in this standalone APK.\n")
                 executionPlan?.primaryRoute == ExecutionRoute.CREATIVE_STUDIO ->
-                    sb.append("- **Unsupported Offline:** AI image generation and photo editing require an online Firebase AI Logic connection.\n")
+                    sb.append("- **Unsupported Offline:** AI image generation and editing are currently disabled. Authentic photograph search and Vision AI image analysis require an internet connection.\n")
                 executionPlan?.primaryRoute == ExecutionRoute.TRANSLATION ->
                     sb.append("- **Unsupported Offline:** Live neural/MyMemory translation requires an internet connection; no offline translation pack is bundled locally.\n")
                 else ->

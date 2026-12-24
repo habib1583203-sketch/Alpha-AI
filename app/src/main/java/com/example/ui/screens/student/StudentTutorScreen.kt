@@ -335,7 +335,7 @@ fun StudentTutorScreen(
                                                 if (currentSpeakingId == msg.id) ttsHelper.stop()
                                                 else ttsHelper.speak(msg.content, id = msg.id)
                                             },
-                                            modifier = Modifier.size(30.dp)
+                                            modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
                                             Icon(
                                                 imageVector = if (currentSpeakingId == msg.id) Icons.AutoMirrored.Filled.VolumeUp else Icons.Default.VolumeMute,
@@ -350,7 +350,7 @@ fun StudentTutorScreen(
                                                 cb.setPrimaryClip(ClipData.newPlainText("Alpha Tutor", msg.content))
                                                 Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                             },
-                                            modifier = Modifier.size(30.dp)
+                                            modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
                                             Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = AlphaGray, modifier = Modifier.size(14.dp))
                                         }
@@ -432,7 +432,10 @@ fun StudentTutorScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            IconButton(onClick = { studentViewModel.clearTutorAttachment() }, modifier = Modifier.size(24.dp)) {
+                            IconButton(
+                                onClick = { studentViewModel.clearTutorAttachment() },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
                                 Icon(Icons.Default.Close, contentDescription = "Remove attachment", tint = AlphaGray, modifier = Modifier.size(16.dp))
                             }
                         }

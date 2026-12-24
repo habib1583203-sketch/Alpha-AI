@@ -1,22 +1,24 @@
-export type QuotaEndpointKey = "search" | "image";
+export type QuotaEndpointKey = "search" | "image_search" | "image";
 
 export interface DailyQuotaLimits {
   readonly search: number;
+  readonly image_search: number;
   readonly image: number;
 }
 
 /**
  * Conservative local/prototype daily UTC quota defaults per verified UID.
- * Final production limits can be adjusted via Worker Env vars (DAILY_QUOTA_SEARCH / DAILY_QUOTA_IMAGE)
- * without changing code logic.
+ * Final production limits can be adjusted via Worker Env vars
+ * (DAILY_QUOTA_SEARCH / DAILY_QUOTA_IMAGE_SEARCH / DAILY_QUOTA_IMAGE) without changing code logic.
  */
 export const DEFAULT_DAILY_QUOTA_LIMITS: DailyQuotaLimits = {
   search: 20,
+  image_search: 5,
   image: 5
 };
 
 export const DEFAULT_REPLAY_RETENTION_CHECK_ENDPOINTS: readonly QuotaEndpointKey[] =
-  ["image"];
+  ["image_search", "image"];
 export const DEFAULT_MAX_USAGE_RETENTION_DAYS = 7;
 export const DEFAULT_CLEANUP_BATCH_SIZE = 200;
 export const DEFAULT_CLEANUP_ALARM_DELAY_MS = 60 * 60 * 1000; // 1 hour (replay-bearing DO)
@@ -41,6 +43,11 @@ export interface DurableObjectStorageLike {
   transactionSync<T>(closure: () => T): T;
   getAlarm?(): Promise<number | null>;
   setAlarm?(scheduledTime: number | Date): Promise<void>;
+}
+
+export interface DurableObjectAlarmInvocationInfo {
+  readonly retryCount: number;
+  readonly isRetry: boolean;
 }
 
 export interface DurableObjectStateLike {
@@ -134,7 +141,7 @@ function isValidLimit(value: unknown): value is number {
 }
 
 function isValidEndpoint(value: unknown): value is QuotaEndpointKey {
-  return value === "search" || value === "image";
+  return value === "search" || value === "image_search" || value === "image";
 }
 
 function isValidUtcDateString(value: unknown): value is string {
@@ -225,6 +232,9 @@ export function resolveQuotaEndpoint(pathname: string): QuotaEndpointKey | null 
   if (pathname === "/v1/proxy/search") {
     return "search";
   }
+  if (pathname === "/v1/proxy/image-search") {
+    return "image_search";
+  }
   if (pathname === "/v1/proxy/image") {
     return "image";
   }
@@ -234,6 +244,7 @@ export function resolveQuotaEndpoint(pathname: string): QuotaEndpointKey | null 
 export function resolveDailyQuotaLimits(
   envLimits?: {
     readonly DAILY_QUOTA_SEARCH?: string;
+    readonly DAILY_QUOTA_IMAGE_SEARCH?: string;
     readonly DAILY_QUOTA_IMAGE?: string;
   },
   overrides?: Partial<DailyQuotaLimits>
@@ -250,10 +261,25 @@ export function resolveDailyQuotaLimits(
     overrides?.search !== undefined && isValidLimit(overrides.search)
       ? overrides.search
       : undefined;
+  const imageSearchOverride =
+    overrides?.image_search !== undefined && isValidLimit(overrides.image_search)
+      ? overrides.image_search
+      : undefined;
   const imageOverride =
     overrides?.image !== undefined && isValidLimit(overrides.image)
       ? overrides.image
       : undefined;
+
+  const resolvedImage =
+    imageOverride ??
+    parsePositiveLimit(
+      envLimits?.DAILY_QUOTA_IMAGE,
+      DEFAULT_DAILY_QUOTA_LIMITS.image
+    );
+  const imageSearchFallback = parsePositiveLimit(
+    envLimits?.DAILY_QUOTA_IMAGE,
+    DEFAULT_DAILY_QUOTA_LIMITS.image_search
+  );
 
   return {
     search:
@@ -262,12 +288,10 @@ export function resolveDailyQuotaLimits(
         envLimits?.DAILY_QUOTA_SEARCH,
         DEFAULT_DAILY_QUOTA_LIMITS.search
       ),
-    image:
-      imageOverride ??
-      parsePositiveLimit(
-        envLimits?.DAILY_QUOTA_IMAGE,
-        DEFAULT_DAILY_QUOTA_LIMITS.image
-      )
+    image_search:
+      imageSearchOverride ??
+      parsePositiveLimit(envLimits?.DAILY_QUOTA_IMAGE_SEARCH, imageSearchFallback),
+    image: resolvedImage
   };
 }
 
@@ -766,7 +790,11 @@ export class UserQuotaDO {
     return promise;
   }
 
-  async alarm(nowSecondsOverride?: number): Promise<CleanupBatchResult> {
+  /**
+   * Deterministic cleanup runner used both by Cloudflare's `alarm(alarmInfo)` entrypoint
+   * and by local tests needing an explicit `nowSecondsOverride` and cleanup stats.
+   */
+  async runScheduledCleanup(nowSecondsOverride?: number): Promise<CleanupBatchResult> {
     const nowSeconds =
       nowSecondsOverride !== undefined && isValidUnixSeconds(nowSecondsOverride)
         ? nowSecondsOverride
@@ -792,6 +820,10 @@ export class UserQuotaDO {
     }
 
     return result;
+  }
+
+  async alarm(_alarmInfo?: DurableObjectAlarmInvocationInfo): Promise<void> {
+    await this.runScheduledCleanup();
   }
 
   async fetch(request: Request): Promise<Response> {

@@ -435,6 +435,12 @@ class CloudBackupService(
         _state.value = CloudBackupState.LocalOnly
     }
 
+    fun setIdle() {
+        if (_state.value is CloudBackupState.LocalOnly) {
+            _state.value = CloudBackupState.Idle
+        }
+    }
+
     suspend fun syncBackup(
         userId: String,
         isOnline: Boolean = true

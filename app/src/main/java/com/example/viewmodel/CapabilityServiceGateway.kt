@@ -73,6 +73,16 @@ interface CapabilityServiceGateway {
         mode: CreativeStudioMode,
         sourceBitmap: Bitmap?
     ): CreativeStudioOutcome
+    suspend fun generateImageWithPollinations(
+        context: Context,
+        userId: String,
+        userPrompt: String,
+        mode: CreativeStudioMode,
+        dataSaving: Boolean = false
+    ): CreativeStudioOutcome = CreativeStudioOutcome.Failed(
+        reason = "Pollinations image generation provider is not configured in this gateway.",
+        mayRequireBlazeBilling = false
+    )
     suspend fun generateGeminiStream(
         prompt: String,
         recentHistory: List<Pair<String, String>>,
@@ -93,6 +103,7 @@ interface CapabilityServiceGateway {
         publicCreatorMedia: List<AdminMediaRecord>,
         preferredPersonality: SmartPersonality,
         automationContextNote: String?,
+        dataSaving: Boolean = false,
         onChunk: (String) -> Unit
     ): String
     suspend fun translateWithGemini(
@@ -207,6 +218,20 @@ class LiveCapabilityServiceGateway(
         sourceBitmap = sourceBitmap
     )
 
+    override suspend fun generateImageWithPollinations(
+        context: Context,
+        userId: String,
+        userPrompt: String,
+        mode: CreativeStudioMode,
+        dataSaving: Boolean
+    ): CreativeStudioOutcome = CreativeStudioService.requestPollinationsImageGeneration(
+        context = context,
+        userId = userId,
+        userPrompt = userPrompt,
+        mode = mode,
+        dataSaving = dataSaving
+    )
+
     override suspend fun generateGeminiStream(
         prompt: String,
         recentHistory: List<Pair<String, String>>,
@@ -227,6 +252,7 @@ class LiveCapabilityServiceGateway(
         publicCreatorMedia: List<AdminMediaRecord>,
         preferredPersonality: SmartPersonality,
         automationContextNote: String?,
+        dataSaving: Boolean,
         onChunk: (String) -> Unit
     ): String = aiRepository.generateStream(
         prompt = prompt,
@@ -248,6 +274,7 @@ class LiveCapabilityServiceGateway(
         publicCreatorMedia = publicCreatorMedia,
         preferredPersonality = preferredPersonality,
         automationContextNote = automationContextNote,
+        dataSaving = dataSaving,
         onChunk = onChunk
     )
 

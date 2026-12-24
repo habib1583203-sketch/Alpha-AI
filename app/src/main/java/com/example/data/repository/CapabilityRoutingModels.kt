@@ -35,7 +35,7 @@ enum class ExecutionRoute(
     TRANSLATION("OnlineTranslatorService (MyMemory)", isDeterministicTool = true, usesLlm = false),
     FUN_CONTENT("QuotesJokesFactsService (Free APIs)", isDeterministicTool = true, usesLlm = false),
     REAL_PHOTO_SEARCH("RealTimeSearchService (Wikimedia Photos)", isDeterministicTool = true, usesLlm = false),
-    CREATIVE_STUDIO("CreativeStudioService (Gemini Image)", isDeterministicTool = false, usesLlm = true),
+    CREATIVE_STUDIO("CreativeStudioService (Optional Image Provider)", isDeterministicTool = false, usesLlm = false),
     AUTOMATION_FILE_ORG("SmartTaskAutomationService (File Organization)", isDeterministicTool = true, usesLlm = false),
     AUTOMATION_REMINDER("SmartTaskAutomationService (Scheduled Reminder)", isDeterministicTool = true, usesLlm = false),
     WEB_SEARCH("RealTimeSearchService + Gemini Synthesis", isDeterministicTool = false, usesLlm = true),

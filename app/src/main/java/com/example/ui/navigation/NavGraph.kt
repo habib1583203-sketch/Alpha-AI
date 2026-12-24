@@ -70,6 +70,7 @@ fun AlphaNavHost(
     val matchingMemoriesForSearch by chatViewModel.matchingMemoriesForSearch.collectAsStateWithLifecycle()
     val matchingNotesForSearch by chatViewModel.matchingNotesForSearch.collectAsStateWithLifecycle()
     val isNetworkOnline by chatViewModel.isNetworkOnline.collectAsStateWithLifecycle()
+    val workerQuotaSnapshot by chatViewModel.workerQuotaSnapshot.collectAsStateWithLifecycle()
 
     val studentViewModelLocal = studentViewModel
     val adminViewModel: AdminViewModel = viewModel()
@@ -196,6 +197,7 @@ fun AlphaNavHost(
                             chatViewModel.sendMessage(text, settings.memoryEnabled, settings)
                         }
                     },
+                    onStopGeneration = { chatViewModel.stopGeneration() },
                     onRegenerateResponse = { chatViewModel.regenerateLastResponse(settings.memoryEnabled, settings) },
                     onRunCode = if (SecureCodeSandboxService.isAvailable()) {
                         { lang, code -> chatViewModel.runCodeInSandbox(lang, code) }
@@ -341,7 +343,13 @@ fun AlphaNavHost(
                     onUpdatePreferredPersonality = { personalityId ->
                         settingsViewModel.updatePreferredPersonality(personalityId)
                     },
+                    onTogglePollinationsImageGeneration = { enabled ->
+                        settingsViewModel.togglePollinationsImageGeneration(enabled)
+                    },
                     isNetworkOnline = isNetworkOnline,
+                    workerConfigured = com.example.data.network.RealTimeSearchService.currentWorkerConfig().isConfigured,
+                    isUserSignedIn = userProfile.isAuthenticated,
+                    workerQuotaSnapshot = workerQuotaSnapshot,
                     onBack = { navController.popBackStack() }
                 )
             }
@@ -461,7 +469,8 @@ fun AlphaNavHost(
                         studentViewModel.selectTutorMode(
                             mode = mode,
                             subject = subject,
-                            starterPrompt = "Teach me \"$topic\" in $subject step by step with simple real-life examples."
+                            starterPrompt = "Teach me \"$topic\" in $subject step by step with simple real-life examples.",
+                            dataSaving = settings.dataSaving
                         )
                         navController.navigate(Screen.StudentTutor.route)
                     },

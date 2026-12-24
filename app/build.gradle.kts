@@ -19,6 +19,18 @@ android {
     versionCode = 1
     versionName = "1.0.0"
 
+    val rawWorkerUrl = sequenceOf(
+      System.getenv("ALPHA_WORKER_BASE_URL"),
+      rootProject.file(".env").takeIf { it.isFile }?.readLines()
+        ?.firstOrNull { it.trimStart().startsWith("ALPHA_WORKER_BASE_URL=") }
+        ?.substringAfter("=")
+    ).filterNotNull()
+      .map { it.trim().removeSurrounding("\"").removeSurrounding("'").trim() }
+      .firstOrNull { it.isNotBlank() }
+      .orEmpty()
+    val escapedWorkerUrl = rawWorkerUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", "ALPHA_WORKER_BASE_URL", "\"$escapedWorkerUrl\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -87,6 +99,7 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("ALPHA_WORKER_BASE_URL")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

@@ -395,7 +395,7 @@ fun BookTutorScreen(
                                                 if (currentSpeakingId == msg.id) ttsHelper.stop()
                                                 else ttsHelper.speak(msg.content, id = msg.id)
                                             },
-                                            modifier = Modifier.size(30.dp)
+                                            modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
                                             Icon(
                                                 imageVector = if (currentSpeakingId == msg.id) Icons.AutoMirrored.Filled.VolumeUp else Icons.Default.VolumeMute,
@@ -410,7 +410,7 @@ fun BookTutorScreen(
                                                 cb.setPrimaryClip(ClipData.newPlainText("Alpha Book Tutor", msg.content))
                                                 Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                             },
-                                            modifier = Modifier.size(30.dp)
+                                            modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
                                             Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = AlphaGray, modifier = Modifier.size(14.dp))
                                         }

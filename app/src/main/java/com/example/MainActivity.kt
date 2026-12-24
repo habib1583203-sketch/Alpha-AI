@@ -30,7 +30,9 @@ open class MainActivity : ComponentActivity() {
       AlphaAITheme {
         val chatViewModel: ChatViewModel = viewModel()
         val authViewModel: AuthViewModel = viewModel()
-        val settingsViewModel: SettingsViewModel = viewModel()
+        val settingsViewModel: SettingsViewModel = viewModel(
+          factory = SettingsViewModel.factory(applicationContext)
+        )
         val studentViewModel: StudentViewModel = viewModel()
 
         AlphaNavHost(

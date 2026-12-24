@@ -1,12 +1,24 @@
-import type { ValidatedSearchPayload } from "../proxy-contract.ts";
+import type { ValidatedImagePayload, ValidatedSearchPayload } from "../proxy-contract.ts";
+import {
+  acquireGlobalDirectFallbackLease,
+  acquireGlobalProbePermit,
+  recordGlobalExaFailureAndAcquireFallback,
+  releaseGlobalAmbiguousProbe,
+  releaseGlobalFallbackLease,
+  reportGlobalProbeSuccess,
+  resolveGlobalCircuitConfig,
+  type GlobalCircuitSnapshot
+} from "../provider-circuit-do.ts";
 import {
   refundDailyQuota,
-  type DurableObjectNamespaceLike
+  type DurableObjectNamespaceLike,
+  type QuotaEndpointKey
 } from "../user-quota-do.ts";
 import { searchWithExa } from "./exa-search.ts";
 import { searchWithTavily } from "./tavily-search.ts";
 import {
   isNonEmptySecret,
+  type NormalizedImageGenerationResponse,
   type NormalizedImageSearchResponse,
   type NormalizedSearchResponse,
   type ProviderCallOptions,
@@ -16,12 +28,23 @@ import {
   isValidWikimediaUserAgent,
   searchWikimediaImages
 } from "./wikimedia-image.ts";
+import {
+  generateImageWithWorkersAi,
+  isWorkersAiConfigured,
+  type WorkersAiBindingLike
+} from "./workers-ai-image.ts";
 
 export interface ProviderEnv {
   readonly EXA_API_KEY?: string;
   readonly TAVILY_API_KEY?: string;
   readonly WIKIMEDIA_USER_AGENT?: string;
+  readonly AI?: WorkersAiBindingLike;
   readonly USER_QUOTA_DO?: DurableObjectNamespaceLike;
+  readonly PROVIDER_CIRCUIT_DO?: DurableObjectNamespaceLike;
+  readonly DAILY_TAVILY_FALLBACK_BUDGET?: string;
+  readonly TAVILY_MAX_FALLBACK_IN_FLIGHT?: string;
+  readonly EXA_CIRCUIT_FAILURE_THRESHOLD?: string;
+  readonly EXA_CIRCUIT_COOLDOWN_MS?: string;
 }
 
 export interface DebitContext {
@@ -80,6 +103,7 @@ export interface ExaFailureTransition {
  * Stores strictly scalar counters/timestamps/state — NEVER secrets, UIDs, debit IDs, or queries.
  */
 export class ExaCircuitBreaker {
+  private readonly explicitConfig: ExaCircuitBreakerConfig;
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
   private readonly maxFallbackInFlight: number;
@@ -89,9 +113,28 @@ export class ExaCircuitBreaker {
   private consecutiveFailures = 0;
   private openUntilMs = 0;
   private probeInFlight = false;
+  private remoteProbeLeaseExpiresAtMs = 0;
   private fallbackInFlight = 0;
 
   constructor(config: ExaCircuitBreakerConfig = {}) {
+    this.explicitConfig = {
+      ...(config.failureThreshold !== undefined
+        ? {
+            failureThreshold: Math.max(1, Math.floor(config.failureThreshold))
+          }
+        : {}),
+      ...(config.cooldownMs !== undefined
+        ? { cooldownMs: Math.max(1_000, Math.floor(config.cooldownMs)) }
+        : {}),
+      ...(config.maxFallbackInFlight !== undefined
+        ? {
+            maxFallbackInFlight: Math.max(
+              1,
+              Math.floor(config.maxFallbackInFlight)
+            )
+          }
+        : {})
+    };
     this.failureThreshold = Math.max(
       1,
       Math.floor(config.failureThreshold ?? DEFAULT_EXA_FAILURE_THRESHOLD)
@@ -104,6 +147,32 @@ export class ExaCircuitBreaker {
       1,
       Math.floor(config.maxFallbackInFlight ?? DEFAULT_MAX_FALLBACK_IN_FLIGHT)
     );
+  }
+
+  getExplicitConfig(): ExaCircuitBreakerConfig {
+    return this.explicitConfig;
+  }
+
+  isPermitCurrent(isProbe: boolean, permitEpoch: number): boolean {
+    if (permitEpoch !== this.epoch) {
+      return false;
+    }
+    return isProbe ? this.state === "half_open" : this.state === "closed";
+  }
+
+  syncFromGlobal(
+    snapshot: GlobalCircuitSnapshot,
+    localProbeActive = false
+  ): void {
+    this.state = snapshot.state;
+    this.epoch = snapshot.epoch;
+    this.consecutiveFailures = snapshot.consecutiveFailures;
+    this.openUntilMs = snapshot.openUntilMs;
+    this.probeInFlight = snapshot.state === "half_open" && localProbeActive;
+    this.remoteProbeLeaseExpiresAtMs =
+      snapshot.state === "half_open" && !localProbeActive
+        ? snapshot.probeLeaseExpiresAtMs
+        : 0;
   }
 
   acquireExaPermit(nowMs: number): ExaPermit {
@@ -123,11 +192,18 @@ export class ExaCircuitBreaker {
       this.state = "half_open";
       this.epoch += 1;
       this.probeInFlight = true;
+      this.remoteProbeLeaseExpiresAtMs = 0;
       return { allowed: true, isProbe: true, epoch: this.epoch };
     }
 
-    // Half-open with active probe: reject concurrent callers without invoking upstream.
-    return { allowed: false, retryAfterSeconds: "5" };
+    // Half-open: reject concurrent callers unless a synced remote lease expired.
+    if (this.probeInFlight || nowMs < this.remoteProbeLeaseExpiresAtMs) {
+      return { allowed: false, retryAfterSeconds: "5" };
+    }
+    this.epoch += 1;
+    this.probeInFlight = true;
+    this.remoteProbeLeaseExpiresAtMs = 0;
+    return { allowed: true, isProbe: true, epoch: this.epoch };
   }
 
   /**
@@ -170,7 +246,8 @@ export class ExaCircuitBreaker {
   recordExaEligibleFailure(
     nowMs: number,
     isProbe: boolean,
-    permitEpoch: number
+    permitEpoch: number,
+    overrides?: { readonly failureThreshold?: number; readonly cooldownMs?: number }
   ): ExaFailureTransition {
     if (permitEpoch !== this.epoch) {
       return {
@@ -178,6 +255,15 @@ export class ExaCircuitBreaker {
         allowFallback: false
       };
     }
+
+    const effectiveFailureThreshold =
+      overrides?.failureThreshold !== undefined
+        ? Math.max(1, Math.floor(overrides.failureThreshold))
+        : this.failureThreshold;
+    const effectiveCooldownMs =
+      overrides?.cooldownMs !== undefined
+        ? Math.max(1_000, Math.floor(overrides.cooldownMs))
+        : this.cooldownMs;
 
     if (isProbe) {
       if (this.state !== "half_open" || !this.probeInFlight) {
@@ -189,8 +275,8 @@ export class ExaCircuitBreaker {
       this.probeInFlight = false;
       this.state = "open";
       this.epoch += 1;
-      this.consecutiveFailures = this.failureThreshold;
-      this.openUntilMs = nowMs + this.cooldownMs;
+      this.consecutiveFailures = effectiveFailureThreshold;
+      this.openUntilMs = nowMs + effectiveCooldownMs;
       return { circuitOpen: true, allowFallback: true };
     }
 
@@ -199,10 +285,10 @@ export class ExaCircuitBreaker {
     }
 
     this.consecutiveFailures += 1;
-    if (this.consecutiveFailures >= this.failureThreshold) {
+    if (this.consecutiveFailures >= effectiveFailureThreshold) {
       this.state = "open";
       this.epoch += 1;
-      this.openUntilMs = nowMs + this.cooldownMs;
+      this.openUntilMs = nowMs + effectiveCooldownMs;
       return { circuitOpen: true, allowFallback: true };
     }
 
@@ -213,21 +299,34 @@ export class ExaCircuitBreaker {
    * Releases a half-open probe slot on non-eligible/ambiguous Exa outcomes strictly if
    * the permit epoch still matches the active half_open probe (fails closed into open).
    */
-  releaseAmbiguousProbe(nowMs: number, isProbe: boolean, permitEpoch: number): void {
+  releaseAmbiguousProbe(
+    nowMs: number,
+    isProbe: boolean,
+    permitEpoch: number,
+    cooldownMs?: number
+  ): void {
     if (!isProbe || permitEpoch !== this.epoch) {
       return;
     }
     if (this.state !== "half_open" || !this.probeInFlight) {
       return;
     }
+    const effectiveCooldownMs =
+      cooldownMs !== undefined
+        ? Math.max(1_000, Math.floor(cooldownMs))
+        : this.cooldownMs;
     this.probeInFlight = false;
     this.state = "open";
     this.epoch += 1;
-    this.openUntilMs = nowMs + this.cooldownMs;
+    this.openUntilMs = nowMs + effectiveCooldownMs;
   }
 
-  tryAcquireFallbackSlot(): boolean {
-    if (this.fallbackInFlight >= this.maxFallbackInFlight) {
+  tryAcquireFallbackSlot(maxInFlight?: number): boolean {
+    const effectiveMaxInFlight =
+      maxInFlight !== undefined
+        ? Math.max(1, Math.floor(maxInFlight))
+        : this.maxFallbackInFlight;
+    if (this.fallbackInFlight >= effectiveMaxInFlight) {
       return false;
     }
     this.fallbackInFlight += 1;
@@ -246,6 +345,7 @@ export class ExaCircuitBreaker {
     this.consecutiveFailures = 0;
     this.openUntilMs = 0;
     this.probeInFlight = false;
+    this.remoteProbeLeaseExpiresAtMs = 0;
     this.fallbackInFlight = 0;
   }
 }
@@ -255,7 +355,7 @@ export const defaultExaCircuitBreaker = new ExaCircuitBreaker();
 async function refundConfirmedDebit(
   env: ProviderEnv,
   debit: DebitContext,
-  endpoint: "search" | "image"
+  endpoint: QuotaEndpointKey
 ): Promise<{ readonly refunded: boolean; readonly remainingQuota: number | null }> {
   const refundOutcome = await refundDailyQuota(env.USER_QUOTA_DO, debit.uid, {
     debitId: debit.debitId,
@@ -280,7 +380,7 @@ async function refundConfirmedDebit(
 async function maybeRefundOnEligibleFailure<T>(
   env: ProviderEnv,
   debit: DebitContext,
-  endpoint: "search" | "image",
+  endpoint: QuotaEndpointKey,
   result: ProviderCallResult<T>
 ): Promise<{ readonly refunded: boolean; readonly remainingQuota: number | null }> {
   if (result.ok || !result.refundable) {
@@ -326,9 +426,10 @@ export async function executeSearchWithFallback(
   let finalResult: ProviderCallResult<NormalizedSearchResponse>;
 
   if (hasExa) {
-    const permit = breaker.acquireExaPermit(nowMs);
-    if (!permit.allowed) {
-      // Confirmed pre-dispatch rejection: neither Exa nor Tavily was called.
+    const globalConfig = resolveGlobalCircuitConfig(env, breaker.getExplicitConfig());
+    const localPermit = breaker.acquireExaPermit(nowMs);
+    if (!localPermit.allowed) {
+      // Confirmed pre-dispatch rejection (local fast path, 0 DO RPCs): neither Exa nor Tavily was called.
       const shortCircuitResult: ProviderCallResult<NormalizedSearchResponse> = {
         ok: false,
         reason: "service_overloaded",
@@ -336,7 +437,7 @@ export async function executeSearchWithFallback(
         fallbackEligible: false,
         clientStatus: 503,
         clientError: "search_unavailable",
-        retryAfterSeconds: permit.retryAfterSeconds
+        retryAfterSeconds: localPermit.retryAfterSeconds
       };
       const { refunded, remainingQuota } = await refundConfirmedDebit(
         env,
@@ -351,12 +452,110 @@ export async function executeSearchWithFallback(
       };
     }
 
+    let isProbe = localPermit.isProbe;
+    let permitEpoch = localPermit.epoch;
+    let probeLeaseId: string | null = null;
+
+    if (isProbe) {
+      // Cooldown expired locally: coordinate with ProviderCircuitDO for single global half-open probe lease.
+      const globalProbe = await acquireGlobalProbePermit(env.PROVIDER_CIRCUIT_DO, {
+        nowMs,
+        cooldownMs: globalConfig.cooldownMs,
+        probeLeaseTtlMs: globalConfig.probeLeaseTtlMs
+      });
+      if (!globalProbe.ok) {
+        // Fail closed if ProviderCircuitDO is unavailable during half-open coordination.
+        breaker.releaseAmbiguousProbe(
+          nowMs,
+          true,
+          permitEpoch,
+          globalConfig.cooldownMs
+        );
+        const shortCircuitResult: ProviderCallResult<NormalizedSearchResponse> = {
+          ok: false,
+          reason: "service_overloaded",
+          refundable: true,
+          fallbackEligible: false,
+          clientStatus: 503,
+          clientError: "search_unavailable",
+          retryAfterSeconds: "5"
+        };
+        const { refunded, remainingQuota } = await refundConfirmedDebit(
+          env,
+          debit,
+          "search"
+        );
+        return {
+          configured: true,
+          result: shortCircuitResult,
+          refunded,
+          remainingQuota
+        };
+      }
+
+      if (!globalProbe.granted) {
+        breaker.syncFromGlobal(globalProbe.snapshot, false);
+        const shortCircuitResult: ProviderCallResult<NormalizedSearchResponse> = {
+          ok: false,
+          reason: "service_overloaded",
+          refundable: true,
+          fallbackEligible: false,
+          clientStatus: 503,
+          clientError: "search_unavailable",
+          retryAfterSeconds: globalProbe.retryAfterSeconds
+        };
+        const { refunded, remainingQuota } = await refundConfirmedDebit(
+          env,
+          debit,
+          "search"
+        );
+        return {
+          configured: true,
+          result: shortCircuitResult,
+          refunded,
+          remainingQuota
+        };
+      }
+
+      breaker.syncFromGlobal(globalProbe.snapshot, globalProbe.isProbe);
+      isProbe = globalProbe.isProbe;
+      permitEpoch = globalProbe.snapshot.epoch;
+      probeLeaseId = globalProbe.probeLeaseId;
+    }
+
     let exaResult: ProviderCallResult<NormalizedSearchResponse>;
     try {
       exaResult = await searchWithExa(payload, env.EXA_API_KEY, callOptions);
     } catch {
       const outcomeNowMs = options.nowMs ?? Date.now();
-      breaker.releaseAmbiguousProbe(outcomeNowMs, permit.isProbe, permit.epoch);
+      if (isProbe && probeLeaseId) {
+        const releaseOutcome = await releaseGlobalAmbiguousProbe(
+          env.PROVIDER_CIRCUIT_DO,
+          {
+            epoch: permitEpoch,
+            probeLeaseId,
+            nowMs: outcomeNowMs,
+            cooldownMs: globalConfig.cooldownMs
+          }
+        );
+        if (releaseOutcome.ok) {
+          breaker.syncFromGlobal(releaseOutcome.snapshot, false);
+        } else {
+          breaker.releaseAmbiguousProbe(
+            outcomeNowMs,
+            true,
+            permitEpoch,
+            globalConfig.cooldownMs
+          );
+        }
+      } else {
+        breaker.releaseAmbiguousProbe(
+          outcomeNowMs,
+          isProbe,
+          permitEpoch,
+          globalConfig.cooldownMs
+        );
+      }
       return {
         configured: true,
         result: {
@@ -375,7 +574,24 @@ export async function executeSearchWithFallback(
     const outcomeNowMs = options.nowMs ?? Date.now();
 
     if (exaResult.ok) {
-      breaker.recordExaSuccess(permit.isProbe, permit.epoch);
+      if (isProbe && probeLeaseId) {
+        const reportOutcome = await reportGlobalProbeSuccess(
+          env.PROVIDER_CIRCUIT_DO,
+          {
+            epoch: permitEpoch,
+            probeLeaseId,
+            nowMs: outcomeNowMs
+          }
+        );
+        if (reportOutcome.ok) {
+          breaker.syncFromGlobal(reportOutcome.snapshot, false);
+        } else {
+          breaker.recordExaSuccess(true, permitEpoch);
+        }
+      } else {
+        // Healthy closed Exa request: 0 DO RPCs.
+        breaker.recordExaSuccess(false, permitEpoch);
+      }
       return {
         configured: true,
         result: exaResult,
@@ -385,56 +601,236 @@ export async function executeSearchWithFallback(
     }
 
     if (exaResult.fallbackEligible) {
-      // Record failure BEFORE deciding fallback. Only the transition returned with
-      // allowFallback === true may invoke Tavily; late failures from earlier epochs
-      // cannot trigger additional fallback waves after the circuit has opened.
-      const transition = breaker.recordExaEligibleFailure(
-        outcomeNowMs,
-        permit.isProbe,
-        permit.epoch
-      );
-
-      if (transition.allowFallback && hasTavily && breaker.tryAcquireFallbackSlot()) {
-        try {
-          const tavilyResult = await searchWithTavily(
-            payload,
-            env.TAVILY_API_KEY,
-            callOptions
+      if (!isProbe && !breaker.isPermitCurrent(false, permitEpoch)) {
+        // Stale non-probe failure from a superseded local epoch cannot trigger fallback.
+        finalResult = exaResult;
+      } else if (!hasTavily) {
+        breaker.recordExaEligibleFailure(outcomeNowMs, isProbe, permitEpoch, {
+          failureThreshold: globalConfig.failureThreshold,
+          cooldownMs: globalConfig.cooldownMs
+        });
+        if (isProbe && probeLeaseId) {
+          const releaseOutcome = await releaseGlobalAmbiguousProbe(
+            env.PROVIDER_CIRCUIT_DO,
+            {
+              epoch: permitEpoch,
+              probeLeaseId,
+              nowMs: outcomeNowMs,
+              cooldownMs: globalConfig.cooldownMs
+            }
           );
-          if (tavilyResult.ok) {
-            return {
-              configured: true,
-              result: {
-                ok: true,
-                data: {
-                  ...tavilyResult.data,
-                  fallbackUsed: true
-                }
-              },
-              refunded: false,
-              remainingQuota: debit.remaining
-            };
+          if (releaseOutcome.ok) {
+            breaker.syncFromGlobal(releaseOutcome.snapshot, false);
           }
-          finalResult = tavilyResult;
+        }
+        finalResult = exaResult;
+      } else if (!breaker.tryAcquireFallbackSlot(globalConfig.maxFallbackInFlight)) {
+        if (isProbe && probeLeaseId) {
+          const releaseOutcome = await releaseGlobalAmbiguousProbe(
+            env.PROVIDER_CIRCUIT_DO,
+            {
+              epoch: permitEpoch,
+              probeLeaseId,
+              nowMs: outcomeNowMs,
+              cooldownMs: globalConfig.cooldownMs
+            }
+          );
+          if (releaseOutcome.ok) {
+            breaker.syncFromGlobal(releaseOutcome.snapshot, false);
+          } else {
+            breaker.releaseAmbiguousProbe(
+              outcomeNowMs,
+              true,
+              permitEpoch,
+              globalConfig.cooldownMs
+            );
+          }
+        } else {
+          breaker.recordExaEligibleFailure(outcomeNowMs, isProbe, permitEpoch, {
+            failureThreshold: globalConfig.failureThreshold,
+            cooldownMs: globalConfig.cooldownMs
+          });
+        }
+        finalResult = exaResult;
+      } else {
+        try {
+          const globalFailure = await recordGlobalExaFailureAndAcquireFallback(
+            env.PROVIDER_CIRCUIT_DO,
+            {
+              nowMs: outcomeNowMs,
+              isProbe,
+              epoch: permitEpoch,
+              probeLeaseId,
+              failureThreshold: globalConfig.failureThreshold,
+              cooldownMs: globalConfig.cooldownMs,
+              maxFallbackInFlight: globalConfig.maxFallbackInFlight,
+              dailyFallbackBudget: globalConfig.dailyFallbackBudget,
+              fallbackLeaseTtlMs: globalConfig.fallbackLeaseTtlMs,
+              probeLeaseTtlMs: globalConfig.probeLeaseTtlMs
+            }
+          );
+
+          if (!globalFailure.ok) {
+            // Fail closed for Tavily fallback whenever ProviderCircuitDO is unavailable.
+            breaker.recordExaEligibleFailure(outcomeNowMs, isProbe, permitEpoch, {
+              failureThreshold: globalConfig.failureThreshold,
+              cooldownMs: globalConfig.cooldownMs
+            });
+            finalResult = {
+              ...exaResult,
+              clientStatus: 503,
+              clientError: "search_unavailable"
+            };
+          } else {
+            breaker.syncFromGlobal(globalFailure.snapshot, false);
+            if (!globalFailure.allowFallback || !globalFailure.fallbackLeaseId) {
+              finalResult = {
+                ...exaResult,
+                ...(globalFailure.retryAfterSeconds
+                  ? { retryAfterSeconds: globalFailure.retryAfterSeconds }
+                  : {})
+              };
+            } else {
+              try {
+                const tavilyResult = await searchWithTavily(
+                  payload,
+                  env.TAVILY_API_KEY,
+                  callOptions
+                );
+                if (tavilyResult.ok) {
+                  return {
+                    configured: true,
+                    result: {
+                      ok: true,
+                      data: {
+                        ...tavilyResult.data,
+                        fallbackUsed: true
+                      }
+                    },
+                    refunded: false,
+                    remainingQuota: debit.remaining
+                  };
+                }
+                finalResult = tavilyResult;
+              } finally {
+                await releaseGlobalFallbackLease(
+                  env.PROVIDER_CIRCUIT_DO,
+                  globalFailure.fallbackLeaseId
+                );
+              }
+            }
+          }
         } finally {
           breaker.releaseFallbackSlot();
         }
-      } else {
-        finalResult = exaResult;
       }
     } else {
-      breaker.releaseAmbiguousProbe(outcomeNowMs, permit.isProbe, permit.epoch);
+      if (isProbe && probeLeaseId) {
+        const releaseOutcome = await releaseGlobalAmbiguousProbe(
+          env.PROVIDER_CIRCUIT_DO,
+          {
+            epoch: permitEpoch,
+            probeLeaseId,
+            nowMs: outcomeNowMs,
+            cooldownMs: globalConfig.cooldownMs
+          }
+        );
+        if (releaseOutcome.ok) {
+          breaker.syncFromGlobal(releaseOutcome.snapshot, false);
+        } else {
+          breaker.releaseAmbiguousProbe(
+            outcomeNowMs,
+            true,
+            permitEpoch,
+            globalConfig.cooldownMs
+          );
+        }
+      } else {
+        breaker.releaseAmbiguousProbe(
+          outcomeNowMs,
+          isProbe,
+          permitEpoch,
+          globalConfig.cooldownMs
+        );
+      }
       finalResult = exaResult;
     }
   } else {
-    finalResult = await searchWithTavily(payload, env.TAVILY_API_KEY, callOptions);
-    if (finalResult.ok) {
-      return {
-        configured: true,
-        result: finalResult,
-        refunded: false,
-        remainingQuota: debit.remaining
+    // Tavily-only mode: still enforce local slot + ProviderCircuitDO global concurrency & daily budget.
+    const globalConfig = resolveGlobalCircuitConfig(env, breaker.getExplicitConfig());
+    if (!breaker.tryAcquireFallbackSlot(globalConfig.maxFallbackInFlight)) {
+      finalResult = {
+        ok: false,
+        reason: "service_overloaded",
+        refundable: true,
+        fallbackEligible: false,
+        clientStatus: 503,
+        clientError: "search_unavailable",
+        retryAfterSeconds: "5"
       };
+    } else {
+      try {
+        const directLease = await acquireGlobalDirectFallbackLease(
+          env.PROVIDER_CIRCUIT_DO,
+          {
+            nowMs,
+            maxFallbackInFlight: globalConfig.maxFallbackInFlight,
+            dailyFallbackBudget: globalConfig.dailyFallbackBudget,
+            fallbackLeaseTtlMs: globalConfig.fallbackLeaseTtlMs
+          }
+        );
+
+        if (!directLease.ok) {
+          finalResult = {
+            ok: false,
+            reason: "service_overloaded",
+            refundable: true,
+            fallbackEligible: false,
+            clientStatus: 503,
+            clientError: "search_unavailable",
+            retryAfterSeconds: "5"
+          };
+        } else if (!directLease.allowFallback || !directLease.fallbackLeaseId) {
+          finalResult = {
+            ok: false,
+            reason:
+              directLease.denyReason === "budget_exhausted"
+                ? "quota_exhausted"
+                : "service_overloaded",
+            refundable: true,
+            fallbackEligible: false,
+            clientStatus: 503,
+            clientError: "search_unavailable",
+            ...(directLease.retryAfterSeconds
+              ? { retryAfterSeconds: directLease.retryAfterSeconds }
+              : {})
+          };
+        } else {
+          try {
+            const tavilyResult = await searchWithTavily(
+              payload,
+              env.TAVILY_API_KEY,
+              callOptions
+            );
+            if (tavilyResult.ok) {
+              return {
+                configured: true,
+                result: tavilyResult,
+                refunded: false,
+                remainingQuota: debit.remaining
+              };
+            }
+            finalResult = tavilyResult;
+          } finally {
+            await releaseGlobalFallbackLease(
+              env.PROVIDER_CIRCUIT_DO,
+              directLease.fallbackLeaseId
+            );
+          }
+        }
+      } finally {
+        breaker.releaseFallbackSlot();
+      }
     }
   }
 
@@ -467,7 +863,7 @@ export async function executeWikimediaImageSearch(
     const { refunded, remainingQuota } = await refundConfirmedDebit(
       env,
       debit,
-      "image"
+      "image_search"
     );
     return { configured: false, refunded, remainingQuota };
   }
@@ -477,6 +873,50 @@ export async function executeWikimediaImageSearch(
     env.WIKIMEDIA_USER_AGENT,
     options
   );
+  if (result.ok) {
+    return {
+      configured: true,
+      result,
+      refunded: false,
+      remainingQuota: debit.remaining
+    };
+  }
+
+  const { refunded, remainingQuota } = await maybeRefundOnEligibleFailure(
+    env,
+    debit,
+    "image_search",
+    result
+  );
+
+  return {
+    configured: true,
+    result,
+    refunded,
+    remainingQuota
+  };
+}
+
+/**
+ * Executes Cloudflare Workers AI image generation (`@cf/black-forest-labs/flux-1-schnell`)
+ * when `env.AI` is configured. Refunds once only on confirmed pre-execution failures.
+ */
+export async function executeWorkersAiImageGeneration(
+  payload: ValidatedImagePayload,
+  env: ProviderEnv,
+  debit: DebitContext,
+  options: ProviderCallOptions = {}
+): Promise<OrchestratedOutcome<NormalizedImageGenerationResponse>> {
+  if (!isWorkersAiConfigured(env.AI)) {
+    const { refunded, remainingQuota } = await refundConfirmedDebit(
+      env,
+      debit,
+      "image"
+    );
+    return { configured: false, refunded, remainingQuota };
+  }
+
+  const result = await generateImageWithWorkersAi(payload, env.AI, options);
   if (result.ok) {
     return {
       configured: true,

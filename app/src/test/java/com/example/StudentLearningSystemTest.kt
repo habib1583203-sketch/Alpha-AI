@@ -320,4 +320,23 @@ class StudentLearningSystemTest {
         composeRule.onNodeWithTag("student_tutor_input").assertIsDisplayed()
         composeRule.onNodeWithTag("student_tutor_send").assertIsDisplayed()
     }
+
+    @Test
+    fun studentStreamingModelPairAndDataSavingDirectiveAreDistinct() {
+        val (normalPrimary, normalFallback) = StudentAiService.resolveStreamingModelPair(dataSaving = false)
+        assertEquals("gemini-4-hydrogen", normalPrimary.first)
+        assertEquals("gemini-3.5-flash-lite", normalFallback.first)
+        assertNotEquals(normalPrimary.first, normalFallback.first)
+
+        val (savingPrimary, savingFallback) = StudentAiService.resolveStreamingModelPair(dataSaving = true)
+        assertEquals("gemini-3.5-flash-lite", savingPrimary.first)
+        assertEquals("gemini-4-hydrogen", savingFallback.first)
+        assertNotEquals(savingPrimary.first, savingFallback.first)
+
+        val basePrompt = "Base tutor prompt"
+        assertEquals(basePrompt, StudentAiService.applyDataSavingDirective(basePrompt, dataSaving = false))
+        val savingPrompt = StudentAiService.applyDataSavingDirective(basePrompt, dataSaving = true)
+        assertTrue(savingPrompt.contains("DATA SAVING MODE ACTIVE"))
+        assertTrue(savingPrompt.contains(basePrompt))
+    }
 }

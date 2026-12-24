@@ -22,7 +22,8 @@ data class AppSettings(
     val memoryEnabled: Boolean = true,
     val preferredName: String = "",
     val defaultWeatherCity: String = "Islamabad",
-    val preferredPersonalityId: String = SmartPersonality.AUTO.id
+    val preferredPersonalityId: String = SmartPersonality.AUTO.id,
+    val pollinationsImageGenerationEnabled: Boolean = false
 ) {
     fun resolvedPreferredPersonality(): SmartPersonality = SmartPersonality.fromId(preferredPersonalityId)
 }

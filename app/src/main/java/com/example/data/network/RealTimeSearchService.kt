@@ -126,12 +126,36 @@ object RealTimeSearchService {
     private val searchCache = java.util.concurrent.ConcurrentHashMap<String, CachedSearchEntry>()
     @Volatile
     private var persistentPrefs: SharedPreferences? = null
+    @Volatile
+    private var workerTokenProvider: WorkerAuthTokenProvider? = null
+    @Volatile
+    private var workerConfigOverrideForTesting: WorkerProxyConfig? = null
 
     fun initPersistentCache(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         persistentPrefs = prefs
         loadCacheFromPrefs(prefs)
     }
+
+    fun initWorkerClient(context: Context) {
+        workerTokenProvider = FirebaseWorkerAuthTokenProvider(context)
+    }
+
+    internal fun setWorkerClientForTesting(
+        config: WorkerProxyConfig?,
+        tokenProvider: WorkerAuthTokenProvider?
+    ) {
+        workerConfigOverrideForTesting = config
+        workerTokenProvider = tokenProvider
+    }
+
+    internal fun resetWorkerClientForTesting() {
+        workerConfigOverrideForTesting = null
+        workerTokenProvider = null
+    }
+
+    fun currentWorkerConfig(): WorkerProxyConfig =
+        workerConfigOverrideForTesting ?: WorkerProxyConfig.fromBuildConfig()
 
     fun clearCache() {
         searchCache.clear()
@@ -364,14 +388,95 @@ object RealTimeSearchService {
         if (trimmed.isBlank()) {
             return@withContext WebSearchOutcome.Empty("Search query was blank.", "None")
         }
+        val safeCount = count.coerceIn(1, 10)
+        val locale = resolveSearchLocale(trimmed, config.wikipediaApiBaseUrl)
+        val workerCfg = currentWorkerConfig()
+        val tokenProvider = workerTokenProvider
+        val providerFailures = mutableListOf<String>()
+
+        if (workerCfg.isConfigured && tokenProvider != null && tokenProvider.isUserSignedIn()) {
+            when (val workerResp = WorkerProxyService.search(trimmed, safeCount, workerCfg, tokenProvider)) {
+                is WorkerSearchResponse.Success -> {
+                    if (workerResp.results.isNotEmpty()) {
+                        val cacheKey = "${trimmed.lowercase()}::$safeCount"
+                        saveCacheEntry(
+                            cacheKey,
+                            CachedSearchEntry(
+                                results = workerResp.results,
+                                providerLabel = workerResp.provider,
+                                cachedAtMillis = nowMillis,
+                                localeNote = locale.localeNote
+                            )
+                        )
+                        return@withContext WebSearchOutcome.Success(
+                            results = workerResp.results,
+                            providerLabel = workerResp.provider,
+                            isCached = false,
+                            cachedAtMillis = null,
+                            localeNote = locale.localeNote
+                        )
+                    }
+                    if (!config.enablePublicSources) {
+                        return@withContext WebSearchOutcome.Empty(
+                            reason = "No live results were returned by ${workerResp.provider} for \"$trimmed\".",
+                            providerLabel = workerResp.provider,
+                            localeNote = locale.localeNote
+                        )
+                    }
+                    providerFailures.add("${workerResp.provider} (0 results)")
+                }
+                is WorkerSearchResponse.QuotaExceeded -> {
+                    return@withContext WebSearchOutcome.Failed(
+                        reason = workerResp.reason,
+                        providerLabel = "Alpha Worker Proxy",
+                        providerFailures = listOf("Alpha Worker Proxy (${workerResp.reason})")
+                    )
+                }
+                is WorkerSearchResponse.AuthRequired -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext WebSearchOutcome.Failed(
+                            reason = workerResp.reason,
+                            providerLabel = "Alpha Worker Proxy",
+                            providerFailures = listOf("Alpha Worker Auth (${workerResp.reason})")
+                        )
+                    }
+                    providerFailures.add("Alpha Worker Auth (${workerResp.reason})")
+                }
+                is WorkerSearchResponse.AppCheckFailed -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext WebSearchOutcome.Failed(
+                            reason = workerResp.reason,
+                            providerLabel = "Alpha Worker Proxy",
+                            providerFailures = listOf("Alpha Worker App Check (${workerResp.reason})")
+                        )
+                    }
+                    providerFailures.add("Alpha Worker App Check (${workerResp.reason})")
+                }
+                is WorkerSearchResponse.Unconfigured -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext WebSearchOutcome.Unconfigured(workerResp.reason)
+                    }
+                    providerFailures.add("Alpha Worker (${workerResp.reason})")
+                }
+                is WorkerSearchResponse.Failed -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext WebSearchOutcome.Failed(
+                            reason = workerResp.reason,
+                            providerLabel = "Alpha Worker Proxy",
+                            providerFailures = listOf("Alpha Worker (${workerResp.reason})")
+                        )
+                    }
+                    providerFailures.add("Alpha Worker (${workerResp.reason})")
+                }
+            }
+        }
+
         if (!config.enablePublicSources) {
             return@withContext WebSearchOutcome.Unconfigured(
                 "Live web lookup is disabled in the current configuration."
             )
         }
 
-        val safeCount = count.coerceIn(1, 10)
-        val locale = resolveSearchLocale(trimmed, config.wikipediaApiBaseUrl)
         val lower = trimmed.lowercase()
         val isNewsFocused = NEWS_QUERY_KEYWORDS.any { lower.contains(it) }
         val isTechFocused = TECH_QUERY_KEYWORDS.any { lower.contains(it) }
@@ -379,7 +484,6 @@ object RealTimeSearchService {
 
         val merged = mutableListOf<SearchResult>()
         val usedSources = mutableListOf<String>()
-        val providerFailures = mutableListOf<String>()
         val seenKeys = mutableSetOf<String>()
         var succeededSources = 0
         var lastError: Exception? = null
@@ -589,6 +693,59 @@ object RealTimeSearchService {
             return@withContext RealPhotoSearchOutcome.Empty("Please describe what real photograph you want to search for.")
         }
         val safeLimit = limit.coerceIn(1, 8)
+        val workerCfg = currentWorkerConfig()
+        val tokenProvider = workerTokenProvider
+
+        if (workerCfg.isConfigured && tokenProvider != null && tokenProvider.isUserSignedIn()) {
+            when (val workerResp = WorkerProxyService.searchImages(cleaned, safeLimit, workerCfg, tokenProvider)) {
+                is WorkerImageSearchResponse.Success -> {
+                    return@withContext if (workerResp.photos.isEmpty()) {
+                        RealPhotoSearchOutcome.Empty(
+                            "No open-licensed authentic photographs were found via ${workerResp.provider} for \"$cleaned\"."
+                        )
+                    } else {
+                        RealPhotoSearchOutcome.Success(
+                            photos = workerResp.photos,
+                            providerLabel = workerResp.provider
+                        )
+                    }
+                }
+                is WorkerImageSearchResponse.QuotaExceeded -> {
+                    return@withContext RealPhotoSearchOutcome.Failed(workerResp.reason)
+                }
+                is WorkerImageSearchResponse.AuthRequired -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext RealPhotoSearchOutcome.Failed(workerResp.reason)
+                    }
+                    Log.w(TAG, "Worker image search auth unavailable, falling back to public Wikimedia: ${workerResp.reason}")
+                }
+                is WorkerImageSearchResponse.AppCheckFailed -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext RealPhotoSearchOutcome.Failed(workerResp.reason)
+                    }
+                    Log.w(TAG, "Worker image search App Check fallback: ${workerResp.reason}")
+                }
+                is WorkerImageSearchResponse.Unconfigured -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext RealPhotoSearchOutcome.Failed(workerResp.reason)
+                    }
+                    Log.w(TAG, "Worker image search unconfigured, falling back to public Wikimedia: ${workerResp.reason}")
+                }
+                is WorkerImageSearchResponse.Failed -> {
+                    if (!config.enablePublicSources) {
+                        return@withContext RealPhotoSearchOutcome.Failed(workerResp.reason)
+                    }
+                    Log.w(TAG, "Worker image search failed, falling back to public Wikimedia: ${workerResp.reason}")
+                }
+            }
+        }
+
+        if (!config.enablePublicSources) {
+            return@withContext RealPhotoSearchOutcome.Failed(
+                "Authentic photograph search is disabled in the current configuration."
+            )
+        }
+
         return@withContext try {
             val encodedQ = URLEncoder.encode(cleaned, "UTF-8")
             val url = "${config.wikimediaCommonsApiBaseUrl.trimEnd('/')}?action=query&generator=search&gsrnamespace=6&gsrlimit=${safeLimit * 2}&gsrsearch=$encodedQ&prop=imageinfo&iiprop=url|extmetadata|mime&iiurlwidth=720&format=json&origin=*"
