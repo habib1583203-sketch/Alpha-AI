@@ -35,20 +35,6 @@ private const val TAG = "AiRepository"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded"
-)
-
 enum class IntentType {
     CREATOR_PHOTO,
     CREATOR_QUERY,
@@ -108,6 +94,7 @@ class AiRepository(context: Context? = null) {
         level: ThinkingLevel,
         systemInstructionText: String? = null
     ): GenerativeModel {
+        GeminiOrchestrationPolicy.assertAllowedFreeModel(modelName)
         if (!ensureFirebaseInitialized(appContext)) {
             throw IllegalStateException(
                 "Firebase is not configured in this APK (missing google-services.json resources). Rebuild the APK with app/google-services.json included."
@@ -127,53 +114,51 @@ class AiRepository(context: Context? = null) {
     }
 
     private val primaryModel by lazy {
-        createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
+        createModel(
+            GeminiOrchestrationPolicy.PRIMARY_MODEL_ID,
+            GeminiOrchestrationPolicy.PRIMARY_THINKING_LEVEL
+        )
     }
 
     private val fallbackModel by lazy {
-        createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+        createModel(
+            GeminiOrchestrationPolicy.FALLBACK_MODEL_ID,
+            GeminiOrchestrationPolicy.FALLBACK_THINKING_LEVEL
+        )
     }
 
-    internal fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
+    internal fun isTransientAiFailure(e: Exception): Boolean =
+        GeminiOrchestrationPolicy.isTransientAiFailure(e)
 
     internal suspend fun <T> runWithFallbackActions(
         primaryCall: suspend () -> T,
         fallbackCall: suspend () -> T,
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
-        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
-    ): T {
-        try {
-            return withTimeout(primaryTimeoutMs) { primaryCall() }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; falling back to flash-lite", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient failure; falling back", e)
-        }
-        return withTimeout(fallbackTimeoutMs) { fallbackCall() }
-    }
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        primarySpec: GeminiModelSpec = GeminiOrchestrationPolicy.PRIMARY_SPEC,
+        fallbackSpec: GeminiModelSpec = GeminiOrchestrationPolicy.FALLBACK_SPEC,
+        cooldownTracker: GeminiModelCooldownTracker = GeminiOrchestrationPolicy.sharedCooldownTracker
+    ): T = GeminiOrchestrationPolicy.executeBounded(
+        primarySpec = primarySpec,
+        fallbackSpec = fallbackSpec,
+        primaryTimeoutMs = primaryTimeoutMs,
+        fallbackTimeoutMs = fallbackTimeoutMs,
+        cooldownTracker = cooldownTracker,
+        primaryCall = primaryCall,
+        fallbackCall = fallbackCall
+    )
 
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel = primaryModel,
         fallback: GenerativeModel = fallbackModel,
+        primarySpec: GeminiModelSpec = GeminiOrchestrationPolicy.PRIMARY_SPEC,
+        fallbackSpec: GeminiModelSpec = GeminiOrchestrationPolicy.FALLBACK_SPEC,
         block: suspend (GenerativeModel) -> T
     ): T = runWithFallbackActions(
         primaryCall = { block(primary) },
-        fallbackCall = { block(fallback) }
+        fallbackCall = { block(fallback) },
+        primarySpec = primarySpec,
+        fallbackSpec = fallbackSpec
     )
 
     fun detectEmotion(prompt: String): EmotionalCue {
@@ -903,18 +888,24 @@ class AiRepository(context: Context? = null) {
         )
 
         val chatHistory = buildNormalizedChatHistory(recentHistory)
+        val (primarySpec, fallbackSpec) = GeminiOrchestrationPolicy.resolveModelPair(dataSaving)
         val dynamicPrimary = createModel(
-            modelName = if (dataSaving) "gemini-3.5-flash-lite" else "gemini-4-hydrogen",
-            level = if (dataSaving) ThinkingLevel.MINIMAL else ThinkingLevel.LOW,
+            modelName = primarySpec.modelId,
+            level = primarySpec.thinkingLevel,
             systemInstructionText = systemPrompt
         )
         val dynamicFallback = createModel(
-            modelName = if (dataSaving) "gemini-4-hydrogen" else "gemini-3.5-flash-lite",
-            level = if (dataSaving) ThinkingLevel.LOW else ThinkingLevel.MINIMAL,
+            modelName = fallbackSpec.modelId,
+            level = fallbackSpec.thinkingLevel,
             systemInstructionText = systemPrompt
         )
 
-        return runWithFallback(primary = dynamicPrimary, fallback = dynamicFallback) { model ->
+        return runWithFallback(
+            primary = dynamicPrimary,
+            fallback = dynamicFallback,
+            primarySpec = primarySpec,
+            fallbackSpec = fallbackSpec
+        ) { model ->
             val accumulated = StringBuilder()
             val chat = model.startChat(history = chatHistory)
             chat.sendMessageStream(inputContent).collect { chunk ->
@@ -954,11 +945,17 @@ class AiRepository(context: Context? = null) {
             append("Return ONLY the translated text without commentary or quotation marks.")
         }
 
-        val fastModel = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, translationSystemPrompt)
-        val primaryBackup = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, translationSystemPrompt)
+        val (fastSpec, backupSpec) = GeminiOrchestrationPolicy.resolveModelPair(dataSaving = true)
+        val fastModel = createModel(fastSpec.modelId, fastSpec.thinkingLevel, translationSystemPrompt)
+        val primaryBackup = createModel(backupSpec.modelId, backupSpec.thinkingLevel, translationSystemPrompt)
 
         return try {
-            val response = runWithFallback(primary = fastModel, fallback = primaryBackup) { model ->
+            val response = runWithFallback(
+                primary = fastModel,
+                fallback = primaryBackup,
+                primarySpec = fastSpec,
+                fallbackSpec = backupSpec
+            ) { model ->
                 model.generateContent(cleanSourceText).text.orEmpty().trim()
             }
             if (response.isBlank()) {
@@ -1005,6 +1002,9 @@ class AiRepository(context: Context? = null) {
          * never claiming an image or request succeeded when the service returned an error.
          */
         fun formatServiceFailureMessage(e: Exception, isImageRequest: Boolean = false): String {
+            if (e is AllFreeModelsUnavailableException) {
+                return e.friendlyMessage
+            }
             val raw = e.message.orEmpty()
             val lower = raw.lowercase()
             val subject = if (isImageRequest) "AI image analysis" else "AI response"
@@ -1012,10 +1012,12 @@ class AiRepository(context: Context? = null) {
                 "app check" in lower ->
                     "$subject failed because Firebase App Check verification was rejected on this device. Register your debug token in Firebase Console or check Play Integrity configuration."
                 "quota" in lower || "resource_exhausted" in lower || "429" in lower || "rate limit" in lower ->
-                    "$subject could not complete because the free-tier AI quota or rate limit has been reached. Please try again later."
+                    "$subject could not complete because the free-tier AI quota or rate limit has been reached. Please try again later. Alpha AI stays on the free tier and will not switch to paid models."
                 "not configured" in lower || "google-services.json" in lower ->
                     "$subject is unavailable because Firebase is not configured in this build."
-                "timeout" in lower || "unable to resolve host" in lower || "unknownhost" in lower || "connect" in lower ->
+                e is TimeoutCancellationException || "timed out" in lower || "timeout" in lower ->
+                    "$subject timed out before completing. Please try again in a moment."
+                "unable to resolve host" in lower || "unknownhost" in lower || "connect" in lower ->
                     "$subject could not reach the Firebase AI service. Check your internet connection and try again."
                 else ->
                     "$subject failed: ${e.localizedMessage ?: "unexpected service error"}."

@@ -2,7 +2,6 @@ package com.example.data.repository
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.util.Log
 import com.example.data.local.StudentProfileEntity
 import com.example.model.*
 import com.example.util.ensureFirebaseInitialized
@@ -10,18 +9,11 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -34,59 +26,47 @@ private const val STUDENT_FALLBACK_TIMEOUT_MS = 40_000L
 open class StudentAiService(context: Context? = null) {
     private val appContext: Context? = context?.applicationContext ?: context
 
+    private data class BoundModel(
+        val spec: GeminiModelSpec,
+        val model: GenerativeModel
+    )
+
     private fun createModel(
-        modelName: String,
-        level: ThinkingLevel,
+        spec: GeminiModelSpec,
         systemInstructionText: String? = null
-    ): GenerativeModel {
+    ): BoundModel {
+        GeminiOrchestrationPolicy.assertAllowedFreeModel(spec.modelId)
         if (!ensureFirebaseInitialized(appContext)) {
             throw IllegalStateException(
                 "Firebase is not configured in this APK (missing google-services.json resources). Rebuild the APK with app/google-services.json included."
             )
         }
-        return Firebase.ai.generativeModel(
-            modelName = modelName,
+        val model = Firebase.ai.generativeModel(
+            modelName = spec.modelId,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
+                    thinkingLevel = spec.thinkingLevel
                 }
             },
             systemInstruction = systemInstructionText?.let { text ->
                 content { text(text) }
             }
         )
-    }
-
-    private fun isTransientFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || Regex("\\b(?:400|401|403)\\b").containsMatchIn(msg)) return false
-            return Regex("\\b(?:429|503|504)\\b").containsMatchIn(msg) ||
-                listOf("unavailable", "overloaded", "quota", "rate limit", "deadline exceeded")
-                    .any { it in msg }
-        }
-        return false
+        return BoundModel(spec = spec, model = model)
     }
 
     private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
+        primary: BoundModel,
+        fallback: BoundModel,
         block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(STUDENT_PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(STUDENT_TAG, "Primary student model timed out; using fallback", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientFailure(e)) throw e
-            Log.w(STUDENT_TAG, "Primary student model transient error; using fallback", e)
-        }
-        return withTimeout(STUDENT_FALLBACK_TIMEOUT_MS) { block(fallback) }
-    }
+    ): T = GeminiOrchestrationPolicy.executeBounded(
+        primarySpec = primary.spec,
+        fallbackSpec = fallback.spec,
+        primaryTimeoutMs = STUDENT_PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs = STUDENT_FALLBACK_TIMEOUT_MS,
+        primaryCall = { block(primary.model) },
+        fallbackCall = { block(fallback.model) }
+    )
 
     fun buildStudentSystemInstruction(
         mode: StudentTutorMode,
@@ -252,9 +232,9 @@ open class StudentAiService(context: Context? = null) {
         }
 
         val normalizedHistory = buildNormalizedHistory(history)
-        val (primarySpec, fallbackSpec) = resolveStreamingModelPair(dataSaving)
-        val primary = createModel(primarySpec.first, primarySpec.second, systemPrompt)
-        val fallback = createModel(fallbackSpec.first, fallbackSpec.second, systemPrompt)
+        val (primarySpec, fallbackSpec) = GeminiOrchestrationPolicy.resolveModelPair(dataSaving)
+        val primary = createModel(primarySpec, systemPrompt)
+        val fallback = createModel(fallbackSpec, systemPrompt)
 
         return runWithFallback(primary, fallback) { model ->
             val accumulated = StringBuilder()
@@ -315,8 +295,8 @@ open class StudentAiService(context: Context? = null) {
             text("Generate ${format.label} notes in $language for $subject based on:\n$sourceText")
         }
 
-        val primary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, sysPrompt)
-        val fallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysPrompt)
+        val primary = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC, sysPrompt)
+        val fallback = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC, sysPrompt)
         return try {
             val out = runWithFallback(primary, fallback) { model ->
                 model.generateContent(input).text.orEmpty().trim()
@@ -346,8 +326,8 @@ open class StudentAiService(context: Context? = null) {
             Example: [{"front":"What is Ohm's Law?","back":"V = I * R: voltage equals current times resistance."}]
         """.trimIndent()
 
-        val primary = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
-        val fallback = createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
+        val primary = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC)
+        val fallback = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC)
 
         return try {
             val raw = runWithFallback(primary, fallback) { model ->
@@ -388,8 +368,8 @@ open class StudentAiService(context: Context? = null) {
             - "topicTag": short subtopic name
         """.trimIndent()
 
-        val primary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
-        val fallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+        val primary = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC)
+        val fallback = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC)
 
         return try {
             val raw = runWithFallback(primary, fallback) { model ->
@@ -429,8 +409,8 @@ open class StudentAiService(context: Context? = null) {
             - "durationMinutes": integer (e.g. 45)
         """.trimIndent()
 
-        val primary = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
-        val fallback = createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
+        val primary = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC)
+        val fallback = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC)
 
         return try {
             val raw = runWithFallback(primary, fallback) { model ->
@@ -485,9 +465,9 @@ open class StudentAiService(context: Context? = null) {
             )
         }
         val normalizedHistory = buildNormalizedHistory(history)
-        val (primarySpec, fallbackSpec) = resolveStreamingModelPair(dataSaving)
-        val primary = createModel(primarySpec.first, primarySpec.second, sysPrompt)
-        val fallback = createModel(fallbackSpec.first, fallbackSpec.second, sysPrompt)
+        val (primarySpec, fallbackSpec) = GeminiOrchestrationPolicy.resolveModelPair(dataSaving)
+        val primary = createModel(primarySpec, sysPrompt)
+        val fallback = createModel(fallbackSpec, sysPrompt)
 
         return runWithFallback(primary, fallback) { model ->
             val accumulated = StringBuilder()
@@ -539,8 +519,8 @@ open class StudentAiService(context: Context? = null) {
             else if (bitmap != null) image(bitmap)
             text(promptText)
         }
-        val primary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
-        val fallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+        val primary = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC)
+        val fallback = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC)
         return try {
             val raw = runWithFallback(primary, fallback) { model ->
                 model.generateContent(input).text.orEmpty()
@@ -579,8 +559,8 @@ open class StudentAiService(context: Context? = null) {
             else if (bitmap != null) image(bitmap)
             text(promptText)
         }
-        val primary = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
-        val fallback = createModel("gemini-4-hydrogen", ThinkingLevel.LOW)
+        val primary = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC)
+        val fallback = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC)
         return try {
             val raw = runWithFallback(primary, fallback) { model ->
                 model.generateContent(input).text.orEmpty()
@@ -626,8 +606,8 @@ open class StudentAiService(context: Context? = null) {
             )
         }
 
-        val primary = createModel("gemini-4-hydrogen", ThinkingLevel.LOW, sysPrompt)
-        val fallback = createModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysPrompt)
+        val primary = createModel(GeminiOrchestrationPolicy.PRIMARY_SPEC, sysPrompt)
+        val fallback = createModel(GeminiOrchestrationPolicy.FALLBACK_SPEC, sysPrompt)
 
         return try {
             val res = runWithFallback(primary, fallback) { model ->
@@ -646,11 +626,8 @@ open class StudentAiService(context: Context? = null) {
         internal fun resolveStreamingModelPair(
             dataSaving: Boolean
         ): Pair<Pair<String, ThinkingLevel>, Pair<String, ThinkingLevel>> {
-            return if (dataSaving) {
-                ("gemini-3.5-flash-lite" to ThinkingLevel.MINIMAL) to ("gemini-4-hydrogen" to ThinkingLevel.LOW)
-            } else {
-                ("gemini-4-hydrogen" to ThinkingLevel.LOW) to ("gemini-3.5-flash-lite" to ThinkingLevel.MINIMAL)
-            }
+            val (primary, fallback) = GeminiOrchestrationPolicy.resolveModelPair(dataSaving)
+            return (primary.modelId to primary.thinkingLevel) to (fallback.modelId to fallback.thinkingLevel)
         }
 
         internal fun applyDataSavingDirective(basePrompt: String, dataSaving: Boolean): String {

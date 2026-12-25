@@ -2695,10 +2695,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 detectedLanguage = "English"
             )
             _chatUiState.value = ChatUiState.Error(honestError)
+            val finalStatus = if (e is com.example.data.repository.AllFreeModelsUnavailableException && e.isQuotaExhausted) {
+                ExecutionStatus.QUOTA_EXCEEDED
+            } else {
+                ExecutionStatus.FAILED
+            }
             ExecutionRecord(
                 plan = plan,
                 executedRoutes = tracker.executedRoutes(),
-                finalStatus = ExecutionStatus.FAILED,
+                finalStatus = finalStatus,
                 statusDetail = honestError,
                 geminiInvoked = true,
                 isRegeneration = isRegeneration,

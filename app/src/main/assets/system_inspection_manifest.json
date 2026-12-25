@@ -207,7 +207,6 @@
     "libs.androidx.room.ktx",
     "libs.androidx.room.runtime",
     "libs.coil.compose",
-    "libs.converter.moshi",
     "libs.firebase.ai",
     "libs.firebase.firestore",
     "libs.firebase.auth",
@@ -217,13 +216,10 @@
     "libs.googleid",
     "\"org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2\"",
     "libs.firebase.appcheck.recaptcha",
-    "libs.firebase.appcheck.debug",
     "libs.kotlinx.coroutines.android",
     "libs.kotlinx.coroutines.core",
-    "libs.logging.interceptor",
-    "libs.moshi.kotlin",
     "libs.okhttp",
-    "libs.retrofit"
+    "libs.mlkit.barcode.scanning"
   ],
   "inaccessibleOnDevice": [
     "Raw Kotlin/Gradle source repository and Git history (not bundled inside an installed Android APK)",
